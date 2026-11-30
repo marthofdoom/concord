@@ -5,7 +5,7 @@
 //! root filesystem is made the way PVE makes any OCI container, in a scratch
 //! container, and then handed over:
 //!
-//! pull template → create scratch CT → mount its rootfs a second time as
+//! back up the guest → pull template → create scratch CT → mount its rootfs a second time as
 //! `mp200` → `move_volume` that to the guest as an unused volume → delete the
 //! scratch CT → one config PUT swapping `rootfs` and parking the old volume →
 //! restart → verify.
@@ -18,6 +18,7 @@
 //! [`recover`] can finish or undo from any point.
 
 mod agent;
+mod backup;
 mod binds;
 mod journal;
 mod merge;
@@ -25,6 +26,7 @@ mod merge;
 mod tests;
 
 pub use agent::{AgentCallError, BindAgent, HttpAgent};
+pub use backup::{retention_limit, BackupJournal, BACKUP_MODE};
 pub use binds::{BindJournal, BindPoint};
 pub use journal::{journal_path, parked_path, Journal, JournalError, Parked, Step};
 
@@ -91,6 +93,16 @@ pub struct Faults {
     pub crash_bind: Option<BindPoint>,
 }
 
+/// Where the update reports what it is doing while a step takes long.
+#[derive(Clone)]
+pub struct Progress(pub Arc<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Progress")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UpdateOptions {
     pub node: String,
@@ -105,8 +117,13 @@ pub struct UpdateOptions {
     /// VMIDs the scratch container may take.
     pub scratch_vmids: RangeInclusive<u32>,
     pub scratch_pool: Option<String>,
-    /// The newest backup of the guest must be at most this old.
-    pub backup_max_age: Duration,
+    /// The storage the update's own backup goes to.
+    pub backup_storage: Option<String>,
+    /// Rely on an existing backup of the guest no older than this instead
+    /// of taking one; without one that recent, a backup is taken anyway.
+    pub reuse_backup: Option<Duration>,
+    /// How long the backup may run before the update gives up on it.
+    pub backup_timeout: Duration,
     /// Bind mount sources by class; an unlisted bind refuses the update.
     pub binds: Vec<(String, BindClass)>,
     /// The host agent of `node`, needed when the guest has configuration
@@ -121,6 +138,7 @@ pub struct UpdateOptions {
     /// Gap between the two uptime reads that show the guest stays up.
     pub settle: Duration,
     pub faults: Faults,
+    pub progress: Option<Progress>,
     /// The node's OCI platform. None reads it from the node's status, which
     /// needs Sys.Audit there; the update token has no such right.
     pub platform: Option<Platform>,
@@ -138,7 +156,9 @@ impl UpdateOptions {
             template_prefix: "concord-".into(),
             scratch_vmids: 0..=0,
             scratch_pool: None,
-            backup_max_age: Duration::from_secs(24 * 3600),
+            backup_storage: None,
+            reuse_backup: None,
+            backup_timeout: Duration::from_secs(6 * 3600),
             binds: Vec::new(),
             agent: None,
             accept_image_defaults: false,
@@ -146,6 +166,7 @@ impl UpdateOptions {
             task_timeout: Duration::from_secs(30 * 60),
             settle: Duration::from_secs(3),
             faults: Faults::default(),
+            progress: None,
             platform: None,
         }
     }
@@ -209,12 +230,15 @@ pub enum Outcome {
         park_key: String,
         old_volid: String,
         new_volid: String,
+        /// The backup the update stands on; never deleted by Concord.
+        backup: Option<String>,
         notes: Vec<String>,
     },
     Undone(Vec<String>),
     RolledBack(Vec<String>),
     Committed {
         freed: String,
+        backup: Option<String>,
     },
     /// A verified update waits for commit or rollback.
     AwaitingCommit {
@@ -233,8 +257,20 @@ pub struct Plan {
 impl Plan {
     pub fn summary(&self) -> Vec<String> {
         let j = &self.journal;
-        let mut out = vec![
-            format!("guest {}/{} on {}", j.node, j.vmid, j.reference),
+        let mut out = vec![format!("guest {}/{} on {}", j.node, j.vmid, j.reference)];
+        match &j.backup {
+            Some(b) if b.reused => out.push(format!(
+                "reuses backup {} on {}; no new backup",
+                b.volid.as_deref().unwrap_or_default(),
+                b.storage
+            )),
+            Some(b) => out.push(format!(
+                "would back up to {} first (vzdump, {BACKUP_MODE} mode, older backups not pruned); nothing changes before it is done",
+                b.storage
+            )),
+            None => {}
+        }
+        out.extend([
             format!(
                 "image {} -> {}",
                 j.old_image.platform_digest, j.new_image.platform_digest
@@ -252,7 +288,7 @@ impl Plan {
                     "stopped and stays stopped"
                 }
             ),
-        ];
+        ]);
         if let Some(b) = &j.binds {
             out.push(format!(
                 "configuration binds {} copied by the host agent as snapshot {}; the guest is stopped for the copy",
@@ -629,6 +665,7 @@ pub async fn preflight(
     };
 
     let mut rootfs: Option<(String, String, u64)> = None;
+    let mut backup_plan = None;
     let mut park_key = None;
     let mut config_binds: Vec<MountRef> = Vec::new();
     let mut bind_plan = None;
@@ -675,7 +712,7 @@ pub async fn preflight(
                 (MountSlot::Rootfs, _) => why.push("the root filesystem is not a volume".into()),
                 (MountSlot::Mp(_), MountSource::Volume(_)) => {
                     if m.backup() != Some(true) {
-                        why.push(format!("{key} is left out of backups (backup=1 is not set), so the required backup does not protect it"));
+                        why.push(format!("{key} is left out of backups (backup=1 is not set), so the update's backup would not protect it"));
                     }
                 }
                 (MountSlot::Mp(i), MountSource::Bind(src) | MountSource::Device(src)) => {
@@ -745,40 +782,7 @@ pub async fn preflight(
                 }
             }
         }
-        // The newest backup anywhere visible.
-        let mut newest = None;
-        for s in list.as_array().into_iter().flatten() {
-            let backups = s["content"]
-                .as_str()
-                .unwrap_or_default()
-                .split(',')
-                .any(|c| c == "backup");
-            let Some(sid) = s["storage"].as_str().filter(|_| backups) else {
-                continue;
-            };
-            if let Ok(c) = p
-                .get(
-                    &["storage", sid, "content"],
-                    &[("content", "backup".into()), ("vmid", o.vmid.to_string())],
-                )
-                .await
-            {
-                for e in c.as_array().into_iter().flatten() {
-                    if e["vmid"].as_u64() == Some(u64::from(o.vmid)) {
-                        newest = newest.max(e["ctime"].as_u64());
-                    }
-                }
-            }
-        }
-        match newest {
-            Some(t) if now_secs().saturating_sub(t) <= o.backup_max_age.as_secs() => {}
-            Some(t) => why.push(format!(
-                "the newest backup is {} s old, more than the {} s allowed",
-                now_secs().saturating_sub(t),
-                o.backup_max_age.as_secs()
-            )),
-            None => why.push("no backup of the guest is visible (seeing one needs VM.Backup on the guest and Datastore.Audit on the storage)".into()),
-        }
+        backup_plan = backup::plan(&p, o, &list, &mut why, &mut notes).await;
     }
 
     let mut new: Option<Resolved> = None;
@@ -929,6 +933,7 @@ pub async fn preflight(
             step: Step::Planned,
             error: None,
             binds: bind_plan,
+            backup: backup_plan,
         },
         notes,
     })
@@ -961,6 +966,10 @@ impl Ctx<'_> {
             return Err(UpdateError::Crashed(step));
         }
         Ok(())
+    }
+
+    fn backup_volid(&self) -> Option<String> {
+        self.j.backup.as_ref().and_then(|b| b.volid.clone())
     }
 
     fn finish(&mut self) -> Result<(), UpdateError> {
@@ -1000,6 +1009,7 @@ impl Ctx<'_> {
 
     /// Everything up to the swap. Any failure here is undone by the caller.
     async fn prepare(&mut self) -> Result<(), UpdateError> {
+        self.take_backup().await?;
         let image: ImageRef = self
             .j
             .reference
@@ -1629,6 +1639,7 @@ impl Ctx<'_> {
             park_key: self.j.park_key.clone(),
             old_volid: self.j.old_volid.clone(),
             new_volid,
+            backup: self.backup_volid(),
             notes,
         })
     }
@@ -1659,6 +1670,7 @@ impl Ctx<'_> {
         self.save(Step::RollingBack)?;
         match self.rollback_steps().await {
             Ok(mut notes) => {
+                notes.extend(self.j.backup.as_ref().and_then(BackupJournal::kept_note));
                 self.record_parked().await?;
                 self.put_record(&self.j.old_image.clone())?;
                 if let Ok(Some(n)) = self.delete_template().await {
@@ -1922,6 +1934,7 @@ async fn commit_ctx(c: &mut Ctx<'_>) -> Result<Outcome, UpdateError> {
     c.finish()?;
     Ok(Outcome::Committed {
         freed: c.j.old_volid.clone(),
+        backup: c.backup_volid(),
     })
 }
 

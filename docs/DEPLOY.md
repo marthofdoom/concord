@@ -253,6 +253,15 @@ fails. `--remove-update-token` deletes the user, its token and grants, the
 roles if no one else holds them (only while that user exists, so the roles are
 this script's), and the pool if this script created it and it is empty.
 
+**The backup storage must be one of the `--storage` values.** Every update
+backs the guest up first (see *Restore point* below). `vzdump` needs
+`VM.Backup` on the guest, which the pool grant carries, and
+`Datastore.AllocateSpace` on the backup storage, which only the `--storage`
+grant carries. In the example above, `backups` is that storage. The token gets
+nothing on a storage that you did not name, and the preflight then refuses with
+"the backup storage ... is not visible to this token". Run `deploy.sh
+--remove-update-token`, then rerun it with the backup storage added.
+
 The pool and storage grants carry what an update needs and more: `VM.Allocate`
 on the pool can also destroy the pool's guests, and `VM.Backup` with
 `Datastore.AllocateSpace` can delete their backups on each `--storage`.
@@ -277,6 +286,7 @@ its own file (yours, mode 0600):
     template_storage = "local"
     pool = "concord-update"
     platform = "linux/amd64"      # the node's own: linux/amd64 or linux/arm64
+    backup_storage = "backups"    # where each update's own backup goes; one of the --storage values
 
 **3. Adopt, then update.** PVE does not keep the digest a container was
 created from, so Concord has to be told which image a guest runs:
@@ -300,11 +310,38 @@ Keep the journal directory on a disk that survives a crash. After an
 interruption, `oci recover` finishes or undoes the update.
 
 **Restore point.** An update starts only from a point it can return to
-(ARCHITECTURE section 7). The preflight refuses unless all of these hold:
+(ARCHITECTURE section 7):
 
-- The guest has a backup newer than `--backup-max-age-hours` (default 24) on a
-  storage the token can see.
-- Every volume mount point has `backup=1`.
+- **The update backs the guest up first.** Before anything is changed it runs
+  `vzdump` of the guest to `backup_storage` (or `--backup-storage S`). It
+  then waits for the task and checks that the new archive is listed on that
+  storage under the guest's VMID. The output shows its progress and the
+  backup's volume id. If the backup fails, the update stops with nothing
+  changed. `--dry-run` prints "would back up to S".
+- **It never prunes your backups.** A manual `vzdump` normally applies the
+  storage's retention (`prune-backups`) and can delete older backups. The
+  update's backup is sent with `remove=0`, so nothing is pruned. As a result,
+  when the storage has a retention limit and the guest already has that many
+  backups there, PVE refuses to add one ("max backup limit"). The preflight
+  checks this first and asks you to prune or remove a backup, raise the limit,
+  or name another storage. The limit is the sum of the `keep-*` values, counting
+  the guest's unprotected container backups.
+- **The backup is yours.** Rollback, recover and commit never delete it. It is
+  journaled, shown by `oci update`, `oci rollback` and `oci commit`, and
+  pruned only by the storage's own retention later. It is kept even when the
+  update is undone.
+- **Snapshot mode.** The guest keeps running while it is backed up. On a storage
+  that cannot snapshot its volumes (a directory storage, for example), PVE falls
+  back to suspend mode by itself: two copy passes, with the guest frozen only
+  for the second, usually under a second. Stop mode would add a full shutdown
+  and restart on top of the restart the update makes anyway. The parked old
+  root volume remains the exact restore point. The backup protects against
+  losing that volume or its storage.
+- **Relying on your own backups.** `--reuse-backup-hours N` skips the new
+  backup when the guest already has one newer than N hours on a storage the
+  token can see. Without one that recent, the update takes a backup anyway and
+  does not refuse. `--backup-max-age-hours` is a deprecated alias for it.
+- Every volume mount point has `backup=1`, so that the backup covers it.
 - The old root volume stays attached as an unused volume until `oci commit`.
   `oci rollback` swaps it back.
 
@@ -333,8 +370,10 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
 
 ### First OCI update: checklist
 
-1. **Fresh backup.** `vzdump N --storage STORAGE` (a storage the update token
-   can see); the preflight wants one newer than `--backup-max-age-hours`.
+1. **Backup storage.** Set `backup_storage` in the target file to one of the
+   update token's `--storage` values. The update backs the guest up there
+   itself, so you do not need to take a backup beforehand. If that storage has
+   a retention limit, the dry run tells you whether the guest is already at it.
 2. **Adopt** with the exact running digest if you know it (`--digest
    sha256:...`, from wherever the guest was created). Without it, check the
    printed digest is what the guest runs before you pass `--yes`.
@@ -354,8 +393,8 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
    the new root stays parked until `oci discard-parked --yes`.
 7. **Commit.** `concordctl oci commit ...` makes the update final: it deletes the
    old root volume (the unused volume kept since the swap) and the bind snapshot,
-   so after it `oci rollback` no longer applies and only the backup from step 1
-   can return to the old image. Pass the same `--agent-*` options for a guest
+   so after it `oci rollback` no longer applies and only the update's backup
+   (its volume id is printed) can return to the old image. Pass the same `--agent-*` options for a guest
    with config binds.
 
 ## Removal

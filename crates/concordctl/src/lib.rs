@@ -244,9 +244,24 @@ pub enum OciCommand {
         /// Follow this reference instead of the recorded one (a new tag).
         #[arg(long)]
         to: Option<String>,
-        /// The newest backup of the guest may be at most this many hours old.
-        #[arg(long, default_value_t = 24)]
-        backup_max_age_hours: u64,
+        /// The storage the update's own backup goes to, instead of the
+        /// target config's `backup_storage` (with --harness: its first
+        /// storage). The update token needs it as a --storage.
+        #[arg(long)]
+        backup_storage: Option<String>,
+        /// Skip the update's own backup when the guest has one newer than
+        /// this many hours on a storage the token can see; without one that
+        /// recent, a backup is taken anyway.
+        #[arg(long, value_name = "N")]
+        reuse_backup_hours: Option<u64>,
+        /// Deprecated: the same as --reuse-backup-hours.
+        #[arg(
+            long,
+            value_name = "N",
+            hide = true,
+            conflicts_with = "reuse_backup_hours"
+        )]
+        backup_max_age_hours: Option<u64>,
         /// A bind mount source that holds bulk data (repeatable).
         #[arg(long)]
         bulk_bind: Vec<String>,
@@ -682,6 +697,10 @@ pub struct TargetConfig {
     /// The node's OCI platform, `linux/amd64` or `linux/arm64`. Stated here
     /// so the update token needs no Sys.Audit on the node to read it.
     pub platform: String,
+    /// Where each update's own backup goes; one of the update token's
+    /// storages. `--backup-storage` overrides it.
+    #[serde(default)]
+    pub backup_storage: Option<String>,
 }
 
 /// The platforms PVE nodes run on that Concord maps (as `uname -m`
@@ -710,6 +729,9 @@ impl TargetConfig {
         let bad = |m: &str| Err(CtlError::Config(format!("target config: {m}")));
         if !ident(&self.node) || !ident(&self.template_storage) || !ident(&self.pool) {
             return bad("node, template_storage and pool must be plain names");
+        }
+        if self.backup_storage.as_deref().is_some_and(|s| !ident(s)) {
+            return bad("backup_storage must be a plain name");
         }
         let (a, b) = (self.scratch_vmid_first, self.scratch_vmid_last);
         if a < 100 || b < a || b - a >= 100 {
@@ -807,6 +829,7 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
             .unwrap_or(t.template_storage.clone());
         o.scratch_vmids = scratch;
         o.scratch_pool = Some(t.pool.clone());
+        o.backup_storage = t.backup_storage.clone();
         o.platform = Some(
             t.platform
                 .parse()
@@ -830,6 +853,7 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
             .ok_or_else(|| CtlError::Config("the harness config names no storage".into()))?,
     };
     o.template_prefix = h.name_prefix.clone();
+    o.backup_storage = h.storages.first().cloned();
     o.scratch_vmids = h.vmid_first..=h.vmid_last;
     o.scratch_pool = Some(h.pool.clone());
     o.agent = host_agent(&a.agent)?;
@@ -874,10 +898,15 @@ fn outcome_text(o: &Outcome) -> String {
             park_key,
             old_volid,
             new_volid,
+            backup,
             notes,
         } => {
             let mut l = vec![
                 format!("updated: rootfs is now {new_volid}"),
+                match backup {
+                    Some(b) => format!("backup {b} kept (Concord never deletes it)"),
+                    None => "no backup recorded for this update".into(),
+                },
                 format!("old root volume {old_volid} parked as {park_key}; run `oci commit` to free it or `oci rollback` to go back"),
             ];
             l.extend(notes.iter().cloned());
@@ -885,7 +914,15 @@ fn outcome_text(o: &Outcome) -> String {
         }
         Outcome::Undone(n) => [vec!["undone".to_string()], n.clone()].concat(),
         Outcome::RolledBack(n) => [vec!["rolled back".to_string()], n.clone()].concat(),
-        Outcome::Committed { freed } => vec![format!("committed: {freed} freed")],
+        Outcome::Committed { freed, backup } => {
+            let mut l = vec![format!("committed: {freed} freed")];
+            l.extend(
+                backup
+                    .iter()
+                    .map(|b| format!("backup {b} kept; only your storage's retention prunes it")),
+            );
+            l
+        }
         Outcome::AwaitingCommit {
             park_key,
             old_volid,
@@ -920,6 +957,8 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
         OciCommand::Update {
             dry_run,
             to,
+            backup_storage,
+            reuse_backup_hours,
             backup_max_age_hours,
             bulk_bind,
             config_bind,
@@ -933,7 +972,23 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
                         CtlError::Config(e.to_string())
                     })?);
             }
-            o.backup_max_age = Duration::from_secs(backup_max_age_hours.saturating_mul(3600));
+            if let Some(s) = backup_storage {
+                if !ident(s) {
+                    return Err(CtlError::Config(
+                        "--backup-storage must be a plain name".into(),
+                    ));
+                }
+                o.backup_storage = Some(s.clone());
+            }
+            if backup_max_age_hours.is_some() {
+                eprintln!("concordctl: --backup-max-age-hours is deprecated; it now means --reuse-backup-hours (the update takes its own backup otherwise)");
+            }
+            o.reuse_backup = reuse_backup_hours
+                .or(*backup_max_age_hours)
+                .map(|h| Duration::from_secs(h.saturating_mul(3600)));
+            o.progress = Some(update::Progress(std::sync::Arc::new(|m: &str| {
+                eprintln!("{}", sanitize(m))
+            })));
             o.binds = bind_classes(bulk_bind, config_bind);
             o.accept_image_defaults = *accept_image_defaults;
             o.faults.fail_verify = *force_rollback;
@@ -1564,6 +1619,65 @@ mod tests {
         )
         .unwrap();
         p
+    }
+
+    #[test]
+    fn target_config_names_the_backup_storage_and_flags_override_it() {
+        let d = tempfile::tempdir().unwrap();
+        let t = TargetConfig::load(&target_file(d.path(), "")).unwrap();
+        assert_eq!(t.backup_storage, None);
+        let t = TargetConfig::load(&target_file(d.path(), "backup_storage = \"bk1\"\n")).unwrap();
+        assert_eq!(t.backup_storage.as_deref(), Some("bk1"));
+        assert!(TargetConfig::load(&target_file(d.path(), "backup_storage = \"a b\"\n")).is_err());
+
+        let base = [
+            "concordctl",
+            "oci",
+            "update",
+            "--target",
+            "t.toml",
+            "--record",
+            "r",
+            "--journal-dir",
+            "j",
+            "--vmid",
+            "120",
+        ];
+        let parse = |extra: &[&str]| {
+            let argv: Vec<&str> = base.iter().chain(extra).copied().collect();
+            Cli::try_parse_from(argv)
+        };
+        let Command::Oci(OciCommand::Update {
+            backup_storage,
+            reuse_backup_hours,
+            backup_max_age_hours,
+            ..
+        }) = parse(&["--backup-storage", "bk2", "--reuse-backup-hours", "168"])
+            .unwrap()
+            .command
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                backup_storage.as_deref(),
+                reuse_backup_hours,
+                backup_max_age_hours
+            ),
+            (Some("bk2"), Some(168), None)
+        );
+        // No default: without either flag every update takes a backup.
+        let Command::Oci(OciCommand::Update {
+            reuse_backup_hours,
+            backup_max_age_hours,
+            ..
+        }) = parse(&[]).unwrap().command
+        else {
+            panic!()
+        };
+        assert_eq!((reuse_backup_hours, backup_max_age_hours), (None, None));
+        assert!(parse(&["--backup-max-age-hours", "24"]).is_ok());
+        assert!(parse(&["--backup-max-age-hours", "24", "--reuse-backup-hours", "1"]).is_err());
     }
 
     #[test]

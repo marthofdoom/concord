@@ -1,0 +1,22 @@
+[
+ {
+  "n": 1,
+  "t": "INFO: starting new backup job: vzdump 9183 --mode snapshot --remove 0 --storage bk1 --node node1 --compress zstd"
+ },
+ {
+  "n": 2,
+  "t": "ERROR: Backup of VM 9183 failed - There is a max backup limit of 3 enforced by the target storage or the vzdump parameters. Either increase the limit or delete old backups."
+ },
+ {
+  "n": 3,
+  "t": "INFO: Failed at 2026-11-30 19:09:22"
+ },
+ {
+  "n": 4,
+  "t": "INFO: Backup job finished with errors"
+ },
+ {
+  "n": 5,
+  "t": "TASK ERROR: job errors"
+ }
+]

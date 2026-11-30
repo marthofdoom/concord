@@ -423,9 +423,20 @@ Every update starts from a point it can return to. That is a snapshot in
 function, not PVE's snapshot feature, which is unavailable to any container with
 a bind mount and lost when a container is destroyed. It has three parts, all
 required: the **previous root volume and settings are kept**, attached to the
-guest as an unused volume until the update is committed; the guest has a
-**recent backup**; and its **configuration bind mounts are copied**. A guest for
-which any of these cannot be had is not auto-updated.
+guest as an unused volume until the update is committed; the **update takes a
+fresh backup** of the guest itself; and its **configuration bind mounts are
+copied**. A guest for which any of these cannot be had is not auto-updated.
+
+The backup comes first: it is finished, and found on its storage under the
+guest's VMID, before anything is changed, and a failed backup stops the update
+with nothing changed. It runs in snapshot mode, so the guest keeps running (PVE
+falls back to a brief suspend where the storage cannot snapshot). The parked
+root volume is the exact point the update returns to; the backup covers the loss
+of that volume or its storage. It never prunes the owner's other backups, and it
+is the owner's from then on: rollback, recovery and commit never delete it, and
+only the storage's own retention prunes it later. An operator who would rather
+rely on their own schedule can let a backup newer than a given age stand in for
+it; without one that recent, the update still takes its own.
 
 The guest is never destroyed. The new image is created as a scratch container,
 its root volume is reassigned to the guest, and one configuration change swaps

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use super::backup::BackupJournal;
 use super::binds::BindJournal;
 use crate::record::DeployedImage;
 
@@ -27,6 +28,10 @@ const MAX_JOURNAL: u64 = 1 << 20;
 pub enum Step {
     /// Journal written; nothing changed on PVE.
     Planned,
+    /// The update's backup was asked for (the vzdump task may still run).
+    BackingUp,
+    /// The backup is finished and listed on its storage.
+    BackedUp,
     /// The template is pulled (or the pull was sent).
     Pulled,
     /// The scratch container create was sent.
@@ -102,6 +107,9 @@ pub struct Journal {
     /// The configuration bind copy, when the guest has any.
     #[serde(default)]
     pub binds: Option<BindJournal>,
+    /// The backup the update takes (or reuses) before its first change.
+    #[serde(default)]
+    pub backup: Option<BackupJournal>,
 }
 
 #[derive(Debug, thiserror::Error)]

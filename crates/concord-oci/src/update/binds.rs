@@ -181,6 +181,13 @@ impl Ctx<'_> {
     /// guest again if the update stopped it.
     pub(super) async fn undo(&mut self) -> Result<Vec<String>, UpdateError> {
         let mut notes = self.undo_volumes().await?;
+        match &self.j.backup {
+            Some(b) if b.volid.is_some() => notes.extend(b.kept_note()),
+            Some(b) => notes.extend(b.upid.as_ref().map(|u| {
+                format!("the backup task {u} was sent; if it still runs, its archive is yours and Concord leaves it alone")
+            })),
+            None => {}
+        }
         let Some(b) = self.j.binds.clone() else {
             return Ok(notes);
         };

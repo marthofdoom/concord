@@ -1,0 +1,12 @@
+{
+ "id": "9183",
+ "node": "node1",
+ "pid": 3100188,
+ "pstart": 57941950,
+ "starttime": 1796065747,
+ "status": "running",
+ "tokenid": "token-1",
+ "type": "vzdump",
+ "upid": "UPID:node1:002F4E1C:03741FBE:6B0DC9D3:vzdump:9183:user1@pve!token-1:",
+ "user": "user1@pve"
+}

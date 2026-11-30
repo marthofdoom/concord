@@ -45,6 +45,12 @@ struct State {
     templates: BTreeMap<String, Value>,
     pull_image: Value,
     backups: Vec<Value>,
+    /// The backup storage's `prune-backups`, as `vzdump/defaults` reports it.
+    prune: String,
+    /// Make the next vzdump task fail as PVE does at its retention limit.
+    vzdump_fails: bool,
+    /// Every write with its parameters, for checking what vzdump was sent.
+    writes: Vec<(Method, String, BTreeMap<String, String>)>,
     calls: Vec<(Method, String)>,
     fail: Option<(Method, String, When)>,
     reboot_breaks: bool,
@@ -149,8 +155,40 @@ impl State {
                 Ok(json!({ arg("path"): {"VM.Config.Options": 1} }))
             }
             (Get, ["nodes", _, "status"]) => Ok(json!({"current-kernel": {"machine": "x86_64"}})),
+            (Get, ["nodes", _, "tasks", u, "status"]) if u.contains(":vzdump:") => {
+                Ok(if self.vzdump_fails {
+                    fixture(VZ_STATUS_LIMIT)
+                } else {
+                    fixture(VZ_STATUS_DONE)
+                })
+            }
+            (Get, ["nodes", _, "tasks", _, "log"]) => Ok(fixture(VZ_LOG_LIMIT)),
             (Get, ["nodes", _, "tasks", _, "status"]) => {
                 Ok(json!({"status": "stopped", "exitstatus": "OK"}))
+            }
+            (Get, ["nodes", _, "vzdump", "defaults"]) => {
+                let mut d = fixture(VZ_DEFAULTS);
+                d["storage"] = json!(arg("storage"));
+                d["prune-backups"] = json!(self.prune);
+                Ok(d)
+            }
+            (Post, ["nodes", _, "vzdump"]) => {
+                assert_eq!(arg("remove"), "0", "a backup that may prune");
+                if !self.vzdump_fails {
+                    // Shaped like the entry PVE listed after the captured run.
+                    let mut e = fixture(VZ_CONTENT_AFTER)[2].clone();
+                    self.clock += 1;
+                    let vmid: u32 = arg("vmid").parse().unwrap();
+                    e["vmid"] = json!(vmid);
+                    e["ctime"] = json!(now_secs());
+                    e["volid"] = json!(format!(
+                        "{}:backup/vzdump-lxc-{vmid}-{}.tar.zst",
+                        arg("storage"),
+                        self.clock
+                    ));
+                    self.backups.push(e);
+                }
+                Ok(fixture(VZ_POST))
             }
             (Get, ["nodes", _, "storage"]) => Ok(json!([
                 {"storage": "tank", "type": "lvmthin", "avail": 100u64 << 30, "content": "rootdir,images"},
@@ -412,6 +450,9 @@ impl PveApi for Fake {
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
         s.calls.push((m, decode(path)));
+        if m != Method::Get {
+            s.writes.push((m, decode(path), p.clone()));
+        }
         let fail = s
             .fail
             .clone()
@@ -426,6 +467,23 @@ impl PveApi for Fake {
         }
         s.route(m, path, &p)
     }
+}
+
+// Responses captured from PVE 9.2.28 (a vzdump of a scratch container through
+// the API), with node, storage, user and guest name replaced.
+const VZ_DEFAULTS: &str = include_str!("fixtures/vzdump_defaults.json");
+const VZ_POST: &str = include_str!("fixtures/vzdump_post.json");
+const VZ_POST_LIMIT: &str = include_str!("fixtures/vzdump_post_limit.json");
+const VZ_STATUS_RUNNING: &str = include_str!("fixtures/vzdump_status_running.json");
+const VZ_STATUS_DONE: &str = include_str!("fixtures/vzdump_status_done.json");
+const VZ_STATUS_LIMIT: &str = include_str!("fixtures/vzdump_status_limit.json");
+const VZ_LOG_LIMIT: &str = include_str!("fixtures/vzdump_log_limit.json");
+const VZ_CONTENT_BEFORE: &str = include_str!("fixtures/vzdump_content_before.json");
+const VZ_CONTENT_AFTER: &str = include_str!("fixtures/vzdump_content_after.json");
+const VZ_DEFAULTS_LIMIT: &str = include_str!("fixtures/vzdump_defaults_limit.json");
+
+fn fixture(s: &str) -> Value {
+    serde_json::from_str(s).unwrap()
 }
 
 struct Images(BTreeMap<String, Resolved>);
@@ -597,8 +655,11 @@ fn world() -> World {
         "ctime": now_secs() - 60,
     }));
 
+    st.prune = "keep-all=1".into();
+
     let mut opts = UpdateOptions::new(NODE, T, dir.path().into(), dir.path().join("record.json"));
     opts.template_storage = "bk".into();
+    opts.backup_storage = Some("bk".into());
     opts.scratch_vmids = 180..=189;
     opts.poll_interval = MIN_POLL_INTERVAL;
     opts.task_timeout = Duration::from_secs(5);
@@ -677,7 +738,8 @@ async fn update_then_commit() {
     assert_eq!(
         c,
         Outcome::Committed {
-            freed: OLD_ROOT.into()
+            freed: OLD_ROOT.into(),
+            backup: Some(format!("bk:backup/vzdump-lxc-{T}-11.tar.zst")),
         }
     );
     assert_eq!(w.s().destroyed, vec![OLD_ROOT.to_string()]);
@@ -701,6 +763,7 @@ async fn preflight_lists_every_reason_and_writes_nothing() {
     }
     let mut o = w.opts.clone();
     o.binds = vec![("/srv/conf".into(), BindClass::Configuration)];
+    o.backup_storage = None;
     let Err(UpdateError::Refused(why)) = preflight(&w.fake, &w.images, &o).await else {
         panic!()
     };
@@ -709,7 +772,7 @@ async fn preflight_lists_every_reason_and_writes_nothing() {
         "mp0 is left out of backups",
         "mp1 is a configuration bind",
         "mp2 is a bind mount nobody classified",
-        "no backup",
+        "no backup storage is named",
     ] {
         assert!(
             why.iter().any(|r| r.contains(needle)),
@@ -863,6 +926,8 @@ async fn recovers_from_a_crash_after_every_step() {
     use Step::*;
     for step in [
         Planned,
+        BackingUp,
+        BackedUp,
         Pulled,
         ScratchCreating,
         ScratchCreated,
@@ -1522,4 +1587,5 @@ async fn a_configured_platform_the_guest_does_not_run_is_refused() {
         .insert("arch".into(), json!("arm64"));
     adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
 }
+mod backup;
 mod binds;
