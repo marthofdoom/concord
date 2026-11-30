@@ -20,12 +20,13 @@ expect() {
 
 # A throwaway repo: just what release.sh reads.
 R=$T/repo
-mkdir -p "$R/scripts" "$R/deploy/ct" "$T/bin"
+mkdir -p "$R/scripts" "$R/deploy/ct" "$R/deploy/agent" "$T/bin"
 cp "$here/scripts/release.sh" "$R/scripts/"
 printf '[workspace.package]\nversion = "0.1.0"\n' >"$R/Cargo.toml"
 printf '# Changelog\n\n## 0.1.0\n\nnotes\n' >"$R/CHANGELOG.md"
 echo '#!/bin/sh' >"$R/deploy/ct/deploy.sh"
 echo 'listen = "x"' >"$R/deploy/ct/concord.ct.example.toml"
+echo '#!/bin/sh' >"$R/deploy/agent/install.sh"
 git init -q -b main "$R"
 git init -q --bare -b main "$T/origin.git"
 g() { git -C "$R" -c user.name=t -c user.email=t@example.invalid "$@"; }
@@ -41,7 +42,8 @@ mkdir "$T/ct"
 head -c 4096 /dev/urandom >"$T/ct/concord-0.1.0-amd64.tar.xz"
 echo "$(sha256sum <"$T/ct/concord-0.1.0-amd64.tar.xz" | cut -d' ' -f1)  x" >"$T/ct/concord-0.1.0-amd64.tar.xz.sha256"
 echo ctl >"$T/ctl"
-"$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --out "$T/rel" >/dev/null || { echo "assemble failed" >&2; exit 1; }
+echo agent >"$T/agent"
+"$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/agent" --out "$T/rel" >/dev/null || { echo "assemble failed" >&2; exit 1; }
 
 # Stub gh: state is files under $T/gh. FAIL_UPLOAD_AT=N dies at the Nth file,
 # CORRUPT=1 stores a damaged copy of the first file.
@@ -71,6 +73,18 @@ chmod +x "$T/bin/gh"
 export PATH=$T/bin:$PATH
 reset() { rm -rf "$T/gh"; mkdir -p "$T/gh"; }
 state() { cat "$T/gh/state" 2>/dev/null; }
+
+expect "assemble without --agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --out "$T/rel2"
+: >"$T/empty"
+expect "assemble with an empty agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/empty" --out "$T/rel3"
+for f in concord-agent concord-agent-install.sh; do
+	grep -q "  $f\$" "$T/rel/SHA256SUMS" && ok "SHA256SUMS lists $f" || bad "SHA256SUMS lists $f"
+done
+cp -r "$T/rel" "$T/rel4" && rm "$T/rel4/concord-agent"
+expect "verify refuses a missing agent" fail "$S" verify "$T/rel4" 0.1.0
+cp -r "$T/rel" "$T/rel5" && echo x >>"$T/rel5/concord-agent-install.sh"
+expect "verify refuses an altered installer" fail "$S" verify "$T/rel5" 0.1.0
+expect "verify ok" 0 "$S" verify "$T/rel" 0.1.0
 
 expect "check-tag ok" 0 "$S" check-tag v0.1.0
 expect "check-tag bad --main-ref word" fail "$S" check-tag v0.1.0 nonsense

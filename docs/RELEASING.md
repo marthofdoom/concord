@@ -10,9 +10,10 @@ Exactly these files, none empty, nothing else:
 - `concord-X-amd64.tar.xz.sha256`, in the form `deploy.sh` reads
 - `deploy.sh`, `concord.ct.example.toml`
 - `concordctl`, a static musl binary
+- `concord-agent`, the host agent, a static musl binary
+- `concord-agent-install.sh`, its installer (`deploy/agent/install.sh`, renamed;
+  under that name it refuses to install a binary SHA256SUMS does not vouch for)
 - `SHA256SUMS` over all of the above
-
-The host agent (CON-44) is deliberately not shipped yet.
 
 ## Steps
 
@@ -44,9 +45,12 @@ run that publishes nothing.
     cargo test --workspace --locked
     cargo run -q -p concord-pve --locked --features capture --example leakscan
     deploy/ct/build-template.sh --out ../concord-out/ct
+    cargo build --release --locked --target x86_64-unknown-linux-musl -p concord-agent
     deploy/ct/tests/upgrade.sh
+    deploy/agent/tests/install.sh && scripts/tests/release.sh
     scripts/release.sh assemble --version X.Y.Z --template-dir ../concord-out/ct \
-        --concordctl target/x86_64-unknown-linux-musl/release/concordctl --out ../concord-out/release
+        --concordctl target/x86_64-unknown-linux-musl/release/concordctl \
+        --agent target/x86_64-unknown-linux-musl/release/concord-agent --out ../concord-out/release
     scripts/release.sh publish vX.Y.Z ../concord-out/release   # needs an authenticated gh
 
 `verify DIR X.Y.Z` re-checks a directory at any time, and `notes X.Y.Z` prints

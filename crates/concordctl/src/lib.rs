@@ -50,6 +50,8 @@ pub struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+// Parsed once per run, so a large variant costs nothing worth a Box.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// The server's version.
     Version,
@@ -282,9 +284,6 @@ pub enum OciCommand {
     Adopt {
         #[command(flatten)]
         target: UpdateArgs,
-        /// Must match the node the target config or harness names.
-        #[arg(long)]
-        node: String,
         reference: String,
         /// The exact image the guest runs (`sha256:...`), if known.
         #[arg(long)]
@@ -337,6 +336,10 @@ pub struct UpdateArgs {
     pub journal_dir: PathBuf,
     #[arg(long)]
     pub vmid: u32,
+    /// The guest's node. The target config or harness already names it, so
+    /// this is only a cross-check: it must match, or be left out.
+    #[arg(long)]
+    pub node: Option<String>,
     /// The storage templates are pulled to; default the first scratch storage.
     #[arg(long)]
     pub template_storage: Option<String>,
@@ -761,10 +764,24 @@ impl TargetConfig {
 }
 
 /// The host to act on and the options for it, from `--target` or `--harness`.
+/// Every update command reads the node from its config; a `--node` that
+/// disagrees means the operator has the wrong file in hand, so refuse.
+fn check_node(given: Option<&str>, named: &str) -> Result<(), CtlError> {
+    match given {
+        Some(n) if n != named => Err(CtlError::Config(format!(
+            "--node {} is not the node the config names ({})",
+            sanitize(n),
+            sanitize(named)
+        ))),
+        _ => Ok(()),
+    }
+}
+
 async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions), CtlError> {
     let cfg = |e: &dyn std::fmt::Display| CtlError::Config(sanitize(&e.to_string()));
     if let Some(path) = &a.target_file {
         let t = TargetConfig::load(path)?;
+        check_node(a.node.as_deref(), &t.node)?;
         let scratch = t.scratch_vmid_first..=t.scratch_vmid_last;
         if scratch.contains(&a.vmid) {
             return Err(CtlError::Config(format!(
@@ -791,6 +808,7 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
         return Err(CtlError::Config("give --target or --harness".into()));
     };
     let h = concord_harness::HarnessConfig::load(path).map_err(|e| cfg(&e))?;
+    check_node(a.node.as_deref(), &h.endpoint)?;
     let mut o = UpdateOptions::new(&h.endpoint, a.vmid, a.journal_dir.clone(), a.record.clone());
     o.template_storage = match &a.template_storage {
         Some(s) => s.clone(),
@@ -923,19 +941,11 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
             update::run(api, &resolver, &o).await
         }
         OciCommand::Adopt {
-            node,
             reference,
             digest,
             yes,
             ..
         } => {
-            if *node != o.node {
-                return Err(CtlError::Config(format!(
-                    "--node {} is not the node the config names ({})",
-                    sanitize(node),
-                    sanitize(&o.node)
-                )));
-            }
             let mut r: ImageRef = reference
                 .parse()
                 .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?;
@@ -1615,6 +1625,7 @@ mod tests {
             record: d.path().join("r.json"),
             journal_dir: d.path().into(),
             vmid: 9181,
+            node: None,
             template_storage: None,
             agent: AgentArgs {
                 agent_url: None,
@@ -1625,5 +1636,54 @@ mod tests {
         };
         let e = update_target(&a).await.err().unwrap();
         assert!(e.to_string().contains("scratch VMID range"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn every_update_command_takes_node_only_as_a_cross_check() {
+        // adopt and update parse --node alike, and both accept it left out.
+        for cmd in ["update", "adopt", "commit", "rollback", "recover"] {
+            let mut argv = vec![
+                "concordctl",
+                "oci",
+                cmd,
+                "--target",
+                "t.toml",
+                "--record",
+                "r",
+                "--journal-dir",
+                "j",
+                "--vmid",
+                "120",
+            ];
+            if cmd == "adopt" {
+                argv.push("nginx:1");
+            }
+            assert!(Cli::try_parse_from(&argv).is_ok(), "{cmd} without --node");
+            argv.extend(["--node", "node1"]);
+            assert!(Cli::try_parse_from(&argv).is_ok(), "{cmd} with --node");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let a = UpdateArgs {
+            target_file: Some(target_file(d.path(), "")),
+            harness: None,
+            record: d.path().join("r.json"),
+            journal_dir: d.path().into(),
+            vmid: 120,
+            node: Some("node2".into()),
+            template_storage: None,
+            agent: AgentArgs {
+                agent_url: None,
+                agent_fingerprint: None,
+                agent_token_file: None,
+                agent_timeout_secs: 3600,
+            },
+        };
+        let e = update_target(&a).await.err().unwrap();
+        assert!(
+            e.to_string().contains("is not the node the config names"),
+            "{e}"
+        );
+        assert!(check_node(Some("node1"), "node1").is_ok());
+        assert!(check_node(None, "node1").is_ok());
     }
 }

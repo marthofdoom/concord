@@ -326,8 +326,6 @@ fn owned_by(volid: &str, vmid: u32) -> bool {
         .any(|p| leaf.starts_with(&format!("{p}{vmid}-")))
 }
 
-/// Why `now` does not prove the volume is the one stamped as `want`, if it
-/// does not. A volume Concord cannot prove it created is never removed.
 /// Why the guest cannot run on the configured platform, if it cannot. skopeo
 /// pulls the node's own platform whatever is configured, so a wrong setting
 /// would record a digest the template does not hold. PVE's `arch` defaults
@@ -342,6 +340,8 @@ fn arch_mismatch(cfg: &Value, configured: Option<&Platform>) -> Option<String> {
     })
 }
 
+/// Why `now` does not prove the volume is the one stamped as `want`, if it
+/// does not. A volume Concord cannot prove it created is never removed.
 fn unproven(volid: &str, want: Option<&VolumeStamp>, now: Option<&VolumeStamp>) -> Option<String> {
     match (want, now) {
         // Residual: a hand delete and PVE re-creating the same name at the
