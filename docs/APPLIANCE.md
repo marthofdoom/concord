@@ -60,8 +60,11 @@ The appliance is that third vote.
 - The appliance never becomes active, so the controller's state and the leases
   stay on full hosts. It keeps only what its vote needs: membership, terms and
   its own guests' expected state.
-- When the appliance is down, the estate falls back to the two-host timing rules
-  in ARCHITECTURE, and the GUI says so.
+- **Running with no third vote is a required mode, not a degraded one.** Every
+  estate without an appliance, and every estate whose appliance is down, runs on
+  the two-host rules in ARCHITECTURE: self-fencing on a deadline, no voting. That
+  mode is complete on its own, is tested on its own, and is shown in the GUI as
+  the mode in use, not as a fault. No feature may require the appliance.
 - The appliance can be flagged unreliable like any member. An unreliable member
   that votes does more harm than one that is absent, so a flagged appliance's
   vote is withdrawn until the flag clears.
@@ -174,8 +177,9 @@ To verify first, before any image is written:
   there with a reason.
 - With the appliance in the peer set, severing either full host on the nested
   test estate never yields two actives, and the majority side takes control
-  faster than the two-host timing allows. With the appliance off, the estate
-  behaves exactly as without it.
+  faster than the two-host timing allows.
+- With the appliance off, or never installed, every test of the two-host mode
+  passes unchanged, and no feature reports itself unavailable.
 - A pool exported elsewhere imports on the appliance, and its health appears in
   Concord.
 - Everything the board cannot do returns `NotSupported` with a reason.

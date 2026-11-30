@@ -13,7 +13,8 @@ the estate. Nothing it needs runs off the PVE machines, and the failover rules
 below are arithmetic rather than configuration. The one optional addition is an
 [island appliance](APPLIANCE.md): a small machine for services tied to its
 locally connected hardware, which also gives a two-host estate a third vote. It
-never leads, and without it everything below still holds.
+never leads. Running without it is a required, complete mode, not a degraded
+one: everything below holds without it.
 
 ```
         PVE host A                    PVE host B                    PVE host C
