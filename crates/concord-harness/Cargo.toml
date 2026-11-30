@@ -1,0 +1,25 @@
+[package]
+name = "concord-harness"
+description = "Confined integration-test harness for the nested PVE test estate (CON-49)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+concord-pve = { path = "../concord-pve" }
+async-trait = "0.1"
+percent-encoding = "2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml = "0.8"
+tracing.workspace = true
+url = "2"
+
+[dev-dependencies]
+concord-pve = { path = "../concord-pve", features = ["mock"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

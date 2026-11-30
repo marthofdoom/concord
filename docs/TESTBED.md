@@ -93,8 +93,9 @@ cluster.
 existing node's notes alone); the nestview deploy writes CT 9004's in its step 4. Nothing guards on
 that text beyond nestview's first-line marker.
 
-Inside each node: the only storage is `local`, a directory on
-the node's 64 GB disk with about 55 GiB free after the install. root@pam has a
+Inside each node: the build's only storage is `local`, a directory on
+the node's 64 GB disk with about 55 GiB free after the install (nest1 also
+has the integration harness's capped `concord-scratch`; see below). root@pam has a
 password, so each node's own GUI at `https://10.99.0.1x:8006` can be logged into from the host (see
 "Verify the estate"). SSH stays key-only.
 
@@ -706,8 +707,130 @@ remove it.
 
 Note for a test harness: this identity governs the **outer** VMs (create, snapshot,
 go-dark, restore the estate). Destroying and migrating guests **inside** the
-nested estate goes through the nested nodes' own APIs, with credentials that
-do not exist yet.
+nested estate goes through the nested nodes' own APIs, with the separate,
+narrower identity described next.
+
+## Integration harness (CON-49)
+
+`crates/concord-harness` runs Concord against a nested node, confined to
+scratch resources. **Confinement is the feature**; the tests it runs come second.
+
+Two layers, each enough on its own to keep the harness off anything else:
+
+1. **The guard** (`Confined`, a `PveApi` wrapper). Reads pass. Every write
+   must match an explicit route and carry only parameters that route allows,
+   with in-scope values: a configured node; a VMID in the scratch range
+   (path, `vmid`, `newid`, `target-vmid`); scratch storages only (`storage`,
+   `target-storage`, `ostemplate`, `STORAGE:SIZE` and volume ids in
+   `rootfs`/`mpN`/disk keys, and an existing volume only if every guest its
+   name mentions is in range); the scratch pool. Host paths (bind mounts,
+   raw devices), `import-from`, `hookscript`, `lxc.*`, `devN`, `netN`,
+   `skiplock` and every other unlisted key are refused. Outside guests, the
+   only writes are stopping a task the harness itself started, and pulling or
+   deleting a template whose name carries the harness prefix on a scratch
+   storage. Paths are percent-decoded once and compared exactly: double
+   encoding, dot segments, encoded `/` tricks and case changes are refused.
+   A refusal is a typed `Refusal`, logged with `tracing`, returned as
+   `PveError::Refused`, and never reaches the network. `Confined` offers no
+   way to the client it wraps (no accessor, public field or constructor;
+   `connect()` is the only way in, pinned by `compile_fail` doctests), and
+   counts what it forwards (`forwarded()`), which is how the suite shows a
+   refusal was never sent.
+2. **PVE's own ACLs** (`testbed/nested/scratch-acl.sh`). A pool, the
+   harness's own storage, and a user+token with rights on that pool, that
+   storage, and read-only on the node. No ACL on `/`, `/vms` or any other
+   storage.
+
+| Path | Role | Privileges |
+|---|---|---|
+| `/pool/concord-scratch` | `ConcordScratch` | VM.Allocate, VM.Audit, VM.PowerMgmt, VM.Config.{Disk,CPU,Memory,Network,Options} |
+| `/storage/concord-scratch` | `ConcordScratchStore` | Datastore.AllocateSpace, Datastore.Audit |
+| `/nodes/<node>` | `ConcordScratchAudit` | Sys.Audit (the harness's startup check reads the node's status) |
+
+Set on both `concord-it@pve` and `concord-it@pve!harness` (privilege
+separation on). Why the pool ACL is enough, from PVE's source: `create_vm`
+in `PVE/API2/LXC.pm` accepts VM.Allocate on `/pool/X` when the request
+passes `pool=X` and no guest with that VMID exists; once the guest is in the
+pool, `PVE/RPCEnvironment.pm` maps the pool's roles onto `/vms/<vmid>`, so
+power, config and destroy follow. `rootfs`/`mpN` need
+Datastore.AllocateSpace on the storage, the template needs AllocateSpace or
+Audit there (`check_volume_access` in `PVE/Storage.pm`), and `hostname`
+needs VM.Config.Network. A NIC would also need SDN.Use on a bridge, which is
+not granted. The token cannot pull OCI templates either (that needs
+Datastore.AllocateTemplate and Sys.AccessNetwork); the guard allows the route
+for a future grant, PVE refuses it today.
+
+**The storage is the harness's own.** `concord-scratch` is a directory
+storage (content `rootdir,images,vztmpl`, this node only, `is_mountpoint`)
+on an ext4 filesystem in a sparse 16 GB image, `/var/lib/concord-scratch.img`,
+loop-mounted at `/mnt/concord-scratch` from `/etc/fstab`. It is not `local`
+because Datastore.AllocateSpace is enough for
+`POST /nodes/{node}/storage/{storage}/content` (`create` in
+`PVE/API2/Storage/Content.pm` checks only that privilege on the storage and
+takes any `vmid`): on a shared storage the token could fill the node's disk or
+plant an image named for another guest. What the grant still allows, read from
+nest1's installed `Content.pm`: list the storage's content (Audit or
+AllocateSpace), and allocate an image for **any** VMID on it, bounded by the
+16 GB image. Deleting a volume needs Datastore.Allocate, which is not granted
+(the harness destroys its guests through the pool instead), and no other
+guest's config points at this storage, so a planted image stays an orphan
+unless root runs `qm rescan`/`pct rescan` on that guest. That is the remaining
+residual. Checked live: with the token and no guard, allocating on `local`
+returns 403, on `concord-scratch` 200.
+
+**Applied on nest1 only** (2026-11-29): pool `concord-scratch`, roles
+`ConcordScratch` and `ConcordScratchAudit`, user `concord-it@pve`, token
+`concord-it@pve!harness`, storage `concord-scratch`, role
+`ConcordScratchStore`, ACLs on `/pool/concord-scratch`,
+`/storage/concord-scratch` and `/nodes/nest1`. The first version granted
+`/storage/local`; the script removes that grant. Scratch VMIDs **9180-9189**; nest1's other guests are
+outside the range and the pool.
+
+### Run it
+
+```sh
+# 1. Once per node (dry run first; --execute applies, --rotate replaces the token):
+#    (also creates the concord-scratch storage; then put an LXC template on it:
+#    pveam download concord-scratch <template>, or copy one into
+#    /mnt/concord-scratch/template/cache/ on the node)
+testbed/nested/scratch-acl.sh 9001 /path/to/private/it-nest1.token
+testbed/nested/scratch-acl.sh --execute 9001 /path/to/private/it-nest1.token
+
+# 2. A config file (mode 600, outside the repo). Every key is required;
+#    there is no default host.
+cat > /path/to/private/it-nest1.toml <<'TOML'
+endpoint = "nest1"
+token_file = "/path/to/private/it-nest1.token"
+vmid_first = 9180
+vmid_last = 9189
+storages = ["concord-scratch"]
+pool = "concord-scratch"
+name_prefix = "concord-it-"
+template = "concord-scratch:vztmpl/<an alpine template from: pveam list concord-scratch>"
+[[nodes]]
+name = "nest1"
+api = "<nest1 address>:8006"
+fingerprint = "<SHA-256 of /etc/pve/local/pve-ssl.pem on nest1>"
+TOML
+
+# 3. The suite:
+CONCORD_IT=1 CONCORD_IT_CONFIG=/path/to/private/it-nest1.toml \
+    cargo test -p concord-harness --locked --test nested -- --test-threads=1 --nocapture
+```
+
+Without `CONCORD_IT=1` the suite prints "skipped" and passes, so CI and a
+plain `cargo test` run only the guard's unit tests. Before handing out the
+client, `connect` checks that the host calls itself the endpoint's name,
+that every node it reports is configured, and that its CPU reports the
+`hypervisor` flag (it is a VM, not a bare-metal host). The lifecycle test
+creates a 1 GB unprivileged Alpine CT on the first free scratch VMID,
+starts it, checks `status/current`, stops it, destroys it with `purge`, and
+checks via `/cluster/nextid` that the VMID is free again; cleanup runs even
+when a step fails. The refusal test shows a read of an out-of-range CT
+reaching PVE and its stop refused without a request being sent.
+
+The harness has no `concordctl` command: it is test infrastructure for
+proving subsystems, not an operator capability.
 
 ## Tear down and rebuild
 

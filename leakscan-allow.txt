@@ -105,3 +105,6 @@ testbed/nestview/src/status.rs	10.99.0.1
 testbed/nestview/src/status.rs	10.99.0.11
 testbed/nestview/src/web/tests.rs	concord@pve
 testbed/nestview/src/web/tests.rs	concord@pve!nest
+docs/TESTBED.md	concord-it@pve!harness
+docs/TESTBED.md	concord-it@pve
+testbed/nested/scratch-acl.sh	concord-it@pve

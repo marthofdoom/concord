@@ -57,6 +57,12 @@ pub enum PveError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// A confining wrapper (the CON-49 test harness) refused the request
+    /// before it reached the network. Distinct from `InvalidRequest` so a
+    /// caller can tell "the guard said no" from "the request was malformed".
+    #[error("refused by confinement: {0}")]
+    Refused(String),
+
     /// A `MockPve` call that nothing was registered for.
     #[error("mock: {0}")]
     Mock(String),
