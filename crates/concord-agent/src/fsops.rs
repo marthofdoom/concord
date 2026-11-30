@@ -285,11 +285,15 @@ fn xattr_value(c: &CString, name: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// Names with a value (or its hash), as `Entry` keeps them.
-type Pairs = Vec<(String, String)>;
+pub type Pairs = Vec<(String, String)>;
+
+/// Reads an entry's stored xattrs and bcachefs options in effect, as
+/// `xattrs` does; tests substitute one.
+pub type XattrReader = fn(&Path) -> io::Result<(Pairs, Pairs)>;
 
 /// Every stored xattr of `p`, not following a symlink, in name order, and
 /// its bcachefs options in effect (see `Entry::effective`).
-fn xattrs(p: &Path) -> io::Result<(Pairs, Pairs)> {
+pub fn xattrs(p: &Path) -> io::Result<(Pairs, Pairs)> {
     let c = cstr(p)?;
     let (mut out, mut effective) = (Vec::new(), Vec::new());
     for name in xattr_names(&c)? {
@@ -539,22 +543,178 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// whether damage is detected: a restore may not lower them.
 const DURABILITY: &[&str] = &["data_replicas", "data_checksum", "erasure_code", "nocow"];
 
+/// The value of the filesystem-wide bcachefs option `name` on the
+/// filesystem `dir` is on: what an inode that does not list the option uses.
+//
+// bcachefs (1.39.7, fs/inode_opts.h `inode_opt_get`) stores inode options
+// with a +1 bias, 0 meaning unset, and an unset one follows the
+// filesystem's option (`c->opts`) live; `bcachefs_effective.*` lists only
+// the set ones. The filesystem's options are in sysfs under the name
+// `FS_IOC_GETFSSYSFSPATH` returns (`super_set_sysfs_name_uuid` for a
+// multi-device filesystem, the device name otherwise), choices printed as
+// `none [crc32c] crc64 xxhash` with the current one bracketed.
+pub fn fs_option(dir: &Path, name: &str) -> Result<String, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    #[repr(C)]
+    struct FsSysfsPath {
+        len: u8,
+        name: [u8; 128],
+    }
+    // _IOR(0x15, 1, struct fs_sysfs_path), linux/fs.h.
+    const FS_IOC_GETFSSYSFSPATH: u64 = (2 << 30) | (129 << 16) | (0x15 << 8) | 1;
+    let f = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut out = FsSysfsPath {
+        len: 0,
+        name: [0; 128],
+    };
+    // SAFETY: the kernel writes at most size_of::<FsSysfsPath>() bytes, the
+    // size encoded in the request.
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETFSSYSFSPATH as _, &mut out) };
+    if r != 0 {
+        return Err(format!(
+            "{}: its filesystem's sysfs name cannot be read: {}",
+            dir.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    let rel = &out.name[..usize::from(out.len).min(out.name.len())];
+    // `bcachefs/<name>`, one plain component after the filesystem's.
+    let plain = rel
+        .strip_prefix(b"bcachefs/")
+        .is_some_and(|n| !n.is_empty() && !n.contains(&b'/') && n != b"." && n != b"..");
+    if !plain {
+        return Err(format!(
+            "{}: not on bcachefs (sysfs name {:?})",
+            dir.display(),
+            String::from_utf8_lossy(rel)
+        ));
+    }
+    let p = Path::new("/sys/fs")
+        .join(OsStr::from_bytes(rel))
+        .join("options")
+        .join(name);
+    let text = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(current_choice(&text))
+}
+
+/// The value in a sysfs option file: the bracketed choice of a list, or the
+/// whole value.
+fn current_choice(text: &str) -> String {
+    text.split_whitespace()
+        .find_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
+        .unwrap_or(text.trim())
+        .to_string()
+}
+
+/// Every value a durability option can print as, to read back a 0.2.x
+/// manifest that recorded only the SHA-256 of each effective value.
+fn durability_values(name: &str) -> Vec<String> {
+    match name {
+        // OPT_UINT(1, BCH_REPLICAS_MAX); a wider range costs nothing.
+        "data_replicas" => (0..=16).map(|n| n.to_string()).collect(),
+        // BCH_CSUM_OPTS.
+        "data_checksum" => ["none", "crc32c", "crc64", "xxhash"]
+            .map(String::from)
+            .to_vec(),
+        // erasure_code and nocow are OPT_BOOL, printed as a number.
+        _ => vec!["0".into(), "1".into()],
+    }
+}
+
+/// How a restore changes a durability option.
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    Same,
+    /// More copies, checksums where there were none, or copy-on-write back.
+    Stronger,
+    /// Another checksum type: damage is still detected.
+    Lateral,
+    /// Weaker, or different in a way that is not ordered (erasure coding, a
+    /// value that does not parse): the owner has to choose it.
+    Refused,
+}
+
+fn durability_change(name: &str, was: &str, now: &str) -> Change {
+    if was == now {
+        return Change::Same;
+    }
+    match name {
+        "data_replicas" => match (was.parse::<u64>(), now.parse::<u64>()) {
+            (Ok(a), Ok(b)) if b > a => Change::Stronger,
+            _ => Change::Refused,
+        },
+        "data_checksum" if now == "none" => Change::Refused,
+        "data_checksum" if was == "none" => Change::Stronger,
+        "data_checksum" => Change::Lateral,
+        "nocow" if (was, now) == ("1", "0") => Change::Stronger,
+        _ => Change::Refused,
+    }
+}
+
+/// Whether the snapshot itself decides `name` for the entry at `path`: the
+/// entry or a directory above it inside the tree has the option set on it,
+/// so the restored copy takes it from there, not from the bind's parent.
+fn set_in_tree(want: &Manifest, index: &HashMap<&str, usize>, path: &str, name: &str) -> bool {
+    let own = format!("{EXPLICIT}{name}");
+    let Some(rel) = unhex(path) else {
+        return false;
+    };
+    let mut p = Some(Path::new(OsStr::from_bytes(&rel)));
+    while let Some(q) = p {
+        let e = index
+            .get(hex(q.as_os_str().as_bytes()).as_str())
+            .map(|i| &want.entries[*i]);
+        if e.is_some_and(|e| e.xattrs.iter().any(|(n, _)| *n == own)) {
+            return true;
+        }
+        p = q.parent();
+    }
+    false
+}
+
 /// Compares the bcachefs options in effect on each entry of a restored
 /// tree, `got`, with what the snapshot's source had, `want` (entries
-/// aligned: `want.difference(got)` is `None`). Returns how they changed, or
-/// an error if a durability option changed in any way but a higher
-/// `data_replicas`.
+/// aligned: `want.difference(got)` is `None`). `parent` is the directory
+/// the restored copy was made in, and `fs_default` reads the filesystem's
+/// own value of an option (see `fs_option`). Returns how they changed, or
+/// an error if the parent's options would weaken a durability option.
 //
 // A restored tree takes the options of the directory it is created in, so
 // they change when the bind's parent got other options since the snapshot,
 // or when the source was older than its parent's options. Compression and
 // targets moving with the parent is what the parent asks for; fewer
-// replicas or no checksums is a loss the owner has to choose. A value the
-// source did not list is the filesystem's default, which is not compared
-// with a number. A manifest stored by 0.2.x recorded only a hash of each
-// effective value, as a `bcachefs_effective.*` xattr.
-pub fn option_changes(want: &Manifest, got: &Manifest) -> Result<Vec<String>, String> {
+// replicas or no checksums is a loss the owner has to choose. An option an
+// entry does not list follows the filesystem's value, which is read, so a
+// bind left at the default under a parent raised since is judged by
+// numbers. An entry whose option a directory inside the snapshot sets gets
+// exactly what the snapshot asks for, whatever stale value its source had,
+// so only what the parent passes down can be refused, and the remedy the
+// error gives, raising the parent's option, always reaches it. A manifest
+// stored by 0.2.x recorded only a hash of each effective value, as a
+// `bcachefs_effective.*` xattr; a durability value is read back by hashing
+// what the option can be.
+pub fn option_changes(
+    want: &Manifest,
+    got: &Manifest,
+    parent: &Path,
+    fs_default: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<Vec<String>, String> {
+    let index: HashMap<&str, usize> = want
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.path.as_str(), i))
+        .collect();
+    let mut defaults: HashMap<&str, Result<String, String>> = HashMap::new();
     let mut changes = Vec::new();
+    // (path, option, value it had, as shown, as it would be shown) of each
+    // refused entry, in manifest order.
+    let mut refused: Vec<(String, &str, String, String, String)> = Vec::new();
     for (s, r) in want.entries.iter().zip(&got.entries) {
         let legacy = |name: &str| {
             let n = format!("bcachefs_effective.{name}");
@@ -574,39 +734,113 @@ pub fn option_changes(want: &Manifest, got: &Manifest) -> Result<Vec<String>, St
                     .filter_map(|(n, _)| n.strip_prefix("bcachefs_effective.")),
             )
             .collect();
+        let path = unhex(&s.path).unwrap_or_default();
+        let path = String::from_utf8_lossy(&path);
+        let path = if path.is_empty() { "." } else { &path };
         for name in names {
             let now = opt(&r.effective, name);
-            let (was, same) = match (opt(&s.effective, name), legacy(name)) {
-                (Some(v), _) => (shown(Some(v)), Some(v) == now),
-                (None, Some(h)) => (
-                    "a value recorded only as a hash".into(),
-                    now.is_some_and(|v| hex(&Sha256::digest(v.as_bytes())) == h),
-                ),
-                (None, None) => (shown(None), now.is_none()),
+            let Some(name) = DURABILITY.iter().copied().find(|d| *d == name) else {
+                let (was, same) = match (opt(&s.effective, name), legacy(name)) {
+                    (Some(v), _) => (shown(Some(v)), Some(v) == now),
+                    (None, Some(h)) => (
+                        "a value recorded only as a hash".into(),
+                        now.is_some_and(|v| hex(&Sha256::digest(v.as_bytes())) == h),
+                    ),
+                    (None, None) => (shown(None), now.is_none()),
+                };
+                if !same {
+                    changes.push(format!("{path}: {name} {was} -> {}", shown(now)));
+                }
+                continue;
             };
-            if same {
+            // Each side as a value: listed, read back from a 0.2.x hash, or
+            // the filesystem's.
+            let was = match (opt(&s.effective, name), legacy(name)) {
+                (Some(v), _) => Ok(Some(v.to_string())),
+                (None, Some(h)) => durability_values(name)
+                    .into_iter()
+                    .find(|v| hex(&Sha256::digest(v.as_bytes())) == h)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!(
+                            "the snapshot recorded {name} only as a hash that matches no value \
+                             of the option, so the agent cannot tell what it was and does not \
+                             restore this snapshot"
+                        )
+                    }),
+                (None, None) => Ok(None),
+            };
+            let was = was.map_err(|e| format!("{path}: {e}"))?;
+            if was.as_deref() == now {
                 continue;
             }
-            let path = unhex(&s.path).unwrap_or_default();
-            let path = String::from_utf8_lossy(&path);
-            let path = if path.is_empty() { "." } else { &path };
-            let change = format!("{path}: {name} {was} -> {}", shown(now));
-            let num = |v: Option<&str>| v.and_then(|v| v.parse::<u64>().ok());
-            let raised = name == "data_replicas"
-                && matches!((num(opt(&s.effective, name)), num(now)), (Some(a), Some(b)) if b > a);
-            if DURABILITY.contains(&name) && !raised {
-                return Err(format!(
-                    "{path}: bcachefs {name} was {was} when the snapshot was taken and would be {} \
-                     after the restore, from the options of the directory the bind is in; \
-                     restore that directory's options (or set the option on the bind itself) \
-                     and retry",
-                    shown(now)
-                ));
+            let mut value = |v: Option<String>| match v {
+                Some(v) => Ok((v.clone(), format!("{v:?}"))),
+                None => defaults
+                    .entry(name)
+                    .or_insert_with(|| fs_default(name))
+                    .clone()
+                    .map(|d| (d.clone(), format!("{d:?} (the filesystem's)"))),
+            };
+            let both = value(was).and_then(|w| Ok((w, value(now.map(str::to_string))?)));
+            let ((was, was_shown), (now, now_shown)) = both.map_err(|e| {
+                format!(
+                    "{path}: bcachefs {name} is not listed on one side, so there it is the \
+                     filesystem's own value, which the agent could not read ({e}); without it \
+                     the agent cannot tell whether the restore weakens {name}, and it does not \
+                     guess. It reads the value through FS_IOC_GETFSSYSFSPATH (Linux 6.9 or \
+                     later) from options/{name} of the filesystem's directory under /sys/fs; the restore can \
+                     go ahead once that can be read"
+                )
+            })?;
+            let change = format!("{path}: {name} {was_shown} -> {now_shown}");
+            match durability_change(name, &was, &now) {
+                Change::Same => {}
+                Change::Stronger | Change::Lateral => changes.push(change),
+                Change::Refused if set_in_tree(want, &index, &s.path, name) => {
+                    changes.push(format!("{change} (set inside the snapshot)"))
+                }
+                Change::Refused => {
+                    refused.push((path.to_string(), name, was, was_shown, now_shown))
+                }
             }
-            changes.push(change);
         }
     }
-    Ok(changes)
+    let Some((path, name, _, was, now)) = refused.first() else {
+        return Ok(changes);
+    };
+    // One value per refused option that every refused entry accepts: the
+    // most replicas any had; any checksum, since only "none" is refused; for
+    // nocow, 0; for erasure_code, the value the first had, which the others
+    // share unless their source entries were made under different parents.
+    let mut fix: Vec<String> = Vec::new();
+    for d in DURABILITY {
+        let had: Vec<&str> = refused
+            .iter()
+            .filter(|r| r.1 == *d)
+            .map(|r| r.2.as_str())
+            .collect();
+        let Some(first) = had.first() else {
+            continue;
+        };
+        let most = had.iter().filter_map(|v| v.parse::<u64>().ok()).max();
+        fix.push(match (*d, most) {
+            ("data_replicas", Some(n)) => format!("bcachefs.{d} to {n} or more"),
+            _ => format!("bcachefs.{d} to {first}"),
+        });
+    }
+    let more = match refused.len() - 1 {
+        0 => String::new(),
+        n => format!(" ({n} more refused likewise)"),
+    };
+    Err(format!(
+        "{path}: bcachefs {name} was {was} when the snapshot was taken and would be {now} \
+         after the restore, passed down by the directory the bind is in, {parent}{more}. \
+         The restored copy takes its options from that directory when it is created: set \
+         {fix} on {parent} (setfattr -n bcachefs.<option> -v <value> {parent}) and retry",
+        fix = fix.join(" and "),
+        parent = parent.display(),
+    ))
 }
 
 fn xattr_cname(p: &Path, name: &[u8]) -> Result<CString, String> {
@@ -645,8 +879,14 @@ fn file_sha256(p: &Path) -> io::Result<String> {
 
 /// Walks `root` without following symlinks. A directory on another
 /// filesystem inside the tree is refused: a copy would either cross into it
-/// or silently leave it out.
+/// or silently leave it out, and so is an entry with an option bcachefs
+/// takes only on an empty directory (see `not_copyable`).
 pub fn manifest(root: &Path) -> Result<Manifest, String> {
+    manifest_with(root, xattrs)
+}
+
+/// `manifest`, reading xattrs with `read_xattrs`.
+pub fn manifest_with(root: &Path, read_xattrs: XattrReader) -> Result<Manifest, String> {
     let rm = fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
     if !rm.is_dir() {
         return Err(format!("{}: not a directory", root.display()));
@@ -693,7 +933,7 @@ pub fn manifest(root: &Path) -> Result<Manifest, String> {
             None
         };
         let err = |e: io::Error| format!("{}: {e}", full.display());
-        let (xattrs, effective) = xattrs(&full).map_err(err)?;
+        let (xattrs, effective) = read_xattrs(&full).map_err(err)?;
         let refused = xattrs
             .iter()
             .find_map(|(n, _)| not_copyable(n.as_bytes()).map(|why| (n, why)));

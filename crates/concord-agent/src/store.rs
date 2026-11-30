@@ -44,6 +44,8 @@ pub struct Store {
     pub cp: PathBuf,
     pub margin: u64,
     pub host: Box<dyn Host>,
+    /// How a bind's xattrs are read when it is listed or snapshotted.
+    pub(crate) read_xattrs: fsops::XattrReader,
     lock: Mutex<()>,
 }
 
@@ -165,6 +167,7 @@ impl Store {
             cp,
             margin,
             host,
+            read_xattrs: fsops::xattrs,
             lock: Mutex::new(()),
         }
     }
@@ -422,10 +425,12 @@ impl Store {
             let checked = fsops::check_bind_dir(&b.source, &self.root);
             let (refusal, bytes) = match checked {
                 Err(e) => (Some(e), None),
-                Ok(p) if size.contains(&b.index) => match fsops::manifest(&p) {
-                    Ok(m) => (None, Some(m.bytes())),
-                    Err(e) => (Some(e), None),
-                },
+                Ok(p) if size.contains(&b.index) => {
+                    match fsops::manifest_with(&p, self.read_xattrs) {
+                        Ok(m) => (None, Some(m.bytes())),
+                        Err(e) => (Some(e), None),
+                    }
+                }
                 Ok(_) => (None, None),
             };
             out.push(BindInfo {
@@ -482,7 +487,7 @@ impl Store {
         let mut need = 0u64;
         for m in &req.mounts {
             let p = self.bind_dir(&all, vmid, m.index, &m.source)?;
-            let man = fsops::manifest(&p).map_err(Refused)?;
+            let man = fsops::manifest_with(&p, self.read_xattrs).map_err(Refused)?;
             need = need.saturating_add(man.bytes());
             srcs.push((m, p));
         }
@@ -701,7 +706,11 @@ impl Store {
         })?;
         fsops::check_inherited(tmp, &got)
             .map_err(|e| Internal(format!("the restored copy of mp{index}: {e}")))?;
-        let changes = fsops::option_changes(&want, &got)
+        let parent = tmp
+            .parent()
+            .ok_or_else(|| Internal("bind has no parent".into()))?;
+        let fs_default = |name: &str| fsops::fs_option(parent, name);
+        let changes = fsops::option_changes(&want, &got, parent, &fs_default)
             .map_err(|e| Refused(format!("mp{index} ({}): {e}", src.display())))?;
         if !changes.is_empty() {
             tracing::warn!(

@@ -133,7 +133,7 @@ because host paths cannot be read through the API. Its shape:
   with the source's: an entry keeps the values it was created with, so a
   source older than its parent's options differs from any fresh copy of it.
 - A tree with an explicit `bcachefs.casefold` or `bcachefs.inodes_32bit` is
-  refused when it is listed or snapshotted: bcachefs accepts them only on an
+  refused when it is sized (`list` with `size`) or snapshotted: bcachefs accepts them only on an
   empty directory, and setting them can turn on an incompatible feature of the
   store's filesystem.
 - A restore copies every bind of the snapshot to a sibling of the bind on its
@@ -142,10 +142,18 @@ because host paths cannot be read through the API. Its shape:
   leaves every bind as it was and the bind path never stops existing. The
   restored copy takes its bcachefs options from the bind's parent as it is
   now. The manifest records the source's effective options, and a restore that
-  would change `data_replicas` (other than raising it), `data_checksum`,
-  `erasure_code` or `nocow` is refused, naming the option, so a parent given
-  fewer replicas since the snapshot cannot silently weaken the bind. A changed
-  compression or target follows the parent and is logged. What it
+  would lower `data_replicas`, turn `data_checksum` to `none`, turn `nocow`
+  on, or change `erasure_code` is refused, so a parent given fewer replicas
+  since the snapshot cannot silently weaken the bind. An option an entry does
+  not list follows the filesystem's own value, which the agent reads from
+  sysfs (the name `FS_IOC_GETFSSYSFSPATH` gives, then `options/<name>`), so a
+  bind left at the default under a parent raised since restores. Only what
+  the parent passes down is judged: an entry under a directory of the
+  snapshot that sets the option gets that directory's value. The refusal
+  names the entry and the option and tells the owner to raise that option on
+  the bind's parent to a value that passes (the restored copy takes it from
+  there when it is created); it never asks for a lower one. A changed
+  compression or target, a raise, or another checksum type is logged. What it
   replaced stays beside the bind (`.<name>.concord-replaced-<id>-<n>`) until the
   snapshot is deleted. A bind that is itself a mount point is refused, since its
   parent is another filesystem. Snapshot ids are chosen by the caller and

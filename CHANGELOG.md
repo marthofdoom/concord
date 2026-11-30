@@ -20,9 +20,12 @@
   contents were copied. The agent now creates each directory with its options
   before filling it, checks that every copied entry carries the options its
   directory passes down, and refuses a restore that would lower
-  `data_replicas` or change `data_checksum`, `erasure_code` or `nocow` because
-  the bind's parent has other options than when the snapshot was taken. A
-  restore now checks every bind before putting back any.
+  `data_replicas`, drop `data_checksum` to `none`, turn `nocow` on or change
+  `erasure_code` because the bind's parent has other options than when the
+  snapshot was taken; the refusal says which option to raise on that parent.
+  An option the source left at the filesystem's default is compared with the
+  filesystem's own value, read from sysfs. A restore now checks every bind
+  before putting back any.
 - Host agent: a bind with an explicit `bcachefs.casefold` or
   `bcachefs.inodes_32bit` anywhere in it is refused up front; bcachefs accepts
   them only on an empty directory.
