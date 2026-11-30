@@ -32,6 +32,9 @@ struct Extra {
     calls: usize,
     /// (status read that triggers it, whether it forces past the lock)
     start_at: Option<(usize, bool)>,
+    /// Bumped by every config write the fake models.
+    writes: BTreeMap<u32, u64>,
+    virtiofsd: Vec<String>,
 }
 
 impl FakeHost {
@@ -103,6 +106,7 @@ impl Host for FakeHost {
             return Err(format!("CT is locked ({l})"));
         }
         x.locks.insert(vmid, lock.into());
+        *x.writes.entry(vmid).or_default() += 1;
         x.log.push(format!("lock {vmid} {lock}"));
         Ok(())
     }
@@ -112,11 +116,22 @@ impl Host for FakeHost {
             None => Ok(()),
             Some(l) if l == lock => {
                 x.locks.remove(&vmid);
+                *x.writes.entry(vmid).or_default() += 1;
                 x.log.push(format!("unlock {vmid} {lock}"));
                 Ok(())
             }
             Some(l) => Err(format!("found lock '{l}'")),
         }
+    }
+    fn config_stamp(&self, vmid: u32) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let conf = self.config(vmid)?;
+        let x = self.x();
+        let s = format!("{conf}|{:?}|{:?}", x.locks.get(&vmid), x.writes.get(&vmid));
+        Ok(format!("{:x}", Sha256::digest(s.as_bytes())))
+    }
+    fn virtiofsd_dirs(&self) -> Result<Vec<String>, String> {
+        Ok(self.x().virtiofsd.clone())
     }
 }
 
@@ -596,32 +611,62 @@ fn a_lock_left_by_a_crash_is_cleared_at_start() {
     let (host, _bind, _conf, req) = one_bind(&base);
     let store = base.join("store");
     let rec = store.join("snapshots/181/.pve-lock");
-    fs::create_dir_all(rec.parent().unwrap()).unwrap();
-    fs::write(&rec, "rollback").unwrap();
-    host.x().locks.insert(181, "rollback".into());
+    let stamp = |vmid| host.config_stamp(vmid).unwrap();
+    let record = |rec: &Path, text: String| {
+        fs::create_dir_all(rec.parent().unwrap()).unwrap();
+        fs::write(rec, text).unwrap();
+    };
+    // What the agent leaves when it stops while holding the lock.
+    let left = |vmid: u32, lock: &str, rec: &Path| {
+        host.set_lock(vmid, lock).unwrap();
+        record(rec, format!("{lock}\nset {}\n", stamp(vmid)));
+    };
+    left(181, "rollback", &rec);
     let s = store_with(&host, &store);
     s.recover_locks();
     assert!(host.x().locks.is_empty());
     assert!(!rec.exists());
     // Left again, and found by the next operation instead.
-    fs::create_dir_all(rec.parent().unwrap()).unwrap();
-    fs::write(&rec, "backup").unwrap();
-    host.x().locks.insert(181, "backup".into());
+    left(181, "backup", &rec);
     s.snapshot(181, &req).unwrap();
     assert!(host.x().locks.is_empty());
+    // The operator ran `pct unlock` and vzdump took the same `backup` lock:
+    // the config was written since, so the lock is not the agent's.
+    left(181, "backup", &rec);
+    host.remove_lock(181, "backup").unwrap();
+    host.set_lock(181, "backup").unwrap();
+    s.recover_locks();
+    assert_eq!(host.x().locks[&181], "backup");
+    assert!(!rec.exists());
+    host.x().locks.clear();
+    // Stopped before the set: nothing to clear.
+    record(&rec, format!("backup\npre {}\n", stamp(181)));
+    s.recover_locks();
+    assert!(!rec.exists());
+    assert!(host.x().locks.is_empty());
+    // Stopped between the set and its record: ambiguous, so left in place.
+    record(&rec, format!("backup\npre {}\n", stamp(181)));
+    host.set_lock(181, "backup").unwrap();
+    s.recover_locks();
+    assert_eq!(host.x().locks[&181], "backup");
+    host.x().locks.clear();
+    // A record without a stamp is never trusted.
+    record(&rec, "backup".into());
+    host.set_lock(181, "backup").unwrap();
+    s.recover_locks();
+    assert_eq!(host.x().locks[&181], "backup");
+    host.x().locks.clear();
     // Someone else's lock is not ours to clear.
     let rec2 = store.join("snapshots/182/.pve-lock");
-    fs::create_dir_all(rec2.parent().unwrap()).unwrap();
-    fs::write(&rec2, "rollback").unwrap();
     host.set(182, "arch: amd64\n", "stopped");
     host.x().locks.insert(182, "migrate".into());
+    record(&rec2, format!("rollback\nset {}\n", stamp(182)));
     s.recover_locks();
     assert_eq!(host.x().locks[&182], "migrate");
     assert!(rec2.exists());
     // The guest is destroyed: its record goes, and asking about it is 404.
     let rec3 = store.join("snapshots/183/.pve-lock");
-    fs::create_dir_all(rec3.parent().unwrap()).unwrap();
-    fs::write(&rec3, "rollback").unwrap();
+    record(&rec3, "rollback\nset x\n".into());
     s.recover_locks();
     assert!(!rec3.exists());
     let mut r = req.clone();
@@ -631,4 +676,20 @@ fn a_lock_left_by_a_crash_is_cleared_at_start() {
         s.restore(183, "upd-1"),
         Err(AgentError::NotFound(_))
     ));
+}
+
+#[test]
+fn a_directory_a_running_virtiofsd_shares_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, _bind, _conf, req) = one_bind(&base);
+    let s = store_with(&host, &base.join("store"));
+    host.x().virtiofsd = vec![base.join("binds").display().to_string()];
+    let e = s.snapshot(181, &req).unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Refused(m) if m.contains("virtiofsd")),
+        "{e:?}"
+    );
+    host.x().virtiofsd = vec![base.join("elsewhere").display().to_string()];
+    s.snapshot(181, &req).unwrap();
 }

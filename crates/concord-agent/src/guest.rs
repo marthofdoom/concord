@@ -28,6 +28,13 @@ pub trait Host: Send + Sync {
     /// Clears the config `lock` when it is `lock`; succeeds when there is
     /// none and fails when it is another.
     fn remove_lock(&self, vmid: u32, lock: &str) -> Result<(), String>;
+    /// A value that changes whenever the guest's config is written: its
+    /// content digest and modification time. A lock line alone cannot tell
+    /// the agent's `backup` lock from vzdump's, so recovery compares this.
+    fn config_stamp(&self, vmid: u32) -> Result<String, String>;
+    /// The directories running virtiofsd processes share. A hookscript can
+    /// start one for a guest whose config names only its socket.
+    fn virtiofsd_dirs(&self) -> Result<Vec<String>, String>;
 }
 
 pub struct PveHost {
@@ -36,6 +43,7 @@ pub struct PveHost {
     pub dir_mapping_file: PathBuf,
     pub pct: PathBuf,
     pub perl: PathBuf,
+    pub proc_dir: PathBuf,
 }
 
 impl PveHost {
@@ -50,6 +58,7 @@ impl PveHost {
             lxc_config_dir,
             pct,
             perl: "/usr/bin/perl".into(),
+            proc_dir: "/proc".into(),
         }
     }
 
@@ -128,6 +137,54 @@ impl Host for PveHost {
 
     fn remove_lock(&self, vmid: u32, lock: &str) -> Result<(), String> {
         self.perl_lock(REMOVE_LOCK, vmid, lock)
+    }
+
+    fn config_stamp(&self, vmid: u32) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+        let p = self.lxc_config_dir.join(format!("{vmid}.conf"));
+        let err = |e: std::io::Error| format!("{}: {e}", p.display());
+        let text = std::fs::read(&p).map_err(err)?;
+        let m = std::fs::metadata(&p).map_err(err)?;
+        Ok(format!(
+            "{:x}:{}.{:09}",
+            Sha256::digest(&text),
+            m.mtime(),
+            m.mtime_nsec()
+        ))
+    }
+
+    fn virtiofsd_dirs(&self) -> Result<Vec<String>, String> {
+        let d = &self.proc_dir;
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(d).map_err(|e| format!("{}: {e}", d.display()))? {
+            let e = e.map_err(|e| e.to_string())?;
+            if !e
+                .file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            // A process that exits while it is read shares nothing any more.
+            let Ok(raw) = std::fs::read(e.path().join("cmdline")) else {
+                continue;
+            };
+            let argv: Vec<String> = raw
+                .split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            let is_vfs = argv
+                .first()
+                .and_then(|a| a.rsplit('/').next())
+                .is_some_and(|n| n.contains("virtiofsd"));
+            if is_vfs {
+                out.extend(virtiofsd_shared_dirs(&argv)?);
+            }
+        }
+        Ok(out)
     }
 
     fn status(&self, vmid: u32) -> Result<String, String> {
@@ -259,12 +316,31 @@ pub fn host_sources(conf: &str) -> Result<Vec<Source>, String> {
             }
             if src.starts_with('/') {
                 push(None, src);
+            } else {
+                // LXC resolves a relative bind source against a directory
+                // the agent does not know, so it may be any host path.
+                let opts = value.split_whitespace().nth(3).unwrap_or("");
+                if opts.split(',').any(|o| o == "bind" || o == "rbind") {
+                    return Err(format!("{key}: relative bind source {src:?}"));
+                }
             }
+        } else if key == "lxc.mount.auto" {
+            // proc/sys/cgroup only: it mounts no host directory.
+        } else if key == "hookscript" {
+            // A hookscript can mount or share any host directory (for VMs,
+            // the virtiofsd of a vhost-user-fs device) out of sight.
+            return Err(format!("{key}: {value} may share host directories"));
         } else if key.starts_with("lxc.mount") || key == "lxc.rootfs.path" {
             return Err(format!("{key}: not read by the agent"));
         } else if key == "args" {
             // QEMU's raw arguments can share a host directory over 9p
-            // (`-virtfs`, `-fsdev ...,path=`).
+            // (`-virtfs`, `-fsdev ...,path=`). A vhost-user device's path= is
+            // only its socket; the directory is on the daemon's command line.
+            if value.contains("vhost-user") {
+                return Err(format!(
+                    "{key}: a vhost-user device, whose shared directory is not in the config"
+                ));
+            }
             let mut found = false;
             for tok in value.split(|c: char| c == ',' || c.is_whitespace()) {
                 if let Some(p) = tok.strip_prefix("path=") {
@@ -281,6 +357,44 @@ pub fn host_sources(conf: &str) -> Result<Vec<Source>, String> {
                 ));
             }
         }
+    }
+    Ok(out)
+}
+
+/// The directories a virtiofsd command line shares: `--shared-dir X`
+/// (or `=X`, the Rust daemon) and `-o source=X` (the C one). A virtiofsd
+/// without either shares something not read here, which is an error.
+pub fn virtiofsd_shared_dirs(argv: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut it = argv.iter().skip(1);
+    while let Some(a) = it.next() {
+        let opts = if let Some(v) = a.strip_prefix("--shared-dir=") {
+            out.push(v.to_string());
+            continue;
+        } else if a == "--shared-dir" {
+            out.push(
+                it.next()
+                    .ok_or("virtiofsd: --shared-dir without a value")?
+                    .clone(),
+            );
+            continue;
+        } else if a == "-o" {
+            it.next().map(String::as_str).unwrap_or("")
+        } else if let Some(o) = a.strip_prefix("-o") {
+            o
+        } else {
+            continue;
+        };
+        for o in opts.split(',') {
+            if let Some(v) = o.strip_prefix("source=") {
+                out.push(v.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "virtiofsd without a shared directory read here: {argv:?}"
+        ));
     }
     Ok(out)
 }
@@ -390,5 +504,51 @@ mod tests {
         );
         assert!(mapping_paths("dir: x\n\tsomething new\n").is_err());
         assert!(mapping_paths("dir: x\n\tmap node=a\n").is_err());
+    }
+
+    #[test]
+    fn round2_unread_sharers_are_refused_and_lxc_mount_auto_is_not() {
+        for bad in [
+            "args: -chardev socket,id=c,path=/run/vfs.sock -device vhost-user-fs-pci,chardev=c,tag=x\n",
+            "args: -device vhost-user-blk-pci,chardev=c\n",
+            "hookscript: local:snippets/vfs.pl\n",
+            "lxc.mount.entry: srv/data srv/data none bind,create=dir 0 0\n",
+            "lxc.mount.entry: data mnt none rbind 0 0\n",
+        ] {
+            assert!(host_sources(bad).is_err(), "{bad}");
+        }
+        let ok = "lxc.mount.auto: cgroup:rw\nlxc.mount.auto: proc:rw sys:rw\n\
+            lxc.mount.entry: tmpfs tmp tmpfs defaults 0 0\n";
+        assert_eq!(host_sources(ok).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn virtiofsd_command_lines_name_their_directories() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            virtiofsd_shared_dirs(&v(&[
+                "/usr/libexec/virtiofsd",
+                "--socket-path=/run/s",
+                "--shared-dir",
+                "/srv/a"
+            ]))
+            .unwrap(),
+            ["/srv/a"]
+        );
+        assert_eq!(
+            virtiofsd_shared_dirs(&v(&["virtiofsd", "--shared-dir=/srv/b"])).unwrap(),
+            ["/srv/b"]
+        );
+        assert_eq!(
+            virtiofsd_shared_dirs(&v(&[
+                "virtiofsd",
+                "-o",
+                "cache=auto,source=/srv/c",
+                "-osource=/srv/d"
+            ]))
+            .unwrap(),
+            ["/srv/c", "/srv/d"]
+        );
+        assert!(virtiofsd_shared_dirs(&v(&["virtiofsd", "--fd=3"])).is_err());
     }
 }

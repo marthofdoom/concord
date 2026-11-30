@@ -237,6 +237,18 @@ impl Store {
                 }
             }
         }
+        // A hookscript can start a virtiofsd that no config line names.
+        let vfs = match self.host.virtiofsd_dirs() {
+            Ok(v) => v,
+            Err(e) => return Ok(Some(format!("a running virtiofsd ({e})"))),
+        };
+        for d in vfs {
+            match resolve(&d) {
+                Ok(r) if !overlaps(&r, dir) => {}
+                Ok(_) => return Ok(Some(format!("a running virtiofsd (--shared-dir {d})"))),
+                Err(e) => return Ok(Some(format!("a running virtiofsd ({d}: {e})"))),
+            }
+        }
         let maps = match mapping_paths(&self.host.dir_mappings().map_err(Internal)?) {
             Ok(m) => m,
             Err(e) => return Ok(Some(format!("the directory mappings ({e})"))),
@@ -262,41 +274,63 @@ impl Store {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| Internal(format!("{}: {e}", dir.display())))?;
-        // Recorded before it is set: a crash in between leaves a record of a
-        // lock that is not there, which clearing accepts.
-        write_atomic(&dir.join(LOCK_RECORD), lock.as_bytes())?;
+        // Recorded with the config's stamp before the set and again after
+        // it: recovery clears the lock only while the config is still the
+        // one this set wrote, never one someone else set or re-set since.
+        let rec = dir.join(LOCK_RECORD);
+        let before = self.host.config_stamp(vmid).map_err(NotFound)?;
+        write_atomic(&rec, format!("{lock}\npre {before}\n").as_bytes())?;
         if let Err(e) = self.host.set_lock(vmid, lock) {
-            let _ = fs::remove_file(dir.join(LOCK_RECORD));
+            let _ = fs::remove_file(&rec);
             let _ = fs::remove_dir(&dir);
             return Err(Conflict(format!("guest {vmid} cannot be locked: {e}")));
         }
-        Ok(PveLock {
+        // From here the guard releases the lock if the record cannot follow.
+        let guard = PveLock {
             store: self,
             vmid,
             lock,
-        })
+        };
+        let after = self.host.config_stamp(vmid).map_err(Internal)?;
+        write_atomic(&rec, format!("{lock}\nset {after}\n").as_bytes())?;
+        Ok(guard)
     }
 
     fn clear_stale_lock(&self, vmid: u32) -> Result<(), AgentError> {
         let rec = self.vm_dir(vmid).join(LOCK_RECORD);
-        let lock = match fs::read_to_string(&rec) {
+        let text = match fs::read_to_string(&rec) {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(Internal(format!("{}: {e}", rec.display()))),
         };
+        let mut lines = text.lines();
+        let lock = lines.next().unwrap_or("").trim();
+        let stamp = lines.next().and_then(|l| l.split_once(' '));
         // A guest destroyed since has no lock left to clear.
         if self.host.config(vmid).is_ok() {
-            self.host.remove_lock(vmid, lock.trim()).map_err(|e| {
-                Conflict(format!(
-                    "guest {vmid}: clearing the agent's earlier lock: {e}"
-                ))
-            })?;
+            let now = self.host.config_stamp(vmid).map_err(Internal)?;
+            match stamp {
+                Some(("set", s)) if s == now => {
+                    self.host.remove_lock(vmid, lock).map_err(|e| {
+                        Conflict(format!(
+                            "guest {vmid}: clearing the agent's earlier lock: {e}"
+                        ))
+                    })?;
+                    tracing::warn!(vmid, lock, "cleared a PVE lock left by an earlier run");
+                }
+                // Stopped before the set changed the config: no lock was taken.
+                Some(("pre", s)) if s == now => {}
+                // The config was written since, so a lock there now may be
+                // someone else's (`pct unlock`, then vzdump's `backup`).
+                // The record goes; a lock left in place makes the next set
+                // fail, which is the safe side.
+                _ => tracing::error!(
+                    vmid,
+                    lock,
+                    "guest config changed since the agent's lock; any lock on it is left in place"
+                ),
+            }
         }
-        tracing::warn!(
-            vmid,
-            lock = lock.trim(),
-            "cleared a PVE lock left by an earlier run"
-        );
         fs::remove_file(&rec).map_err(|e| Internal(format!("{}: {e}", rec.display())))?;
         let _ = fs::remove_dir(self.vm_dir(vmid));
         Ok(())
