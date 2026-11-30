@@ -1275,8 +1275,11 @@ impl Ctx<'_> {
     async fn rollback(&mut self) -> Result<Vec<String>, UpdateError> {
         self.save(Step::RollingBack)?;
         match self.rollback_steps().await {
-            Ok(notes) => {
+            Ok(mut notes) => {
                 self.put_record(&self.j.old_image.clone())?;
+                if let Ok(Some(n)) = self.delete_template().await {
+                    notes.push(n);
+                }
                 self.finish()?;
                 Ok(notes)
             }

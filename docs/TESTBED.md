@@ -743,9 +743,9 @@ Two layers, each enough on its own to keep the harness off anything else:
 
 | Path | Role | Privileges |
 |---|---|---|
-| `/pool/concord-scratch` | `ConcordScratch` | VM.Allocate, VM.Audit, VM.PowerMgmt, VM.Config.{Disk,CPU,Memory,Network,Options} |
-| `/storage/concord-scratch` | `ConcordScratchStore` | Datastore.AllocateSpace, Datastore.Audit |
-| `/nodes/<node>` | `ConcordScratchAudit` | Sys.Audit (the harness's startup check reads the node's status) |
+| `/pool/concord-scratch` | `ConcordScratch` | VM.Allocate, VM.Audit, VM.PowerMgmt, VM.Config.{Disk,CPU,Memory,Network,Options}, VM.Backup (vzdump of scratch guests; seeing and deleting their backups) |
+| `/storage/concord-scratch` | `ConcordScratchStore` | Datastore.AllocateSpace, Datastore.Audit, Datastore.AllocateTemplate (oci-registry-pull), Datastore.Allocate (deleting templates; residual: it also allows changing or removing this storage's definition, which the harness has no route for) |
+| `/nodes/<node>` | `ConcordScratchAudit` | Sys.Audit (the harness's startup check reads the node's status), Sys.AccessNetwork (oci-registry-pull fetches from a registry) |
 
 Set on both `concord-it@pve` and `concord-it@pve!harness` (privilege
 separation on). Why the pool ACL is enough, from PVE's source: `create_vm`

@@ -56,8 +56,16 @@ S_AUDIT_ROLE=ConcordScratchAudit
 S_STORE_ROLE=ConcordScratchStore
 S_STORAGE=concord-scratch
 S_STORE_GB=16
-S_PRIVS=VM.Allocate,VM.Audit,VM.PowerMgmt,VM.Config.Disk,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.Options
-S_STORE_PRIVS=Datastore.AllocateSpace,Datastore.Audit
+# VM.Backup: vzdump of a scratch guest, and seeing and deleting its backups (Content.pm
+# check_volume_access wants it on the backup's owner).
+S_PRIVS=VM.Allocate,VM.Audit,VM.PowerMgmt,VM.Config.Disk,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.Backup
+# AllocateTemplate: oci-registry-pull writes a template (Storage/Status.pm). Allocate: deleting a
+# template (Content.pm DELETE). Residual: Allocate also lets the bare token change or remove the
+# concord-scratch storage definition itself (PUT/DELETE /storage/concord-scratch); the harness has no
+# route for either, and the storage holds only scratch data.
+S_STORE_PRIVS=Datastore.AllocateSpace,Datastore.Audit,Datastore.AllocateTemplate,Datastore.Allocate
+# Sys.AccessNetwork on the node: oci-registry-pull fetches from a registry.
+S_AUDIT_PRIVS=Sys.Audit,Sys.AccessNetwork
 
 usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] NODE_VMID TOKEN_OUT | [--execute] --remove NODE_VMID" >&2; exit 2; }
 exe=0 rotate=0 remove=0
@@ -87,7 +95,7 @@ remote() {
 # The remote half: stdout carries the secret line and nothing else; everything human goes to stderr.
 read -r -d '' REMOTE <<'EOS' || true
 set -euo pipefail
-exe=$1 rotate=$2 remove=${14} node=$3 storage=$4 pool=$5 user=$6 tok=$7 role=$8 arole=$9 privs=${10} srole=${11} sprivs=${12} gb=${13}
+exe=$1 rotate=$2 remove=${14} aprivs=${15} node=$3 storage=$4 pool=$5 user=$6 tok=$7 role=$8 arole=$9 privs=${10} srole=${11} sprivs=${12} gb=${13}
 say() { echo "$*" >&2; }
 act() { if ((exe)); then say "+ $*"; "$@" >&2; else say "would: $*"; fi; }
 [[ $(hostname) == "$node" ]] || { say "ABORT: host is $(hostname), expected $node"; exit 1; }
@@ -152,8 +160,11 @@ else
         else say "would: add to fstab: $img $mnt ext4 loop,nofail"; fi
     fi
     mountpoint -q "$mnt" || act mount "$mnt"
-    act pvesm add dir "$storage" --path "$mnt" --content rootdir,images,vztmpl --is_mountpoint yes --nodes "$node"
+    act pvesm add dir "$storage" --path "$mnt" --content rootdir,images,vztmpl,backup --is_mountpoint yes --nodes "$node"
 fi
+# Backups of scratch guests land here too (the OCI update requires a recent one); older runs
+# created the storage without that content type.
+awk -v s="dir: $storage" '$0 == s {f=1; next} /^[a-z]+: / {f=0} f && /^[[:space:]]+content / && /backup/ {ok=1} END {exit !ok}' /etc/pve/storage.cfg || act pvesm set "$storage" --content rootdir,images,vztmpl,backup
 # Reserve the whole image. A no-op once allocated; an image left sparse by an older version of this
 # script is completed here, refusing first if the node cannot hold it.
 if [[ -e $img ]]; then
@@ -165,7 +176,7 @@ if [[ -e $img ]]; then
 fi
 have "/pools/$pool" || act pveum pool add "$pool" --comment "Concord CON-49 harness scratch pool"
 if have "/access/roles/$role"; then act pveum role modify "$role" --privs "$privs"; else act pveum role add "$role" --privs "$privs"; fi
-if have "/access/roles/$arole"; then act pveum role modify "$arole" --privs Sys.Audit; else act pveum role add "$arole" --privs Sys.Audit; fi
+if have "/access/roles/$arole"; then act pveum role modify "$arole" --privs "$aprivs"; else act pveum role add "$arole" --privs "$aprivs"; fi
 if have "/access/roles/$srole"; then act pveum role modify "$srole" --privs "$sprivs"; else act pveum role add "$srole" --privs "$sprivs"; fi
 have "/access/users/$user" || act pveum user add "$user" --comment "Concord CON-49 harness (scratch pool only)"
 if have "/access/users/$user/token/$tok"; then
@@ -196,7 +207,7 @@ done
 EOS
 
 if ((!exe)); then
-    remote 0 0 "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" <<<"$REMOTE" >/dev/null
+    remote 0 0 "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" "$S_AUDIT_PRIVS" <<<"$REMOTE" >/dev/null
     echo "dry run: nothing changed. Re-run with --execute." >&2
     exit 0
 fi
@@ -206,7 +217,7 @@ if ((remove)); then
 fi
 tmp=$(umask 077 && mktemp "$out.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-remote 1 "$rotate" "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" <<<"$REMOTE" >"$tmp"
+remote 1 "$rotate" "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" "$S_AUDIT_PRIVS" <<<"$REMOTE" >"$tmp"
 if [[ -s $tmp ]]; then
     grep -Eqx "${S_USER//./\\.}!${S_TOKEN}=[0-9a-f-]{36}" "$tmp" || { echo "ABORT: unexpected token output (not written)" >&2; exit 1; }
     chmod 600 "$tmp" && mv -f "$tmp" "$out"

@@ -1,0 +1,299 @@
+//! The OCI update (CON-6, CON-7) against a nested node, end to end. Gated like
+//! `nested.rs`, and it also needs `CONCORD_IT_EXEC`: a command that, given
+//! `<vmid> -- <cmd..>`, runs `cmd` inside that guest and prints its output
+//! (for instance an ssh to the node running `sudo pct exec`). It is used only
+//! to read a marker file and a checksum; every change goes through the
+//! harness token.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use concord_harness::{connect, HarnessConfig};
+use concord_oci::update::{self, Outcome, UpdateError, UpdateOptions};
+use concord_oci::{
+    pull_template_named, DeployedImage, ImageRef, ImageResolver, Platform, PullOptions,
+    RecordStore, RegistryClient, ReqwestFetch,
+};
+use concord_pve::{api_path, wait_for_task, Method, PveApi};
+use serde_json::Value;
+
+const T: u32 = 9181;
+const OLD: &str = "docker.io/library/nginx:1.27-alpine";
+const NEW: &str = "docker.io/library/nginx:1.28-alpine";
+
+fn gate() -> Option<HarnessConfig> {
+    if std::env::var("CONCORD_IT").as_deref() != Ok("1") {
+        eprintln!("skipped: set CONCORD_IT=1, CONCORD_IT_CONFIG and CONCORD_IT_EXEC");
+        return None;
+    }
+    let path = std::env::var_os("CONCORD_IT_CONFIG").expect("CONCORD_IT_CONFIG is not set");
+    Some(HarnessConfig::load(path.as_ref()).unwrap_or_else(|e| panic!("{e}")))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+async fn send(
+    h: &dyn PveApi,
+    node: &str,
+    m: Method,
+    seg: &[&str],
+    p: &[(&str, String)],
+) -> Result<Value, String> {
+    let mut s = vec!["nodes", node];
+    s.extend_from_slice(seg);
+    let path = api_path(&s).map_err(|e| e.to_string())?;
+    let v = h
+        .request(m, &path, p)
+        .await
+        .map_err(|e| format!("{m:?} {seg:?}: {e}"))?;
+    if let Some(u) = v.as_str().filter(|u| u.starts_with("UPID:")) {
+        let wait = Duration::from_secs(600);
+        wait_for_task(h, node, u, Duration::from_millis(500), wait)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_result(u, wait)
+            .map_err(|e| format!("{seg:?}: {e}"))?;
+    }
+    Ok(v)
+}
+
+fn inside(cmd: &[&str]) -> Result<String, String> {
+    let exec = std::env::var("CONCORD_IT_EXEC").map_err(|_| "CONCORD_IT_EXEC is not set")?;
+    let mut parts = exec.split_whitespace();
+    let out = std::process::Command::new(parts.next().ok_or("empty CONCORD_IT_EXEC")?)
+        .args(parts)
+        .arg(T.to_string())
+        .arg("--")
+        .args(cmd)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn ensure(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        eprintln!("ok: {what}");
+        Ok(())
+    } else {
+        Err(format!("FAILED: {what}"))
+    }
+}
+
+async fn flow(
+    h: &dyn PveApi,
+    cfg: &HarnessConfig,
+    reg: &RegistryClient,
+    template: &str,
+) -> Result<(), String> {
+    let node = cfg.endpoint.as_str();
+    let st = cfg.storages[0].as_str();
+    let pool = cfg.pool.clone();
+    send(
+        h,
+        node,
+        Method::Post,
+        &["lxc"],
+        &[
+            ("vmid", T.to_string()),
+            ("ostemplate", template.into()),
+            ("rootfs", format!("{st}:2")),
+            ("mp0", format!("{st}:1,mp=/data,backup=1")),
+            ("unprivileged", "1".into()),
+            ("hostname", "it-oci".into()),
+            ("pool", pool),
+        ],
+    )
+    .await?;
+    // A user's own entrypoint: it writes the marker once, then runs the
+    // image's. The update must keep it, and the marker must survive.
+    let ep = "/bin/sh -c '[ -e /data/marker ] || date +%s%N >/data/marker; exec /docker-entrypoint.sh nginx -g \"daemon off;\"'";
+    send(
+        h,
+        node,
+        Method::Put,
+        &["lxc", &T.to_string(), "config"],
+        &[("entrypoint", ep.into())],
+    )
+    .await?;
+    send(
+        h,
+        node,
+        Method::Post,
+        &["lxc", &T.to_string(), "status", "start"],
+        &[],
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let marker = inside(&["cat", "/data/marker"])?;
+    let sum_old = inside(&["md5sum", "/usr/sbin/nginx"])?;
+    eprintln!("created {T} from {OLD}; marker {marker}");
+    send(
+        h,
+        node,
+        Method::Post,
+        &["vzdump"],
+        &[
+            ("vmid", T.to_string()),
+            ("storage", st.into()),
+            ("mode", "stop".into()),
+            ("compress", "zstd".into()),
+        ],
+    )
+    .await?;
+    eprintln!("ok: backup made");
+
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).map_err(|e| e.to_string())?;
+    let old: ImageRef = OLD.parse().map_err(|_| "ref")?;
+    let resolved = reg
+        .resolve(&old, &Platform::linux_amd64())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut o = UpdateOptions::new(node, T, dir.path().into(), dir.path().join("record.json"));
+    RecordStore::open(&o.record_path)
+        .and_then(|mut r| {
+            r.put(
+                node,
+                T,
+                DeployedImage::from_resolved(&resolved, template, now()),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    eprintln!("ok: adopted at {}", resolved.platform_digest);
+    o.reference = Some(NEW.parse().map_err(|_| "ref")?);
+    o.template_storage = st.into();
+    o.template_prefix = cfg.name_prefix.clone();
+    o.scratch_vmids = cfg.vmid_first..=cfg.vmid_last;
+    o.scratch_pool = Some(cfg.pool.clone());
+    o.poll_interval = Duration::from_millis(500);
+
+    let plan = update::preflight(h, reg, &o)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!("dry run:\n  {}", plan.summary().join("\n  "));
+
+    let out = update::run(h, reg, &o).await.map_err(|e| e.to_string())?;
+    eprintln!("update: {out:?}");
+    ensure(matches!(out, Outcome::Verified { .. }), "update verified")?;
+    ensure(
+        inside(&["cat", "/data/marker"])? == marker,
+        "marker survived the update",
+    )?;
+    let sum_new = inside(&["md5sum", "/usr/sbin/nginx"])?;
+    ensure(sum_new != sum_old, "the nginx binary changed")?;
+
+    let out = update::rollback(h, reg, &o)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!("rollback: {out:?}");
+    ensure(
+        inside(&["md5sum", "/usr/sbin/nginx"])? == sum_old,
+        "rollback restored the old image",
+    )?;
+    ensure(
+        inside(&["cat", "/data/marker"])? == marker,
+        "marker survived the rollback",
+    )?;
+
+    o.faults.fail_verify = true;
+    let e = update::run(h, reg, &o).await.err();
+    eprintln!("forced: {e:?}");
+    ensure(
+        matches!(e, Some(UpdateError::RolledBack { .. })),
+        "forced failure rolled back",
+    )?;
+    ensure(
+        inside(&["md5sum", "/usr/sbin/nginx"])? == sum_old,
+        "old image after the forced rollback",
+    )?;
+
+    o.faults.fail_verify = false;
+    let out = update::run(h, reg, &o).await.map_err(|e| e.to_string())?;
+    ensure(
+        matches!(out, Outcome::Verified { .. }),
+        "update again verified",
+    )?;
+    ensure(
+        inside(&["md5sum", "/usr/sbin/nginx"])? == sum_new,
+        "new image again",
+    )?;
+    let out = update::commit(h, reg, &o)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!("commit: {out:?}");
+    ensure(
+        inside(&["cat", "/data/marker"])? == marker,
+        "marker survived to the end",
+    )?;
+    Ok(())
+}
+
+async fn cleanup(h: &dyn PveApi, cfg: &HarnessConfig, template: &str) {
+    let node = cfg.endpoint.as_str();
+    let st = cfg.storages[0].as_str();
+    let v = T.to_string();
+    // Backups first: the token's VM.Backup on the guest comes from the pool,
+    // which the guest leaves when it is deleted.
+    let list = send(h, node, Method::Get, &["storage", st, "content"], &[])
+        .await
+        .unwrap_or_default();
+    for e in list.as_array().into_iter().flatten() {
+        let volid = e["volid"].as_str().unwrap_or_default();
+        let ours = volid.contains(&format!("vzdump-lxc-{T}-"))
+            || volid == template
+            || volid.contains(&format!("vztmpl/{}nginx", cfg.name_prefix));
+        if ours {
+            let r = send(
+                h,
+                node,
+                Method::Delete,
+                &["storage", st, "content", volid],
+                &[],
+            )
+            .await;
+            eprintln!("cleanup: {volid}: {r:?}");
+        }
+    }
+    let _ = send(h, node, Method::Post, &["lxc", &v, "status", "stop"], &[]).await;
+    let r = send(
+        h,
+        node,
+        Method::Delete,
+        &["lxc", &v],
+        &[
+            ("purge", "1".into()),
+            ("destroy-unreferenced-disks", "1".into()),
+        ],
+    )
+    .await;
+    eprintln!("cleanup: delete {T}: {r:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oci_update_on_a_nested_node() {
+    let Some(cfg) = gate() else { return };
+    let h = connect(&cfg).await.unwrap_or_else(|e| panic!("{e}"));
+    let reg = RegistryClient::new(Box::new(ReqwestFetch::new().unwrap()));
+    let old: ImageRef = OLD.parse().unwrap();
+    let name = format!("{}nginx-old-{}", cfg.name_prefix, now());
+    let pulled = pull_template_named(
+        &h,
+        &reg,
+        &cfg.endpoint,
+        &cfg.storages[0],
+        &old,
+        &name,
+        PullOptions::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    let r = flow(&h, &cfg, &reg, &pulled.volid).await;
+    cleanup(&h, &cfg, &pulled.volid).await;
+    r.unwrap();
+}

@@ -172,7 +172,7 @@ pub async fn pull_template(
 
 /// [`pull_template`] under a name the caller chose (and journaled) before the
 /// pull, so a crash mid-pull leaves a name to clean up. `name` gets `.tar`.
-pub(crate) async fn pull_template_named(
+pub async fn pull_template_named(
     api: &dyn PveApi,
     resolver: &dyn ImageResolver,
     node: &str,

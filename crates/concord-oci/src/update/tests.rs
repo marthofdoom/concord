@@ -854,6 +854,7 @@ async fn forced_rollback_then_update_again() {
     w.opts.faults.fail_verify = true;
     let e = w.run().await.unwrap_err();
     assert!(matches!(e, UpdateError::RolledBack { .. }), "{e}");
+    assert!(w.s().templates.keys().all(|t| t == "bk:vztmpl/old.tar"));
     let parked = w.t()["unused0"].as_str().unwrap().to_string();
     assert_eq!(w.t()["rootfs"], json!(format!("{OLD_ROOT},size=4G")));
     assert_eq!(w.t()["env"], w.old_env());
