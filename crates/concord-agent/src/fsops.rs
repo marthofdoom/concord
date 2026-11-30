@@ -9,17 +9,20 @@
 //! `-a`'s `--preserve=all`, because `all` does not fail when one cannot be
 //! kept. The other xattrs are copied by the agent itself, because `cp
 //! --preserve=xattr` also copies ones a filesystem only reports (see
-//! `synthesized`), and fails on a target that has no such namespace. What
-//! the copy did is then checked independently: both trees are walked into a
-//! manifest and must be equal, so a silent loss is a refusal, not a corrupt
-//! restore point.
+//! `synthesized`), and fails on a target that has no such namespace. The
+//! agent also creates the directories itself, before `cp` fills them, so a
+//! bcachefs option set on a directory is there before anything inherits
+//! from it. What the copy did is then checked independently: both trees are
+//! walked into a manifest and must be equal, and on bcachefs every entry must
+//! carry the options its directory passes down, so a silent loss is a
+//! refusal, not a corrupt restore point.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -129,6 +132,13 @@ pub struct Entry {
     pub sha256: Option<String>,
     /// For the second and later names of one inode: the first name's path.
     pub link: Option<String>,
+    /// bcachefs only: the value of every inode option in effect (the
+    /// `bcachefs_effective.*` xattrs, by option name). Not part of what a
+    /// copy must equal (see `synthesized`); kept so a restore can tell
+    /// whether the options its new parent passes down weaken what the
+    /// snapshot's source had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +162,7 @@ impl Manifest {
         fn stored(e: &Entry) -> Entry {
             let mut e = e.clone();
             e.xattrs.retain(|(n, _)| !synthesized(n.as_bytes()));
+            e.effective.clear();
             e
         }
         let diff = self
@@ -203,8 +214,11 @@ fn cstr(p: &Path) -> io::Result<CString> {
 // source lacks. `security.selinux`, applied on create where SELinux runs,
 // is a real label too; PVE hosts do not set it.
 fn synthesized(name: &[u8]) -> bool {
-    name.starts_with(b"bcachefs_effective.")
+    name.starts_with(EFFECTIVE)
 }
+
+const EFFECTIVE: &[u8] = b"bcachefs_effective.";
+const EXPLICIT: &str = "bcachefs.";
 
 /// Names the xattr pass of `copy_tree` leaves alone: what libattr's shipped
 /// `/etc/xattr.conf` lists, which `cp --preserve=xattr` skipped too. The
@@ -270,19 +284,49 @@ fn xattr_value(c: &CString, name: &[u8]) -> io::Result<Vec<u8>> {
     Ok(v)
 }
 
-/// Every stored xattr of `p`, not following a symlink, in name order.
-fn xattrs(p: &Path) -> io::Result<Vec<(String, String)>> {
+/// Names with a value (or its hash), as `Entry` keeps them.
+type Pairs = Vec<(String, String)>;
+
+/// Every stored xattr of `p`, not following a symlink, in name order, and
+/// its bcachefs options in effect (see `Entry::effective`).
+fn xattrs(p: &Path) -> io::Result<(Pairs, Pairs)> {
     let c = cstr(p)?;
-    let mut out = Vec::new();
-    for name in xattr_names(&c)?.into_iter().filter(|n| !synthesized(n)) {
+    let (mut out, mut effective) = (Vec::new(), Vec::new());
+    for name in xattr_names(&c)? {
         let v = xattr_value(&c, &name)?;
-        out.push((
-            String::from_utf8_lossy(&name).into_owned(),
-            hex(&Sha256::digest(&v)),
-        ));
+        match name.strip_prefix(EFFECTIVE) {
+            Some(opt) => effective.push((
+                String::from_utf8_lossy(opt).into_owned(),
+                String::from_utf8_lossy(&v).into_owned(),
+            )),
+            None => out.push((
+                String::from_utf8_lossy(&name).into_owned(),
+                hex(&Sha256::digest(&v)),
+            )),
+        }
     }
     out.sort();
-    Ok(out)
+    effective.sort();
+    Ok((out, effective))
+}
+
+/// Why a tree whose entry has the stored xattr `name` cannot be copied.
+//
+// bcachefs takes these two options only on an empty directory
+// (`bch2_inode_set_casefold`, and `inode_opt_set_fn` for inodes_32bit,
+// both through `bch2_empty_dir_trans`), and setting either can turn on an
+// incompatible feature of the filesystem the copy lands on. The agent
+// refuses the tree up front rather than fail halfway or change a store's
+// filesystem.
+fn not_copyable(name: &[u8]) -> Option<&'static str> {
+    match name {
+        b"bcachefs.casefold" | b"bcachefs.inodes_32bit" => Some(
+            "it has the bcachefs option set on it, which bcachefs accepts only on an \
+             empty directory and which can turn on an incompatible filesystem feature; \
+             the agent does not copy such a tree",
+        ),
+        _ => None,
+    }
 }
 
 /// Gives every entry of `dst` the stored xattrs of the same entry of `src`:
@@ -310,7 +354,19 @@ fn copy_xattrs(src: &Path, dst: &Path) -> Result<(), String> {
             }
         }
         for name in want.iter().filter(|n| !synthesized(n) && !left_to_cp(n)) {
+            if let Some(why) = not_copyable(name) {
+                return Err(format!(
+                    "{}: {}: {why}",
+                    from.display(),
+                    String::from_utf8_lossy(name)
+                ));
+            }
             let v = xattr_value(&cf, name).map_err(|e| err(&from, e))?;
+            // A directory's bcachefs options were set by `make_dirs`; setting
+            // one again would only queue another reconcile scan.
+            if xattr_value(&ct, name).is_ok_and(|have| have == v) {
+                continue;
+            }
             let cn = xattr_cname(&from, name)?;
             // SAFETY: valid NUL-terminated path and name, and a value buffer
             // of `v.len()` bytes.
@@ -330,6 +386,227 @@ fn copy_xattrs(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Creates every directory of `src` under `dst` (which becomes the copy of
+/// `src`), top down, each with the bcachefs options set on its source, so
+/// that everything created in it afterwards inherits them.
+//
+// bcachefs gives a new inode its parent's option values when it is created
+// (`bch2_inode_init_late`), and an option set on a directory later reaches
+// only that directory (`inode_opt_set_fn`); only rename reinherits. Were
+// `cp` to create the tree and the options be set afterwards, everything
+// below a directory with its own `data_replicas` or `compression` would keep
+// the values of wherever the copy was made. Removing the option from each
+// descendant would reinherit it too, but only after `cp` had written the
+// data with the wrong ones, leaving it to a background reconcile to fix.
+fn make_dirs(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let (from, to) = (src.join(&rel), dst.join(&rel));
+        let err = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&to)
+            .map_err(|e| err(&to, e))?;
+        let cf = cstr(&from).map_err(|e| err(&from, e))?;
+        let ct = cstr(&to).map_err(|e| err(&to, e))?;
+        for name in xattr_names(&cf).map_err(|e| err(&from, e))? {
+            if !name.starts_with(EXPLICIT.as_bytes()) {
+                continue;
+            }
+            if let Some(why) = not_copyable(&name) {
+                return Err(format!(
+                    "{}: {}: {why}",
+                    from.display(),
+                    String::from_utf8_lossy(&name)
+                ));
+            }
+            let v = xattr_value(&cf, &name).map_err(|e| err(&from, e))?;
+            let cn = xattr_cname(&from, &name)?;
+            // SAFETY: valid NUL-terminated path and name, and a value buffer
+            // of `v.len()` bytes.
+            let r =
+                unsafe { libc::lsetxattr(ct.as_ptr(), cn.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+            if r != 0 {
+                return Err(xattr_err(&to, &name, "kept"));
+            }
+        }
+        for d in fs::read_dir(&from).map_err(|e| err(&from, e))? {
+            let d = d.map_err(|e| err(&from, e))?;
+            if d.file_type().map_err(|e| err(&from, e))?.is_dir() {
+                stack.push(rel.join(d.file_name()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The bcachefs options in effect on `p` (an empty list off bcachefs).
+fn effective_of(p: &Path) -> Result<Pairs, String> {
+    xattrs(p)
+        .map(|(_, e)| e)
+        .map_err(|e| format!("{}: {e}", p.display()))
+}
+
+fn opt<'a>(list: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    list.iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+fn shown(v: Option<&str>) -> String {
+    v.map_or_else(|| "the filesystem default".into(), |v| format!("{v:?}"))
+}
+
+/// Checks that every entry of the tree at `root`, walked into `m`, has the
+/// bcachefs options its directory passes down, except those set on the
+/// entry itself; the top of the tree gets them from the directory it was
+/// created in. Nothing to check off bcachefs, where no entry lists any.
+//
+// This is what the effective values can be checked against. They cannot be
+// compared with the source's: an entry keeps the values it was created
+// with, so a source directory that got an option after its contents did
+// differs from any fresh copy of it, and a restore made under a parent
+// whose options changed since differs at its top. A hardlinked file got its
+// values under whichever of its directories it was first created in, so it
+// is left out.
+pub fn check_inherited(root: &Path, m: &Manifest) -> Result<(), String> {
+    let above = match root.parent() {
+        Some(p) => effective_of(p)?,
+        None => Vec::new(),
+    };
+    let index: HashMap<&str, usize> = m
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.path.as_str(), i))
+        .collect();
+    let linked: HashSet<&str> = m.entries.iter().filter_map(|e| e.link.as_deref()).collect();
+    for e in &m.entries {
+        if e.link.is_some() || linked.contains(e.path.as_str()) {
+            continue;
+        }
+        let rel = unhex(&e.path).ok_or_else(|| format!("bad manifest path {}", e.path))?;
+        let rel = Path::new(OsStr::from_bytes(&rel));
+        let from: &[(String, String)] = match rel.parent() {
+            None => &above,
+            Some(p) => {
+                let i = index
+                    .get(hex(p.as_os_str().as_bytes()).as_str())
+                    .ok_or_else(|| {
+                        format!("{}: its directory is not in the manifest", rel.display())
+                    })?;
+                &m.entries[*i].effective
+            }
+        };
+        let names: BTreeSet<&str> = e
+            .effective
+            .iter()
+            .chain(from)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        for name in names {
+            let own = format!("{EXPLICIT}{name}");
+            if e.xattrs.iter().any(|(n, _)| *n == own) {
+                continue;
+            }
+            let (got, want) = (opt(&e.effective, name), opt(from, name));
+            if got != want {
+                return Err(format!(
+                    "{}: bcachefs {name} is {}, but its directory passes down {}",
+                    root.join(rel).display(),
+                    shown(got),
+                    shown(want)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// bcachefs options that decide how many copies of the data exist and
+/// whether damage is detected: a restore may not lower them.
+const DURABILITY: &[&str] = &["data_replicas", "data_checksum", "erasure_code", "nocow"];
+
+/// Compares the bcachefs options in effect on each entry of a restored
+/// tree, `got`, with what the snapshot's source had, `want` (entries
+/// aligned: `want.difference(got)` is `None`). Returns how they changed, or
+/// an error if a durability option changed in any way but a higher
+/// `data_replicas`.
+//
+// A restored tree takes the options of the directory it is created in, so
+// they change when the bind's parent got other options since the snapshot,
+// or when the source was older than its parent's options. Compression and
+// targets moving with the parent is what the parent asks for; fewer
+// replicas or no checksums is a loss the owner has to choose. A value the
+// source did not list is the filesystem's default, which is not compared
+// with a number. A manifest stored by 0.2.x recorded only a hash of each
+// effective value, as a `bcachefs_effective.*` xattr.
+pub fn option_changes(want: &Manifest, got: &Manifest) -> Result<Vec<String>, String> {
+    let mut changes = Vec::new();
+    for (s, r) in want.entries.iter().zip(&got.entries) {
+        let legacy = |name: &str| {
+            let n = format!("bcachefs_effective.{name}");
+            s.xattrs
+                .iter()
+                .find(|(x, _)| *x == n)
+                .map(|(_, h)| h.as_str())
+        };
+        let names: BTreeSet<&str> = s
+            .effective
+            .iter()
+            .chain(&r.effective)
+            .map(|(n, _)| n.as_str())
+            .chain(
+                s.xattrs
+                    .iter()
+                    .filter_map(|(n, _)| n.strip_prefix("bcachefs_effective.")),
+            )
+            .collect();
+        for name in names {
+            let now = opt(&r.effective, name);
+            let (was, same) = match (opt(&s.effective, name), legacy(name)) {
+                (Some(v), _) => (shown(Some(v)), Some(v) == now),
+                (None, Some(h)) => (
+                    "a value recorded only as a hash".into(),
+                    now.is_some_and(|v| hex(&Sha256::digest(v.as_bytes())) == h),
+                ),
+                (None, None) => (shown(None), now.is_none()),
+            };
+            if same {
+                continue;
+            }
+            let path = unhex(&s.path).unwrap_or_default();
+            let path = String::from_utf8_lossy(&path);
+            let path = if path.is_empty() { "." } else { &path };
+            let change = format!("{path}: {name} {was} -> {}", shown(now));
+            let num = |v: Option<&str>| v.and_then(|v| v.parse::<u64>().ok());
+            let raised = name == "data_replicas"
+                && matches!((num(opt(&s.effective, name)), num(now)), (Some(a), Some(b)) if b > a);
+            if DURABILITY.contains(&name) && !raised {
+                return Err(format!(
+                    "{path}: bcachefs {name} was {was} when the snapshot was taken and would be {} \
+                     after the restore, from the options of the directory the bind is in; \
+                     restore that directory's options (or set the option on the bind itself) \
+                     and retry",
+                    shown(now)
+                ));
+            }
+            changes.push(change);
+        }
+    }
+    Ok(changes)
 }
 
 fn xattr_cname(p: &Path, name: &[u8]) -> Result<CString, String> {
@@ -416,6 +693,13 @@ pub fn manifest(root: &Path) -> Result<Manifest, String> {
             None
         };
         let err = |e: io::Error| format!("{}: {e}", full.display());
+        let (xattrs, effective) = xattrs(&full).map_err(err)?;
+        let refused = xattrs
+            .iter()
+            .find_map(|(n, _)| not_copyable(n.as_bytes()).map(|why| (n, why)));
+        if let Some((n, why)) = refused {
+            return Err(format!("{}: {n}: {why}", full.display()));
+        }
         entries.push(Entry {
             kind,
             mode: m.mode() & 0o7777,
@@ -432,7 +716,8 @@ pub fn manifest(root: &Path) -> Result<Manifest, String> {
                 None
             },
             rdev: matches!(kind, 'c' | 'b').then(|| m.rdev()),
-            xattrs: xattrs(&full).map_err(err)?,
+            xattrs,
+            effective,
             sha256: if kind == 'f' && link.is_none() {
                 Some(file_sha256(&full).map_err(err)?)
             } else {
@@ -468,6 +753,7 @@ pub fn copy_verified(cp: &Path, src: &Path, dst: &Path) -> Result<Manifest, Stri
             src.display()
         ));
     }
+    check_inherited(dst, &after)?;
     Ok(before)
 }
 
@@ -475,6 +761,10 @@ pub fn copy_tree(cp: &Path, src: &Path, dst: &Path) -> Result<(), String> {
     if fs::symlink_metadata(dst).is_ok() {
         return Err(format!("{}: already exists", dst.display()));
     }
+    make_dirs(src, dst)?;
+    // `--no-target-directory` copies into the existing `dst`; `cp` gives
+    // the directories it finds their mode, owner and times as it would
+    // new ones.
     let out = Command::new(cp)
         .args([
             "-dR",

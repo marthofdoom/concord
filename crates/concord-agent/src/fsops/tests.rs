@@ -872,6 +872,7 @@ fn entry(path: &str, xattrs: &[(&str, &str)]) -> Entry {
             .collect(),
         sha256: Some("00".into()),
         link: None,
+        effective: Vec::new(),
     }
 }
 
@@ -1070,4 +1071,267 @@ fn a_bind_on_bcachefs_snapshots_and_restores_through_another_filesystem() {
         matches!(&e, AgentError::Internal(m) if m.contains("bcachefs.compression cannot be kept")),
         "{e:?}"
     );
+}
+
+fn with_effective(mut e: Entry, kind: char, effective: &[(&str, &str)]) -> Entry {
+    e.kind = kind;
+    e.effective = effective
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect();
+    e
+}
+
+/// What a copy made under a directory with bcachefs options must look like:
+/// what is set on an entry is its own, everything else comes from its
+/// directory, and the top from wherever the copy was made.
+#[test]
+fn bcachefs_options_must_come_down_from_the_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("copy");
+    let opts = [("compression", "zstd"), ("data_replicas", "2")];
+    let tree = |f: &[(&str, &str)], top: &[(&str, &str)], top_own: &[(&str, &str)]| Manifest {
+        entries: vec![
+            with_effective(entry("", top_own), 'd', top),
+            with_effective(
+                entry(
+                    "sub",
+                    &[
+                        ("bcachefs.compression", "aa"),
+                        ("bcachefs.data_replicas", "bb"),
+                    ],
+                ),
+                'd',
+                &opts,
+            ),
+            with_effective(entry("sub/f", &[]), 'f', f),
+        ],
+    };
+    assert_eq!(check_inherited(&root, &tree(&opts, &[], &[])), Ok(()));
+    for wrong in [
+        &[("compression", "zstd"), ("data_replicas", "1")][..],
+        &[("compression", "zstd")],
+        &[("compression", "lz4"), ("data_replicas", "2")],
+        &[
+            ("compression", "zstd"),
+            ("data_replicas", "2"),
+            ("nocow", "1"),
+        ],
+    ] {
+        let e = check_inherited(&root, &tree(wrong, &[], &[])).unwrap_err();
+        assert!(e.contains("sub/f: bcachefs"), "{wrong:?}: {e}");
+    }
+    // The top inherits from the directory the copy was made in (here none),
+    // unless the option is its own.
+    let top = [("background_compression", "lz4")];
+    let e = check_inherited(&root, &tree(&opts, &top, &[])).unwrap_err();
+    assert!(e.contains("background_compression"), "{e}");
+    assert_eq!(
+        check_inherited(
+            &root,
+            &tree(&opts, &top, &[("bcachefs.background_compression", "cc")])
+        ),
+        Err(format!(
+            "{}: bcachefs background_compression is the filesystem default, but its directory passes down \"lz4\"",
+            root.join("sub").display()
+        )),
+        "sub inherits it from the top"
+    );
+    // A hardlinked file got its values in whichever directory held it first.
+    let mut linked = tree(&[], &[], &[]);
+    linked.entries.push(entry("g", &[]));
+    linked.entries[3].link = Some(hex(b"sub/f"));
+    assert_eq!(check_inherited(&root, &linked), Ok(()));
+}
+
+#[test]
+fn a_restore_may_not_weaken_bcachefs_durability() {
+    let m = |effective: &[(&str, &str)], xattrs: &[(&str, &str)]| Manifest {
+        entries: vec![with_effective(entry("a.conf", xattrs), 'f', effective)],
+    };
+    let snap = m(&[("compression", "zstd"), ("data_replicas", "2")], &[]);
+    assert_eq!(option_changes(&snap, &snap), Ok(Vec::new()));
+    let moved = m(&[("compression", "lz4"), ("data_replicas", "2")], &[]);
+    assert_eq!(
+        option_changes(&snap, &moved),
+        Ok(vec!["a.conf: compression \"zstd\" -> \"lz4\"".to_string()])
+    );
+    let more = m(&[("compression", "zstd"), ("data_replicas", "3")], &[]);
+    assert_eq!(option_changes(&snap, &more).map(|c| c.len()), Ok(1));
+    for weaker in [
+        m(&[("compression", "zstd"), ("data_replicas", "1")], &[]),
+        m(&[("compression", "zstd")], &[]),
+        m(
+            &[
+                ("compression", "zstd"),
+                ("data_replicas", "2"),
+                ("nocow", "1"),
+            ],
+            &[],
+        ),
+        m(
+            &[
+                ("compression", "zstd"),
+                ("data_checksum", "none"),
+                ("data_replicas", "2"),
+            ],
+            &[],
+        ),
+    ] {
+        let e = option_changes(&snap, &weaker).unwrap_err();
+        assert!(e.starts_with("a.conf: bcachefs "), "{weaker:?}: {e}");
+    }
+    // Not listed is the filesystem's default, which no number is compared with.
+    let e = option_changes(&m(&[], &[]), &m(&[("data_replicas", "3")], &[])).unwrap_err();
+    assert!(e.contains("was the filesystem default"), "{e}");
+
+    // 0.2.x recorded a hash of each effective value.
+    let h = |v: &str| hex(&Sha256::digest(v.as_bytes()));
+    let (two, zstd) = (h("2"), h("zstd"));
+    let old = m(
+        &[],
+        &[
+            ("bcachefs_effective.compression", &zstd),
+            ("bcachefs_effective.data_replicas", &two),
+        ],
+    );
+    assert_eq!(option_changes(&old, &snap), Ok(Vec::new()));
+    assert_eq!(option_changes(&old, &moved).map(|c| c.len()), Ok(1));
+    assert!(
+        option_changes(&old, &more).is_err(),
+        "a hash is not a number"
+    );
+}
+
+#[test]
+fn casefold_and_inodes_32bit_trees_are_not_copied() {
+    for n in [&b"bcachefs.casefold"[..], b"bcachefs.inodes_32bit"] {
+        assert!(not_copyable(n).is_some_and(|w| w.contains("empty directory")));
+    }
+    for n in [&b"bcachefs.compression"[..], b"bcachefs_effective.casefold"] {
+        assert_eq!(not_copyable(n), None);
+    }
+}
+
+/// A restore that cannot put back one bind puts back none of them.
+#[test]
+fn a_refused_restore_leaves_every_bind_as_it_was() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, app, _, mut req) = one_bind(&base);
+    let other = base.join("binds/other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("b.conf"), "v1").unwrap();
+    host.set(
+        181,
+        &format!(
+            "mp0: {},mp=/etc/app\nmp1: {},mp=/etc/other\n",
+            app.display(),
+            other.display()
+        ),
+        "stopped",
+    );
+    req.mounts.push(MountRef {
+        index: 1,
+        source: other.display().to_string(),
+    });
+    let s = store_with(&host, &base.join("store"));
+    s.snapshot(181, &req).unwrap();
+    fs::write(app.join("a.conf"), "v2").unwrap();
+    let p = base.join("store/snapshots/181/upd-1/mp1.manifest.json");
+    let mut m: Manifest = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    m.entries[1].mode = 0o600;
+    fs::write(&p, serde_json::to_vec(&m).unwrap()).unwrap();
+    let e = s.restore(181, "upd-1").unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Internal(m) if m.contains("mp1 does not match")),
+        "{e:?}"
+    );
+    assert_eq!(fs::read_to_string(app.join("a.conf")).unwrap(), "v2");
+    for b in [&app, &other] {
+        assert!(!sibling(b, "restore", "upd-1").unwrap().exists());
+    }
+    let meta = s.list(181, &[]).unwrap().snapshots;
+    assert!(meta[0].replaced.is_empty(), "{meta:?}");
+}
+
+fn effective(p: &Path, name: &str) -> Option<String> {
+    let c = cstr(p).unwrap();
+    xattr_value(&c, format!("bcachefs_effective.{name}").as_bytes())
+        .ok()
+        .map(|v| String::from_utf8(v).unwrap())
+}
+
+fn set_option(p: &Path, name: &str, v: &str) {
+    let c = cstr(p).unwrap();
+    let n = CString::new(format!("bcachefs.{name}")).unwrap();
+    // SAFETY: valid path, name and value buffers.
+    let r = unsafe { libc::setxattr(c.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+    assert_eq!(
+        r,
+        0,
+        "{}: {name}: {}",
+        p.display(),
+        io::Error::last_os_error()
+    );
+}
+
+/// On a real bcachefs directory named by CONCORD_BCACHEFS_DIR, with a store
+/// there too: a file under a directory with its own `data_replicas` and
+/// `compression` gets them in the store and when restored, and a restore
+/// under a parent that now passes down fewer replicas is refused until the
+/// parent has them again. Only `data_replicas` and `compression` are set,
+/// and only inside a temporary directory. Skipped without the variable.
+#[test]
+fn bcachefs_options_of_a_directory_reach_its_copied_contents() {
+    let Some(dir) = std::env::var_os("CONCORD_BCACHEFS_DIR") else {
+        eprintln!("CONCORD_BCACHEFS_DIR not set; skipped");
+        return;
+    };
+    let on = tempfile::tempdir_in(dir).unwrap();
+    let on = fs::canonicalize(on.path()).unwrap();
+    let binds = on.join("binds");
+    fs::create_dir(&binds).unwrap();
+    set_option(&binds, "data_replicas", "2");
+    let (host, bind, _, req) = one_bind(&on);
+    let sub = bind.join("sub");
+    set_option(&sub, "compression", "zstd");
+    set_option(&sub, "data_replicas", "2");
+    fs::create_dir(sub.join("deep")).unwrap();
+    fs::write(sub.join("f"), "f").unwrap();
+    fs::write(sub.join("deep/g"), "g").unwrap();
+    let want = (Some("zstd".to_string()), Some("2".to_string()));
+    let got = |p: &Path| (effective(p, "compression"), effective(p, "data_replicas"));
+    assert_eq!(got(&sub.join("deep/g")), want);
+    assert_ne!(
+        effective(&on, "compression"),
+        want.0,
+        "the copy's parent must pass down another compression"
+    );
+
+    let s = store_with(&host, &on.join("store"));
+    s.snapshot(181, &req).unwrap();
+    let stored = on.join("store/snapshots/181/upd-1/mp0/sub");
+    assert_eq!(got(&stored.join("f")), want);
+    assert_eq!(got(&stored.join("deep/g")), want);
+
+    let before = manifest(&bind).unwrap();
+    fs::write(bind.join("a.conf"), "v2").unwrap();
+    s.restore(181, "upd-1").unwrap();
+    assert_eq!(manifest(&bind).unwrap(), before);
+    assert_eq!(got(&sub.join("f")), want);
+    assert_eq!(got(&sub.join("deep/g")), want);
+
+    fs::write(bind.join("a.conf"), "v3").unwrap();
+    set_option(&binds, "data_replicas", "1");
+    let e = s.restore(181, "upd-1").unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Refused(m) if m.contains("data_replicas was \"2\"")),
+        "{e:?}"
+    );
+    assert_eq!(fs::read_to_string(bind.join("a.conf")).unwrap(), "v3");
+    assert!(!sibling(&bind, "restore", "upd-1").unwrap().exists());
+    set_option(&binds, "data_replicas", "2");
+    s.restore(181, "upd-1").unwrap();
+    assert_eq!(manifest(&bind).unwrap(), before);
 }

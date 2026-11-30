@@ -119,14 +119,33 @@ because host paths cannot be read through the API. Its shape:
   and which `cp --preserve=xattr` failed to set on any other filesystem.
   bcachefs's `bcachefs.*` (options set on that inode itself) are compared: only
   an explicit set adds them, never creation, so a tree that has them can be
-  copied only to a bcachefs store. Then both trees are walked into a manifest
-  (type, mode including setuid/sticky, owner, size, file mtime, link target,
-  device number, every stored xattr, hardlink groups, SHA-256 of every file)
-  and must be equal; the manifest is stored with the copy, and synthesized
-  names in a manifest stored by 0.2.x are ignored when it is compared.
-- A restore copies the snapshot to a sibling of the bind on its own filesystem,
-  checks it against the stored manifest, and swaps it in with one
-  `renameat2(RENAME_EXCHANGE)`, so the bind path never stops existing. What it
+  copied only to a bcachefs store. A new bcachefs inode takes its options from
+  its directory when it is created, and an option set on a directory later
+  does not reach what is already in it, so the agent creates every directory
+  of the copy itself, with its own options, before `cp` fills it. Then both
+  trees are walked into a manifest (type, mode including setuid/sticky, owner,
+  size, file mtime, link target, device number, every stored xattr, hardlink
+  groups, SHA-256 of every file) and must be equal; the manifest is stored with
+  the copy, and synthesized names in a manifest stored by 0.2.x are ignored
+  when it is compared. On bcachefs, every entry of the copy must also carry
+  the options its directory passes down (apart from its own), and the top
+  those of the directory it was made in. The effective values are not compared
+  with the source's: an entry keeps the values it was created with, so a
+  source older than its parent's options differs from any fresh copy of it.
+- A tree with an explicit `bcachefs.casefold` or `bcachefs.inodes_32bit` is
+  refused when it is listed or snapshotted: bcachefs accepts them only on an
+  empty directory, and setting them can turn on an incompatible feature of the
+  store's filesystem.
+- A restore copies every bind of the snapshot to a sibling of the bind on its
+  own filesystem and checks each against the stored manifest before the first
+  is swapped in, each with one `renameat2(RENAME_EXCHANGE)`, so a refusal
+  leaves every bind as it was and the bind path never stops existing. The
+  restored copy takes its bcachefs options from the bind's parent as it is
+  now. The manifest records the source's effective options, and a restore that
+  would change `data_replicas` (other than raising it), `data_checksum`,
+  `erasure_code` or `nocow` is refused, naming the option, so a parent given
+  fewer replicas since the snapshot cannot silently weaken the bind. A changed
+  compression or target follows the parent and is logged. What it
   replaced stays beside the bind (`.<name>.concord-replaced-<id>-<n>`) until the
   snapshot is deleted. A bind that is itself a mount point is refused, since its
   parent is another filesystem. Snapshot ids are chosen by the caller and

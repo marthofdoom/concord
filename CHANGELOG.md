@@ -14,6 +14,18 @@
   when copying and comparing (including in manifests stored by 0.2.x), and
   removes what a restored entry inherits that the snapshot lacks, such as a
   parent's default ACL. A mismatch now names the first entry that differs.
+- Host agent, bcachefs: a file under a directory with its own options
+  (`data_replicas`, `compression`) kept, in the copy, the options of wherever
+  the copy was made, because the directory's options were set after its
+  contents were copied. The agent now creates each directory with its options
+  before filling it, checks that every copied entry carries the options its
+  directory passes down, and refuses a restore that would lower
+  `data_replicas` or change `data_checksum`, `erasure_code` or `nocow` because
+  the bind's parent has other options than when the snapshot was taken. A
+  restore now checks every bind before putting back any.
+- Host agent: a bind with an explicit `bcachefs.casefold` or
+  `bcachefs.inodes_32bit` anywhere in it is refused up front; bcachefs accepts
+  them only on an empty directory.
 - An update stuck at `rollback-failed` resumes with `concordctl oci recover`
   (or `oci rollback`) once the agent is upgraded; a guest started again in
   the meantime is shut down for the restore, as before.
