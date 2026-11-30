@@ -334,8 +334,11 @@ interruption, `oci recover` finishes or undoes the update.
   protected yourself is never touched. The list also records each backup's
   creation time, size and notes (which name the guest); if the storage no
   longer lists the same, because you edited the notes, the guest was renamed,
-  or the VMID now belongs to another guest, the backup stays protected and the
-  output says so. A backup on such a list for another node, which this storage
+  or the VMID now belongs to a guest with another hostname, the backup stays
+  protected and the output says so. A new guest that reuses the VMID *and* the
+  hostname looks the same as the old one (the notes name the guest by
+  hostname), so its first update unprotects the old guest's backup as if it
+  were its own; protect that backup again by hand if you want to keep it. A backup on such a list for another node, which this storage
   also lists (a moved guest on shared storage), is only reported. To release
   Concord's protection by hand:
   `pvesh set /nodes/NODE/storage/STORAGE/content/VOLID --protected 0`.

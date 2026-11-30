@@ -71,6 +71,8 @@ struct State {
     stopping: bool,
     /// Unprotecting answers as usual but changes nothing.
     put_ignored: bool,
+    /// Protecting these volumes again answers as usual but changes nothing.
+    protect_ignored: BTreeSet<String>,
     /// The token holds Datastore.Allocate on the backup storage.
     allocate: bool,
     /// The backup storage's `max-protected-backups`.
@@ -237,6 +239,9 @@ impl State {
                 let o = b.as_object_mut().unwrap();
                 if self.put_ignored {
                 } else if arg("protected") == "1" {
+                    if self.protect_ignored.contains(*volid) {
+                        return Ok(fixture(CONTENT_PUT_PROTECTED));
+                    }
                     o.insert("protected".into(), json!(1));
                 } else {
                     o.remove("protected");

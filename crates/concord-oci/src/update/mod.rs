@@ -96,6 +96,9 @@ pub struct Faults {
     /// Stop dead just before vzdump is sent, after any room was made under
     /// the protected-backup cap.
     pub crash_before_backup: bool,
+    /// Stop dead right after room-making sends an unprotect, before it is
+    /// checked or anything else is journaled.
+    pub crash_after_unprotect: bool,
 }
 
 /// Where the update reports what it is doing while a step takes long.

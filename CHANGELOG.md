@@ -31,12 +31,16 @@
 - When Concord's own protected backup fills the cap and the new backup then
   fails, times out without an archive, or is interrupted, undo and `oci
   recover` protect the earlier backup again and put it back on the list. The
-  backups unprotected to make room are journaled before the unprotect.
+  backups unprotected to make room are journaled just before the unprotect,
+  once each is found still protected and matching; one that you unprotected
+  meanwhile is left as you left it, never protected again.
 - Concord's list records each backup's ctime, size and notes as the storage
   listed them. A backup unprotects only while the storage still lists the same
   and its notes name the guest as it is now; otherwise (notes edited, guest
-  renamed, VMID reused by another guest) it stays protected and the output says
-  so. Lists written before this still load and are checked by their notes and
+  renamed, or the VMID reused by a guest with another hostname) it stays
+  protected and the output says so. A VMID reused by a guest with the same
+  hostname cannot be told apart from the original guest: its updates unprotect
+  the old guest's backup as they would their own. Lists written before this still load and are checked by their notes and
   their time. A backup on another node's list that this storage lists too (a
   moved guest) is reported and left protected. The update also refuses to
   release anything when its new backup is not listed as protected.

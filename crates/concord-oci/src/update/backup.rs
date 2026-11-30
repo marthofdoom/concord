@@ -23,13 +23,18 @@
 //! the user protected is never touched. The list records what the storage
 //! listed for each (ctime, size, notes naming the guest), and a backup that no
 //! longer matches stays protected: its name reused, its notes edited, or its
-//! VMID now another guest's.
+//! VMID now a guest's with another hostname. A guest that reuses both the
+//! VMID and the hostname looks like the old one; nothing PVE lists for a
+//! container tells them apart.
 //!
 //! When Concord's own backups fill the cap, room is made just before vzdump,
-//! so for that run the guest has no protected Concord backup. The ones
-//! unprotected are journaled first; if no new backup comes of the run, undo
-//! (and recover after a crash) protects them again and puts them back on the
-//! list, so the guest is never left with fewer than before.
+//! so for that run the guest has no protected Concord backup. Each one is
+//! journaled once it is found still protected and matching, just before it
+//! is unprotected; if no new backup comes of the run, undo (and recover after
+//! a crash) protects them again and puts them back on the list, so the guest
+//! is never left with fewer than before. One found already unprotected, or no
+//! longer matching, is never journaled: undo protects again only what
+//! Concord itself unprotected, never a backup the owner unprotected.
 //!
 //! The backup is the user's from the moment it exists: rollback, recover and
 //! commit never delete it.
@@ -89,9 +94,11 @@ pub struct BackupJournal {
     /// the guest stays within the storage's protected-backup cap.
     #[serde(default)]
     pub release_first: Vec<String>,
-    /// The list entries of `release_first`, journaled before each is
-    /// unprotected. Undo protects them again unless the run left a new
-    /// backup; they are emptied once that is settled.
+    /// The list entries of `release_first` that Concord unprotects,
+    /// journaled just before each unprotect. Undo protects them again
+    /// unless the run left a new backup. Emptied in the same journal write
+    /// that records the new backup, and one by one as undo protects them
+    /// again, so a non-empty list always means "not settled yet".
     #[serde(default)]
     pub unprotected_first: Vec<ProtectedBackup>,
     /// What became of the earlier updates' protected backups, in words.
@@ -484,11 +491,14 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Unprotects a backup an earlier update protected, so the storage's
-    /// retention applies to it again. Refuses one that is not on Concord's
-    /// list: a backup the user protected is never touched. One that no
-    /// longer matches its entry is kept protected and on the list.
-    pub(super) async fn release(&self, volid: &str) -> Result<Released, UpdateError> {
+    /// Whether a backup on Concord's list may be unprotected: Ok with its
+    /// entry and storage when it is still protected and matches the entry;
+    /// otherwise what became of it. Refuses one that is not on the list: a
+    /// backup the user protected is never touched. Changes nothing.
+    async fn release_check(
+        &self,
+        volid: &str,
+    ) -> Result<Result<(ProtectedBackup, String), Released>, UpdateError> {
         let Some(entry) = read_protected(&self.protected_list())?
             .into_iter()
             .find(|e| e.volid == volid)
@@ -499,42 +509,82 @@ impl Ctx<'_> {
         };
         let vmid = self.j.vmid;
         let storage = volid.split_once(':').map_or(volid, |(s, _)| s);
-        let find = |l: Vec<Listed>| l.into_iter().find(|b| b.volid == volid);
-        let now = find(listed(&self.p, storage, vmid).await.map_err(state)?);
-        let out = match now {
-            None => Released::Gone(format!(
+        let now = listed(&self.p, storage, vmid)
+            .await
+            .map_err(state)?
+            .into_iter()
+            .find(|b| b.volid == volid);
+        Ok(match now {
+            None => Err(Released::Gone(format!(
                 "{volid}, protected by an earlier update, is no longer on its storage"
-            )),
-            Some(b) if !b.protected => Released::Gone(format!(
+            ))),
+            Some(b) if !b.protected => Err(Released::Gone(format!(
                 "{volid}, protected by an earlier update, was already unprotected"
-            )),
+            ))),
             Some(b) => {
                 let guest = guest_name(&self.p.config(vmid).await?, vmid);
-                if let Some(why) = mismatch(&entry, &b, &guest) {
-                    return Ok(Released::Kept(format!(
+                match mismatch(&entry, &b, &guest) {
+                    Some(why) => Err(Released::Kept(format!(
                         "{volid} is on Concord's list but no longer matches what Concord recorded: {why}. It stays protected; unprotect it by hand if it is not needed"
-                    )));
+                    ))),
+                    None => Ok((entry, storage.to_string())),
                 }
-                self.p
-                    .send(
-                        Method::Put,
-                        &["storage", storage, "content", volid],
-                        &[("protected", "0".into())],
-                    )
-                    .await?;
-                let after = find(listed(&self.p, storage, vmid).await.map_err(state)?);
-                if after.is_some_and(|b| b.protected) {
-                    return Err(state(format!(
-                        "{volid} is still protected after unprotecting it"
-                    )));
-                }
-                Released::Unprotected(format!(
-                    "{volid}, protected by an earlier update, is unprotected; the storage's retention applies to it again"
-                ))
             }
-        };
+        })
+    }
+
+    /// Sends the unprotect for a backup `release_check` passed.
+    async fn send_unprotect(&self, volid: &str, storage: &str) -> Result<(), UpdateError> {
+        self.p
+            .send(
+                Method::Put,
+                &["storage", storage, "content", volid],
+                &[("protected", "0".into())],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// After the unprotect: the storage must list it unprotected; then it
+    /// is off Concord's list.
+    async fn confirm_unprotected(
+        &self,
+        volid: &str,
+        storage: &str,
+    ) -> Result<Released, UpdateError> {
+        let after = listed(&self.p, storage, self.j.vmid)
+            .await
+            .map_err(state)?
+            .into_iter()
+            .find(|b| b.volid == volid);
+        if after.is_some_and(|b| b.protected) {
+            return Err(state(format!(
+                "{volid} is still protected after unprotecting it"
+            )));
+        }
         self.forget(volid)?;
-        Ok(out)
+        Ok(Released::Unprotected(format!(
+            "{volid}, protected by an earlier update, is unprotected; the storage's retention applies to it again"
+        )))
+    }
+
+    /// Unprotects a backup an earlier update protected, so the storage's
+    /// retention applies to it again. Refuses one that is not on Concord's
+    /// list: a backup the user protected is never touched. One that no
+    /// longer matches its entry is kept protected and on the list; one gone
+    /// or already unprotected comes off the list.
+    pub(super) async fn release(&self, volid: &str) -> Result<Released, UpdateError> {
+        match self.release_check(volid).await? {
+            Ok((_, storage)) => {
+                self.send_unprotect(volid, &storage).await?;
+                self.confirm_unprotected(volid, &storage).await
+            }
+            Err(r @ Released::Kept(_)) => Ok(r),
+            Err(r) => {
+                self.forget(volid)?;
+                Ok(r)
+            }
+        }
     }
 
     /// Protects again a backup unprotected to make room for a backup that
@@ -557,7 +607,8 @@ impl Ctx<'_> {
                 ));
             }
         }
-        if !b.protected {
+        let was = b.protected;
+        if !was {
             let fail = |why: String| {
                 state(format!(
                     "{volid} was unprotected to make room for this update's backup, which did not come, and protecting it again failed ({why}). Protect it by hand (or free room under the storage's max-protected-backups) and run recover again"
@@ -577,9 +628,15 @@ impl Ctx<'_> {
             }
         }
         self.remember(e.clone())?;
-        Ok(format!(
-            "{volid}, unprotected to make room for this update's backup, which did not come, is protected again and back on Concord's list"
-        ))
+        Ok(if was {
+            format!(
+                "{volid}, which room-making tried to unprotect for this update's backup, which did not come, is protected and on Concord's list"
+            )
+        } else {
+            format!(
+                "{volid}, unprotected to make room for this update's backup, which did not come, is protected again and back on Concord's list"
+            )
+        })
     }
 
     /// The first ERROR line of a task's log, for the failure message.
@@ -615,28 +672,47 @@ impl Ctx<'_> {
             .collect();
         self.bk().before = before.clone();
         self.save(Step::BackingUp)?;
+        let room = |e: String| {
+            state(format!(
+                "making room under the protected-backup cap failed: {e}"
+            ))
+        };
         for v in &b.release_first {
-            // Journaled before the unprotect: whatever happens next, undo
-            // knows what to protect again.
-            if let Some(e) = read_protected(&self.protected_list())?
-                .into_iter()
-                .find(|e| &e.volid == v)
+            let note = match self
+                .release_check(v)
+                .await
+                .map_err(|e| room(e.to_string()))?
             {
-                if !self.bk().unprotected_first.iter().any(|x| &x.volid == v) {
-                    self.bk().unprotected_first.push(e);
+                // Preflight counted it as Concord's; without it there is no
+                // room, and vzdump would only fail at the cap.
+                Err(Released::Kept(n)) => return Err(room(n)),
+                // Gone or unprotected by someone else: Concord did not
+                // unprotect it, so undo must not protect it again. It is
+                // never journaled.
+                Err(r) => {
+                    self.forget(v)?;
+                    r.note()
                 }
-                if let Some(f) = &self.file {
-                    f.write(&self.j)?;
+                Ok((e, storage)) => {
+                    // Journaled before the unprotect: whatever happens
+                    // next, undo knows what to protect again.
+                    if !self.bk().unprotected_first.iter().any(|x| &x.volid == v) {
+                        self.bk().unprotected_first.push(e);
+                    }
+                    if let Some(f) = &self.file {
+                        f.write(&self.j)?;
+                    }
+                    self.send_unprotect(v, &storage)
+                        .await
+                        .map_err(|e| room(e.to_string()))?;
+                    if self.o.faults.crash_after_unprotect {
+                        return Err(UpdateError::Crashed(Step::BackingUp));
+                    }
+                    self.confirm_unprotected(v, &storage)
+                        .await
+                        .map_err(|e| room(e.to_string()))?
+                        .note()
                 }
-            }
-            let room = |e: String| {
-                state(format!(
-                    "making room under the protected-backup cap failed: {e}"
-                ))
-            };
-            let note = match self.release(v).await.map_err(|e| room(e.to_string()))? {
-                Released::Kept(n) => return Err(room(n)),
-                r => r.note(),
             };
             self.progress(&note);
             self.bk().released.push(note);
@@ -751,7 +827,11 @@ impl Ctx<'_> {
         if b.protected {
             self.remember(self.entry(found))?;
         }
+        // The backups unprotected to make room are released for good: the
+        // new one stands in for them. Cleared in the write that records it,
+        // so no crash leaves a journal that has both.
         self.bk().volid = Some(volid.clone());
+        self.bk().unprotected_first.clear();
         self.save(Step::BackedUp)?;
         self.progress(&format!(
             "backup done in {} s: {volid}",
@@ -861,6 +941,7 @@ impl Ctx<'_> {
             [one] => {
                 self.remember(self.entry(one))?;
                 self.bk().volid = Some(one.volid.clone());
+                self.bk().unprotected_first.clear();
                 if let Some(f) = &self.file {
                     f.write(&self.j)?;
                 }
