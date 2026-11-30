@@ -1,0 +1,204 @@
+//! The agent's HTTPS API. Every route but health needs the bearer token.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use concord_core::agent::{ApiError, Health, SnapshotRequest};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use hyper_util::service::TowerToHyperService;
+use serde::Deserialize;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+
+use crate::auth::{Auth, Verdict};
+use crate::store::{AgentError, Store};
+
+#[derive(Clone)]
+pub struct App {
+    pub store: Arc<Store>,
+    pub auth: Arc<Auth>,
+}
+
+#[derive(Clone, Copy)]
+struct Peer(SocketAddr);
+
+fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(ApiError { error: msg.into() })).into_response()
+}
+
+impl IntoResponse for AgentError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            AgentError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AgentError::NotFound(_) => StatusCode::NOT_FOUND,
+            AgentError::Conflict(_) => StatusCode::CONFLICT,
+            AgentError::Refused(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            AgentError::NoSpace(_) => StatusCode::INSUFFICIENT_STORAGE,
+            AgentError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        fail(status, self.to_string())
+    }
+}
+
+async fn gate(State(app): State<App>, req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<Peer>().map(|p| p.0.ip());
+    let header = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok());
+    let Some(ip) = peer else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "no peer address");
+    };
+    match app.auth.check(ip, header) {
+        Verdict::Allowed => next.run(req).await,
+        Verdict::Denied => {
+            tracing::warn!(%ip, path = %req.uri().path(), "refused: bad or missing token");
+            fail(StatusCode::UNAUTHORIZED, "a valid bearer token is required")
+        }
+        Verdict::Throttled => fail(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts"),
+    }
+}
+
+/// Runs a store operation off the async threads: copies take as long as
+/// the data does.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, AgentError> + Send + 'static,
+) -> Result<T, AgentError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AgentError::Internal(e.to_string()))?
+}
+
+#[derive(Deserialize)]
+struct SizeQuery {
+    /// Comma-separated mount indices to size.
+    size: Option<String>,
+}
+
+async fn list(
+    State(app): State<App>,
+    Path(vmid): Path<u32>,
+    Query(q): Query<SizeQuery>,
+) -> Response {
+    let size: Result<Vec<u16>, _> = q
+        .size
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect();
+    let Ok(size) = size else {
+        return AgentError::BadRequest("size takes mount indices".into()).into_response();
+    };
+    let s = app.store.clone();
+    match blocking(move || s.list(vmid, &size)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn snapshot(
+    State(app): State<App>,
+    Path(vmid): Path<u32>,
+    Json(req): Json<SnapshotRequest>,
+) -> Response {
+    tracing::info!(vmid, id = %req.id, mounts = ?req.mounts, "snapshot requested");
+    let s = app.store.clone();
+    match blocking(move || s.snapshot(vmid, &req)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            tracing::warn!(vmid, error = %e, "snapshot refused");
+            e.into_response()
+        }
+    }
+}
+
+async fn restore(State(app): State<App>, Path((vmid, id)): Path<(u32, String)>) -> Response {
+    tracing::info!(vmid, %id, "restore requested");
+    let s = app.store.clone();
+    match blocking(move || s.restore(vmid, &id)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            tracing::warn!(vmid, error = %e, "restore refused");
+            e.into_response()
+        }
+    }
+}
+
+async fn remove(State(app): State<App>, Path((vmid, id)): Path<(u32, String)>) -> Response {
+    let s = app.store.clone();
+    match blocking(move || s.delete(vmid, &id)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn health() -> Json<Health> {
+    Json(Health {
+        ok: true,
+        version: concord_core::VERSION.into(),
+    })
+}
+
+pub fn router(app: App) -> Router {
+    let gated = Router::new()
+        .route("/v1/binds/{vmid}", get(list))
+        .route("/v1/binds/{vmid}/snapshot", post(snapshot))
+        .route("/v1/binds/{vmid}/restore/{id}", post(restore))
+        .route("/v1/binds/{vmid}/snapshot/{id}", delete(remove))
+        .route_layer(middleware::from_fn_with_state(app.clone(), gate));
+    Router::new()
+        .route("/v1/health", get(health))
+        .merge(gated)
+        .with_state(app)
+}
+
+/// Accepts TLS connections until the process is told to stop.
+pub async fn serve(listener: TcpListener, tls: TlsAcceptor, app: Router) -> anyhow::Result<()> {
+    // Callers are a handful of Concord instances; this only bounds a flood.
+    let slots = Arc::new(tokio::sync::Semaphore::new(32));
+    loop {
+        let (tcp, peer) = listener.accept().await?;
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let tls = tls.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(10), tls.accept(tcp)).await
+            else {
+                return;
+            };
+            let svc = app.map_request(move |mut r: Request<hyper::body::Incoming>| {
+                r.extensions_mut().insert(Peer(peer));
+                r.map(axum::body::Body::new)
+            });
+            let mut b = auto::Builder::new(TokioExecutor::new());
+            b.http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10));
+            let _ = b
+                .http1_only()
+                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(svc))
+                .await;
+        });
+    }
+}
+
+#[cfg(test)]
+pub fn test_peer(r: &mut Request, ip: &str) {
+    r.extensions_mut()
+        .insert(Peer(SocketAddr::new(ip.parse().unwrap(), 1)));
+}

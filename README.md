@@ -94,7 +94,7 @@ crates/concord-config   configuration file and token secrets
 crates/concord-inventory  polls the hosts; one snapshot of the estate
 crates/concord-oci      what of a container must survive replacing its image
 crates/concordctl       command-line client of the API        → binary `concordctl`
-crates/concord-agent    host-side watchdog, no runtime deps   → binary `concord-agent`
+crates/concord-agent    host agent: copies configuration binds → binary `concord-agent`
 crates/concord-pve      PVE API client: token auth, certificate pinning, mock
 testbed/                nested-PVE test estate and its dashboard (docs/TESTBED.md)
 docs/                   ARCHITECTURE.md (mechanism) · APPLIANCE.md (island appliance, spec) · TESTBED.md (test estate)
@@ -107,10 +107,13 @@ picture, costing almost nothing and ready to be promoted with nothing to
 rebuild. Dormant instances will serve the UI read-only, so any host's address is a
 working entry point.
 
-`concord-agent` will be a single static binary on the PVE host, scoped to what the
-container structurally cannot do (today it only logs a line) — restart the container Concord is running in,
-and report host facts the PVE API does not expose, such as whether a
-storage module built through DKMS actually resolves for the running kernel.
+`concord-agent` is a single binary on the PVE host, scoped to what the
+container structurally cannot do. Today that is copying a guest's configuration
+bind mounts so an OCI update can put them back on rollback
+(`deploy/agent/install.sh`, docs/DEPLOY.md). Still to come: restarting the
+container Concord is running in, and reporting host facts the PVE API does not
+expose, such as whether a storage module built through DKMS actually resolves
+for the running kernel.
 
 ## Building
 

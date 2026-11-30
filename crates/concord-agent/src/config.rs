@@ -1,0 +1,100 @@
+//! The agent's config file, written by `concord-agent init`.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_PATH: &str = "/etc/concord-agent/agent.toml";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    /// PEM certificate and key; callers pin the certificate's SHA-256.
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// Hex SHA-256 of the bearer token. The token itself is never stored.
+    pub token_hash: PathBuf,
+    /// Snapshots live under `<store>/snapshots`; it must be on host storage
+    /// with room for a full copy of every configuration bind.
+    pub store: PathBuf,
+    /// Where PVE keeps this node's container configs.
+    #[serde(default = "default_lxc_dir")]
+    pub lxc_config_dir: PathBuf,
+    #[serde(default = "default_pct")]
+    pub pct: PathBuf,
+    #[serde(default = "default_cp")]
+    pub cp: PathBuf,
+    /// Bytes left free on the target filesystem beyond a full copy.
+    #[serde(default = "default_margin")]
+    pub margin_bytes: u64,
+}
+
+fn default_lxc_dir() -> PathBuf {
+    "/etc/pve/lxc".into()
+}
+fn default_pct() -> PathBuf {
+    "/usr/sbin/pct".into()
+}
+fn default_cp() -> PathBuf {
+    "/usr/bin/cp".into()
+}
+fn default_margin() -> u64 {
+    1 << 30
+}
+
+impl Config {
+    /// Defaults for a config kept in `dir`.
+    pub fn defaults(dir: &Path) -> Self {
+        Config {
+            listen: SocketAddr::from(([0, 0, 0, 0], concord_core::agent::DEFAULT_PORT)),
+            cert: dir.join("tls.pem"),
+            key: dir.join("tls.key"),
+            token_hash: dir.join("token.sha256"),
+            store: "/var/lib/concord-agent".into(),
+            lxc_config_dir: default_lxc_dir(),
+            pct: default_pct(),
+            cp: default_cp(),
+            margin_bytes: default_margin(),
+        }
+    }
+
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let c: Config =
+            toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        for (what, p) in [
+            ("cert", &c.cert),
+            ("key", &c.key),
+            ("token_hash", &c.token_hash),
+            ("store", &c.store),
+            ("lxc_config_dir", &c.lxc_config_dir),
+        ] {
+            if !p.is_absolute() {
+                anyhow::bail!("{}: {what} must be an absolute path", path.display());
+            }
+        }
+        Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_and_rejects_unknown_keys() {
+        let c = Config::defaults(Path::new("/etc/concord-agent"));
+        let text = toml::to_string(&c).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.toml");
+        std::fs::write(&p, &text).unwrap();
+        assert_eq!(Config::load(&p).unwrap(), c);
+        std::fs::write(&p, format!("{text}\nextra = 1\n")).unwrap();
+        assert!(Config::load(&p).is_err());
+        std::fs::write(&p, text.replace("/var/lib/concord-agent", "rel")).unwrap();
+        assert!(Config::load(&p).is_err());
+    }
+}

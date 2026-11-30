@@ -1,6 +1,6 @@
 [package]
 name = "concord-agent"
-description = "Host agent, not built yet: will keep Concord's own container alive on the PVE node."
+description = "Host agent: copies a guest's configuration bind mounts for the OCI update's restore point."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,15 +8,40 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[lib]
+name = "concord_agent"
+path = "src/lib.rs"
+
 [[bin]]
 name = "concord-agent"
 path = "src/main.rs"
 
-# Kept deliberately minimal. This binary is dropped onto a Proxmox host, where
-# adding runtime dependencies is not acceptable — it must be a single static
-# file plus a systemd unit.
+# This binary runs as root on a Proxmox host and is meant to ship as one
+# static file plus a systemd unit, so it uses only crates already in the
+# workspace and links nothing at runtime beyond libc. It shells out to two
+# host tools that every PVE node has: `pct` (guest status) and GNU `cp`.
 [dependencies]
 concord-core = { path = "../concord-core" }
 anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.2"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+libc = "0.2"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

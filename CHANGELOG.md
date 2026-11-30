@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Host agent (`concord-agent`, `deploy/agent/install.sh`): on the PVE host, over
+  pinned HTTPS with a bearer token, it copies a guest's configuration bind mounts
+  and puts them back. The OCI update uses it: `--config-bind` with `--agent-*`
+  makes a guest whose configuration lives in a bind mount updatable; the guest is
+  stopped during the copy, and a rollback restores the binds.
+- `concordctl agent binds` and `agent delete-snapshot`.
+
 ## 0.1.1
 
 - A container whose config sets environment variables no longer shows a

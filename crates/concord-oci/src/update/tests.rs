@@ -387,7 +387,7 @@ impl State {
                         g.running = true;
                         g.uptime = 0;
                     }
-                    "stop" => g.running = false,
+                    "stop" | "shutdown" => g.running = false,
                     _ => panic!("unexpected {op}"),
                 }
                 self.gen += 1;
@@ -1484,3 +1484,4 @@ async fn a_configured_platform_the_guest_does_not_run_is_refused() {
         .insert("arch".into(), json!("arm64"));
     adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
 }
+mod binds;

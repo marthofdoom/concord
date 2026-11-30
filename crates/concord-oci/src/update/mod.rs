@@ -17,17 +17,23 @@
 //! A journal is on disk before the first change and after every step, so
 //! [`recover`] can finish or undo from any point.
 
+mod agent;
+mod binds;
 mod journal;
 mod merge;
 #[cfg(test)]
 mod tests;
 
+pub use agent::{AgentCallError, BindAgent, HttpAgent};
+pub use binds::{BindJournal, BindPoint};
 pub use journal::{journal_path, parked_path, Journal, JournalError, Parked, Step};
 
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use concord_core::agent::MountRef;
 use concord_pve::{api_path, wait_for_task, Method, PveApi, PveError};
 use serde_json::Value;
 
@@ -64,8 +70,11 @@ const GIB: u64 = 1 << 30;
 pub enum BindClass {
     /// Bulk data that stays where it is on the host.
     Bulk,
-    /// Configuration that would have to be copied, which needs the host agent.
+    /// Configuration, copied by the host agent while the guest is stopped
+    /// and put back on rollback.
     Configuration,
+    /// Mounted read-only (`ro=1`), so the guest cannot change it; checked.
+    ReadOnly,
 }
 
 /// Deliberate failures, for tests and the live forced rollback.
@@ -78,6 +87,8 @@ pub struct Faults {
     /// Act as an operator would between the preflight and the swap: add a
     /// variable to the guest's env, which the swap must then refuse over.
     pub edit_env_before_swap: bool,
+    /// Stop dead at this point of the bind copy or restore.
+    pub crash_bind: Option<BindPoint>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +109,9 @@ pub struct UpdateOptions {
     pub backup_max_age: Duration,
     /// Bind mount sources by class; an unlisted bind refuses the update.
     pub binds: Vec<(String, BindClass)>,
+    /// The host agent of `node`, needed when the guest has configuration
+    /// binds.
+    pub agent: Option<Arc<dyn BindAgent>>,
     /// Without the old image's config the user's own entrypoint and env
     /// changes cannot be told from the image's; this takes the new image's as
     /// they are.
@@ -126,6 +140,7 @@ impl UpdateOptions {
             scratch_pool: None,
             backup_max_age: Duration::from_secs(24 * 3600),
             binds: Vec::new(),
+            agent: None,
             accept_image_defaults: false,
             poll_interval: Duration::from_secs(1),
             task_timeout: Duration::from_secs(30 * 60),
@@ -238,6 +253,13 @@ impl Plan {
                 }
             ),
         ];
+        if let Some(b) = &j.binds {
+            out.push(format!(
+                "configuration binds {} copied by the host agent as snapshot {}; the guest is stopped for the copy",
+                b.keys(),
+                b.snapshot_id
+            ));
+        }
         out.extend(self.notes.iter().cloned());
         out
     }
@@ -608,6 +630,8 @@ pub async fn preflight(
 
     let mut rootfs: Option<(String, String, u64)> = None;
     let mut park_key = None;
+    let mut config_binds: Vec<MountRef> = Vec::new();
+    let mut bind_plan = None;
     if let Some(l) = &layout {
         if l.flag("protection") == Some(true) {
             why.push("the guest is protected; PVE refuses to change its volumes".into());
@@ -636,12 +660,23 @@ pub async fn preflight(
                         why.push(format!("{key} is left out of backups (backup=1 is not set), so the required backup does not protect it"));
                     }
                 }
-                (MountSlot::Mp(_), MountSource::Bind(src) | MountSource::Device(src)) => {
+                (MountSlot::Mp(i), MountSource::Bind(src) | MountSource::Device(src)) => {
+                    let ro = m.property.flag("ro") == Some(true);
                     match o.binds.iter().find(|(s, _)| s == src.expose()).map(|(_, c)| *c) {
                         Some(BindClass::Bulk) => {}
-                        Some(BindClass::Configuration) => why.push(format!(
-                            "{key} is a configuration bind mount; copying it needs the host agent, which Concord does not have yet"
+                        Some(BindClass::ReadOnly) if ro => {}
+                        Some(BindClass::ReadOnly) => why.push(format!(
+                            "{key} was classified read-only but is not mounted with ro=1"
                         )),
+                        Some(BindClass::Configuration) if matches!(m.source, MountSource::Device(_)) => why.push(format!(
+                            "{key} is a device mount; the host agent copies directories only"
+                        )),
+                        Some(BindClass::Configuration) => config_binds.push(MountRef {
+                            index: *i,
+                            source: src.expose().to_string(),
+                        }),
+                        // Nothing the guest can write needs a copy.
+                        None if ro => {}
                         None => why.push(format!(
                             "{key} is a bind mount nobody classified; classify its source as bulk or configuration"
                         )),
@@ -656,6 +691,7 @@ pub async fn preflight(
         if park_key.is_none() {
             why.push("every unusedN slot is taken".into());
         }
+        bind_plan = binds::plan(o, std::mem::take(&mut config_binds), &mut why).await;
     }
 
     let (status, _) = p.status(o.vmid).await?;
@@ -868,6 +904,7 @@ pub async fn preflight(
             new_stamp: None,
             step: Step::Planned,
             error: None,
+            binds: bind_plan,
         },
         notes,
     })
@@ -1325,7 +1362,7 @@ impl Ctx<'_> {
     /// Removes what the update created. The guest's own config and volumes
     /// are not touched: the only volume of the guest removed is the one the
     /// move added, and only when the facts on PVE show the move happened.
-    async fn undo(&mut self) -> Result<Vec<String>, UpdateError> {
+    async fn undo_volumes(&mut self) -> Result<Vec<String>, UpdateError> {
         let mut notes = Vec::new();
         if self.j.step >= Step::SwapRequested {
             match self.swap_state().await? {
@@ -1514,6 +1551,9 @@ impl Ctx<'_> {
                     .put(self.j.vmid, &[("env", format!("{env}CONCORD_EDIT=1"))])
                     .await?;
             }
+            // The copy stops the guest; the config is read after it, so the
+            // drift check also covers the time the copy took.
+            self.snapshot_binds().await?;
             let cfg = self.p.config(self.j.vmid).await?;
             let drift = self.drift(&cfg).await?;
             if !drift.is_empty() {
@@ -1603,6 +1643,7 @@ impl Ctx<'_> {
                 self.finish()?;
                 Ok(notes)
             }
+            Err(e @ UpdateError::Crashed(_)) => Err(e),
             Err(e) => {
                 let vmid = self.j.vmid;
                 let stop = match self.p.guest_post(vmid, &["status", "stop"], &[]).await {
@@ -1665,7 +1706,7 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    async fn rollback_steps(&mut self) -> Result<Vec<String>, UpdateError> {
+    async fn rollback_volumes(&mut self) -> Result<Vec<String>, UpdateError> {
         let mut notes = Vec::new();
         match self.swap_state().await? {
             Swap::NotTaken => {}
@@ -1853,6 +1894,7 @@ async fn commit_ctx(c: &mut Ctx<'_>) -> Result<Outcome, UpdateError> {
             )))
         }
     }
+    c.drop_bind_snapshot().await?;
     c.finish()?;
     Ok(Outcome::Committed {
         freed: c.j.old_volid.clone(),

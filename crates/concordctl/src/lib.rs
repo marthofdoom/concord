@@ -87,6 +87,120 @@ pub enum Command {
     /// Container images: from the registry, and their update on a PVE host.
     #[command(subcommand)]
     Oci(OciCommand),
+    /// The host agent on a PVE node: what it sees and holds.
+    #[command(subcommand)]
+    Agent(AgentCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentCommand {
+    /// A guest's bind mounts, status and bind snapshots as the agent sees them.
+    Binds {
+        #[command(flatten)]
+        agent: AgentArgs,
+        #[arg(long)]
+        vmid: u32,
+        /// Also size the binds at these mount indices (repeatable).
+        #[arg(long)]
+        size: Vec<u16>,
+    },
+    /// Deletes a bind snapshot and what its restores set aside beside the
+    /// bind. Without --yes it only shows the snapshot.
+    DeleteSnapshot {
+        #[command(flatten)]
+        agent: AgentArgs,
+        #[arg(long)]
+        vmid: u32,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// How to reach a node's host agent; all three or none.
+#[derive(clap::Args, Debug, Clone)]
+pub struct AgentArgs {
+    /// `https://<node address>:8017`.
+    #[arg(long)]
+    pub agent_url: Option<String>,
+    /// The SHA-256 `concord-agent fingerprint` printed at install.
+    #[arg(long)]
+    pub agent_fingerprint: Option<String>,
+    /// A file holding the agent's bearer token (mode 0600).
+    #[arg(long)]
+    pub agent_token_file: Option<PathBuf>,
+    /// Bounds one agent call, a full copy included.
+    #[arg(long, default_value_t = 3600)]
+    pub agent_timeout_secs: u64,
+}
+
+fn host_agent(a: &AgentArgs) -> Result<Option<std::sync::Arc<dyn update::BindAgent>>, CtlError> {
+    let (url, pin, token) = match (&a.agent_url, &a.agent_fingerprint, &a.agent_token_file) {
+        (None, None, None) => return Ok(None),
+        (Some(u), Some(f), Some(t)) => (u, f, t),
+        _ => {
+            return Err(CtlError::Config(
+                "--agent-url, --agent-fingerprint and --agent-token-file go together".into(),
+            ))
+        }
+    };
+    let pin: Fingerprint = pin
+        .parse()
+        .map_err(|e: concord_pve::PveError| CtlError::Config(e.to_string()))?;
+    let token = Zeroizing::new(
+        std::fs::read_to_string(token)
+            .map_err(|e| CtlError::Config(format!("{}: {e}", token.display())))?,
+    );
+    let agent = update::HttpAgent::new(
+        url,
+        pin,
+        token.to_string(),
+        Duration::from_secs(a.agent_timeout_secs),
+    )
+    .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+    Ok(Some(std::sync::Arc::new(agent)))
+}
+
+async fn agent_cmd(cmd: &AgentCommand) -> Result<String, CtlError> {
+    let (a, vmid) = match cmd {
+        AgentCommand::Binds { agent, vmid, .. }
+        | AgentCommand::DeleteSnapshot { agent, vmid, .. } => (agent, *vmid),
+    };
+    let agent = host_agent(a)?.ok_or_else(|| {
+        CtlError::Config(
+            "--agent-url, --agent-fingerprint and --agent-token-file are required".into(),
+        )
+    })?;
+    let fail = |e: update::AgentCallError| CtlError::Config(sanitize(&e.to_string()));
+    match cmd {
+        AgentCommand::Binds { size, .. } => {
+            let b = agent.binds(vmid, size).await.map_err(fail)?;
+            Ok(sanitize(
+                &serde_json::to_string_pretty(&b).map_err(|e| CtlError::Decode(e.to_string()))?,
+            ))
+        }
+        AgentCommand::DeleteSnapshot { id, yes, .. } => {
+            let b = agent.binds(vmid, &[]).await.map_err(fail)?;
+            let Some(s) = b.snapshots.iter().find(|s| &s.id == id) else {
+                return Ok(format!(
+                    "guest {vmid} has no bind snapshot {}",
+                    sanitize(id)
+                ));
+            };
+            let what = format!(
+                "bind snapshot {} of guest {vmid}: {} bind(s), {} replaced copies",
+                sanitize(id),
+                s.mounts.len(),
+                s.replaced.len()
+            );
+            if !*yes {
+                return Ok(format!("would delete {what}; add --yes"));
+            }
+            agent.delete(vmid, id).await.map_err(fail)?;
+            Ok(format!("deleted {what}"))
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -134,6 +248,10 @@ pub enum OciCommand {
         /// A bind mount source that holds bulk data (repeatable).
         #[arg(long)]
         bulk_bind: Vec<String>,
+        /// A bind mount source that holds configuration: the host agent
+        /// copies it while the guest is stopped (repeatable).
+        #[arg(long)]
+        config_bind: Vec<String>,
         /// Take the new image's entrypoint and environment as they are when
         /// the old image's config is no longer available.
         #[arg(long)]
@@ -222,6 +340,10 @@ pub struct UpdateArgs {
     /// The storage templates are pulled to; default the first scratch storage.
     #[arg(long)]
     pub template_storage: Option<String>,
+    /// The host agent of the guest's node; needed with --config-bind, and
+    /// by commit, rollback and recover of such an update.
+    #[command(flatten)]
+    pub agent: AgentArgs,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -424,6 +546,10 @@ fn decode<T: for<'de> Deserialize<'de>>(v: Value) -> Result<T, CtlError> {
 /// Runs one command, writing its output to `out`.
 pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
     let (path, query): (String, Vec<(&str, &str)>) = match &cli.command {
+        Command::Agent(cmd) => {
+            let text = agent_cmd(cmd).await?;
+            return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
+        }
         Command::Oci(cmd) => {
             let text = oci(cmd, cli.json).await?;
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
@@ -658,6 +784,7 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
                 .parse()
                 .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?,
         );
+        o.agent = host_agent(&a.agent)?;
         return Ok((Box::new(t.connect().await?), o));
     }
     let Some(path) = &a.harness else {
@@ -676,6 +803,7 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
     o.template_prefix = h.name_prefix.clone();
     o.scratch_vmids = h.vmid_first..=h.vmid_last;
     o.scratch_pool = Some(h.pool.clone());
+    o.agent = host_agent(&a.agent)?;
     let api = concord_harness::connect(&h).await.map_err(|e| cfg(&e))?;
     Ok((Box::new(api), o))
 }
@@ -765,6 +893,7 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
             to,
             backup_max_age_hours,
             bulk_bind,
+            config_bind,
             accept_image_defaults,
             force_rollback,
             ..
@@ -779,6 +908,11 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
             o.binds = bulk_bind
                 .iter()
                 .map(|b| (b.clone(), BindClass::Bulk))
+                .chain(
+                    config_bind
+                        .iter()
+                        .map(|b| (b.clone(), BindClass::Configuration)),
+                )
                 .collect();
             o.accept_image_defaults = *accept_image_defaults;
             o.faults.fail_verify = *force_rollback;
@@ -1243,7 +1377,7 @@ struct GuestRow {
 fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
     Ok(match cmd {
         // Handled without the server.
-        Command::Layout { .. } | Command::Oci(_) => {
+        Command::Layout { .. } | Command::Oci(_) | Command::Agent(_) => {
             return Err(CtlError::Decode("no response".into()))
         }
         Command::Version => body
@@ -1482,6 +1616,12 @@ mod tests {
             journal_dir: d.path().into(),
             vmid: 9181,
             template_storage: None,
+            agent: AgentArgs {
+                agent_url: None,
+                agent_fingerprint: None,
+                agent_token_file: None,
+                agent_timeout_secs: 3600,
+            },
         };
         let e = update_target(&a).await.err().unwrap();
         assert!(e.to_string().contains("scratch VMID range"), "{e}");
