@@ -74,23 +74,32 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
 
+      # Static, like concordctl: one binary runs on any PVE host's glibc.
+      - name: Build the host agent
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p concord-agent
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+
       - name: Upgrade and rollback against a stub container
         run: deploy/ct/tests/upgrade.sh
 
       - name: Tokens, enrolment and host changes against stub commands
         run: deploy/ct/tests/enroll.sh
 
+      - name: Host agent installer against stub commands
+        run: deploy/agent/tests/install.sh
+
       - name: Release script tests
         run: scripts/tests/release.sh
 
-      # The agent binary (CON-44) is deliberately not shipped yet.
       - name: Assemble and verify
         id: pack
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           scripts/release.sh assemble --version "$VERSION" --template-dir "$RUNNER_TEMP/ct" \
-            --concordctl target/x86_64-unknown-linux-musl/release/concordctl --out "$RUNNER_TEMP/release"
+            --concordctl target/x86_64-unknown-linux-musl/release/concordctl \
+            --agent target/x86_64-unknown-linux-musl/release/concord-agent --out "$RUNNER_TEMP/release"
           echo "sums=$(sha256sum "$RUNNER_TEMP/release/SHA256SUMS" | cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

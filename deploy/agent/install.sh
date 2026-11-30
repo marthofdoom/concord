@@ -2,8 +2,8 @@
 # Installs Concord's host agent on this Proxmox VE host, explicitly: nothing
 # installs it for you, and it never goes inside a guest.
 #
-#   install.sh [--dry-run] [--binary PATH] [--listen ADDR:PORT] [--store DIR]
-#              [--rotate-token]
+#   install.sh [--dry-run] [--binary PATH] [--sums FILE] [--listen ADDR:PORT]
+#              [--store DIR] [--rotate-token]
 #   install.sh --remove [--dry-run] [--force]
 #
 # Idempotent: a rerun replaces only what changed and restarts only then. The
@@ -12,6 +12,10 @@
 # --remove refuses while the store holds bind snapshots (they are restore
 # points of updates in progress) unless --force. It removes only what this
 # script made: the store is marked at install and must still carry the mark.
+#
+# From a release (this file shipped as concord-agent-install.sh) the binary
+# must match the `concord-agent` line of SHA256SUMS: --sums, or the one beside
+# this script. From a checkout a SHA256SUMS is checked when given.
 set -euo pipefail
 
 R=${CONCORD_AGENT_ROOT:-}
@@ -23,7 +27,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 MARK=.concord-agent-store
 dry=0 remove=0 force=0 rotate=0 store_given=0
-binary="" listen="0.0.0.0:8017" store=/var/lib/concord-agent
+binary="" sums="" listen="0.0.0.0:8017" store=/var/lib/concord-agent
 while (($#)); do
 	case $1 in
 	--dry-run) dry=1 ;;
@@ -31,15 +35,45 @@ while (($#)); do
 	--force) force=1 ;;
 	--rotate-token) rotate=1 ;;
 	--binary) binary=${2:?}; shift ;;
+	--sums) sums=${2:?}; shift ;;
 	--listen) listen=${2:?}; shift ;;
 	--store) store=${2:?}; store_given=1; shift ;;
-	-h | --help) sed -n '2,15p' "$0"; exit 0 ;;
+	-h | --help) sed -n '2,19p' "$0"; exit 0 ;;
 	*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 	shift
 done
 
 die() { echo "install.sh: $*" >&2; exit 1; }
+# The unit lives here, not in a file beside the script, so the one installer
+# a release ships is complete on its own.
+unit_text() {
+	cat <<'UNIT'
+[Unit]
+Description=Concord host agent
+Documentation=https://github.com/marthofdoom/concord/blob/main/docs/DEPLOY.md
+# It reads guest configs from /etc/pve.
+Requires=pve-cluster.service
+After=pve-cluster.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/concord-agent --config /etc/concord-agent/agent.toml serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# Root is needed to read and restore bind sources with their ownership, and
+# those may be anywhere on the host, so the filesystem is not narrowed (no
+# ProtectSystem, no PrivateTmp: a bind under /var/tmp must be the real one).
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
 say() { echo "$*"; }
 # Runs a change, or in a dry run says it would.
 act() { if ((dry)); then say "would: $*"; else "$@"; fi; }
@@ -124,14 +158,36 @@ if [[ -z $binary ]]; then
 	done
 fi
 [[ -n $binary && -x $binary ]] || die "no agent binary; pass --binary PATH"
+[[ -z $sums && -f $here/SHA256SUMS ]] && sums=$here/SHA256SUMS
+if [[ -z $sums && ${BASH_SOURCE[0]##*/} == concord-agent-install.sh ]]; then
+	die "no SHA256SUMS beside this script; keep the release files together or pass --sums FILE"
+fi
+want=
+if [[ -n $sums ]]; then
+	want=$(awk '$2 == "concord-agent" || $2 == "*concord-agent" { print $1 }' "$sums")
+	[[ $want =~ ^[0-9a-f]{64}$ ]] || die "$sums has no single concord-agent line"
+	[[ $(sha256sum <"$binary" | cut -d' ' -f1) == "$want" ]] ||
+		die "$binary does not match the concord-agent checksum in $sums; not installing it"
+	say "checked $binary against $sums"
+fi
 
 changed=0
 if ! cmp -s "$binary" "$BIN"; then
 	act install -D -m 0755 "$binary" "$BIN"
+	# Checked again where it landed: the source could change after the check.
+	if ((!dry)) && [[ -n $want && $(sha256sum <"$BIN" | cut -d' ' -f1) != "$want" ]]; then
+		rm -f -- "$BIN"
+		die "the installed binary no longer matches $sums; removed it"
+	fi
 	changed=1
 fi
-if ! cmp -s "$here/concord-agent.service" "$UNIT"; then
-	act install -D -m 0644 "$here/concord-agent.service" "$UNIT"
+if ! cmp -s <(unit_text) "$UNIT"; then
+	if ((dry)); then
+		say "would: install $UNIT"
+	else
+		install -d "${UNIT%/*}"
+		unit_text >"$UNIT.new" && chmod 0644 "$UNIT.new" && mv -f -- "$UNIT.new" "$UNIT"
+	fi
 	act systemctl daemon-reload
 	changed=1
 fi

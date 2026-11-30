@@ -1,13 +1,52 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
-- Host agent (`concord-agent`, `deploy/agent/install.sh`): on the PVE host, over
-  pinned HTTPS with a bearer token, it copies a guest's configuration bind mounts
-  and puts them back. The OCI update uses it: `--config-bind` with `--agent-*`
-  makes a guest whose configuration lives in a bind mount updatable; the guest is
-  stopped during the copy, and a rollback restores the binds.
-- `concordctl agent binds` and `agent delete-snapshot`.
+- OCI image tracking: `concordctl oci resolve` shows what a reference means now
+  (digests and image config), `oci check` and `oci status` say whether a guest's
+  recorded image is behind its tag. `oci adopt` records which image a guest runs,
+  since PVE does not keep it: pass `--digest` with the exact running digest when
+  you know it; without it, adopt records what the tag resolves to today and
+  writes only with `--yes`.
+- In-place OCI container update (`concordctl oci update`, `commit`, `rollback`,
+  `recover`, `discard-parked`): pulls the new image through PVE, swaps the root
+  volume using a scratch container, keeps the guest's config and data volumes,
+  and verifies it. It starts only from a restore point (a recent backup, every
+  mount point backed up, the old root kept until `commit`); a failed
+  verification rolls back, and `recover` finishes or undoes an interrupted
+  update from its journal. `--dry-run` prints the plan and changes nothing.
+  Proven on `dir` and `lvmthin` storage.
+- Configuration bind mounts are copied and restored by the host agent
+  (`--config-bind` with `--agent-*`); the guest is stopped during the copy, and a
+  rollback restores the binds and keeps the bind snapshot until `concordctl
+  agent delete-snapshot`; commit deletes it. Read-only binds and `--bulk-bind` paths are left
+  alone. A guest is refused while any guest on the host has a hookscript, or
+  while anything else that cannot be read (an unknown virtiofsd, a config that is
+  not understood) might share its binds.
+- `deploy.sh --update-token` creates a token for updates and nothing else (no
+  `Sys.Audit`, nothing on `/` or `/vms`); `--remove-update-token` removes it.
+- Host agent: `concord-agent`, a static binary, and its installer
+  `concord-agent-install.sh`, now in the release. The installer is run by hand,
+  per host, as root; it checks the binary against `SHA256SUMS`, prints the
+  certificate fingerprint and the token once, and `--remove` takes out only
+  what it made. `concordctl agent binds` and `agent delete-snapshot`.
+- `--node` on `oci adopt` is optional, as on every update command: the target
+  config names the node, and a `--node` that disagrees is refused.
+- The PVE client reuses connections, closing idle ones before pveproxy does, and
+  retries a GET once on a stale connection.
+- For developers: an integration harness that confines every write to scratch
+  VMIDs, storages and a pool, for destructive tests on a scratch estate.
+
+Limits:
+
+- Updates run from `concordctl` directly against one PVE host, not from the
+  web UI or through the Concord server.
+- Not proven: storages other than `dir` and `lvmthin`. On ZFS and RBD, which
+  report no volume creation time, a new root volume left parked by a rollback
+  is never freed by `oci discard-parked`; it prints the command to do it by
+  hand. `oci commit` still frees the old root.
+- The image record and journals are files given on the command line, until the
+  state store exists.
 
 ## 0.1.1
 

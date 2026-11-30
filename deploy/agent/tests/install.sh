@@ -124,4 +124,28 @@ run --remove || fail "remove with an edited store: $(cat "$T/err")"
 [[ -f $R/srv/data/other ]] || fail "followed an edited store path"
 grep -q 'not a store this script made' "$T/out" || fail "edited store not reported"
 ok "the store is a marked directory of its own; --remove takes only what it made and lists set-aside copies"
+
+# As a release ships it: one directory with the installer, the binary and
+# SHA256SUMS, and no unit file beside it.
+rm -rf "$R/usr/local/sbin/concord-agent" "$R/etc/concord-agent" "$R/etc/systemd" "$R/var/lib/concord-agent"
+D=$T/rel; mkdir "$D"
+cp "$I" "$D/concord-agent-install.sh"; cp "$T/agent" "$D/concord-agent"
+(cd "$D" && sha256sum concord-agent concord-agent-install.sh >SHA256SUMS)
+I=$D/concord-agent-install.sh
+echo "# tampered" >>"$D/concord-agent"
+run --binary "$D/concord-agent" && fail "a binary that fails SHA256SUMS was installed"
+grep -q 'does not match the concord-agent checksum' "$T/err" || fail "checksum refusal message"
+[[ ! -e $R/usr/local/sbin/concord-agent ]] || fail "refused binary installed anyway"
+cp "$T/agent" "$D/concord-agent"
+run --binary "$D/concord-agent" || fail "release install: $(cat "$T/err")"
+grep -q "checked $D/concord-agent against $D/SHA256SUMS" "$T/out" || fail "check not reported"
+cmp -s "$T/agent" "$R/usr/local/sbin/concord-agent" || fail "release binary not installed"
+[[ -f $R/etc/systemd/system/concord-agent.service ]] || fail "embedded unit not installed"
+grep -q '^ExecStart=/usr/local/sbin/concord-agent --config /etc/concord-agent/agent.toml serve$' \
+	"$R/etc/systemd/system/concord-agent.service" || fail "unit content"
+mv "$D/SHA256SUMS" "$D/sums.x"
+run --binary "$D/concord-agent" && fail "a release install without SHA256SUMS passed"
+grep -q 'no SHA256SUMS beside this script' "$T/err" || fail "missing sums message"
+run --binary "$D/concord-agent" --sums "$D/sums.x" || fail "--sums: $(cat "$T/err")"
+ok "a release install checks the binary against SHA256SUMS and ships its own unit"
 echo "all install.sh tests passed"

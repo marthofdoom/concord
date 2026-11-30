@@ -7,7 +7,8 @@ Everything lives in `deploy/ct/`.
 ## Install from a release
 
 Each GitHub release holds `concord-X-amd64.tar.xz` (the template), its
-`.sha256`, `deploy.sh`, `concord.ct.example.toml`, a static `concordctl`, and
+`.sha256`, `deploy.sh`, `concord.ct.example.toml`, a static `concordctl`, the
+host agent `concord-agent` with its installer `concord-agent-install.sh`, and
 `SHA256SUMS` over all of them. Download them into one new directory that
 only root can write to (for example `install -d -m 0700 /root/concord-X`), so
 the files cannot change between the check and their use. Check before running
@@ -20,7 +21,8 @@ everything it calls. The checksums come from the same place as the files, so
 they show the download is intact, not who published it. Downloads lose the
 executable bit, so run `bash ./deploy.sh ...` (or `chmod +x deploy.sh` first).
 Then continue with [Deploy](#deploy), using the files from that directory. The
-host agent is deliberately not shipped yet. Maintainers:
+host agent is installed separately, see
+[Installing the host agent](#installing-the-host-agent). Maintainers:
 [RELEASING.md](RELEASING.md).
 
 ## Build the template
@@ -56,7 +58,7 @@ Copy the template and `deploy.sh` to the PVE host, then, as root there:
 
     bash ./deploy.sh --vmid 9100 --storage local-lvm --bridge vmbr0 \
         --ip 192.0.2.50/24 --gateway 192.0.2.1 \
-        --template concord-0.1.1-amd64.tar.xz
+        --template concord-0.2.0-amd64.tar.xz
 
 This also creates what Concord needs to read this host, and writes the config:
 
@@ -87,7 +89,7 @@ container is healthy (a container still using the old one loses access).
     bash ./deploy.sh --vmid 9100 --storage local-lvm --bridge vmbr0 \
         --ip 192.0.2.50/24 --gateway 192.0.2.1 \
         --config concord.toml --secrets secrets.toml \
-        --template concord-0.1.1-amd64.tar.xz
+        --template concord-0.2.0-amd64.tar.xz
 
 Here nothing is created in PVE. Use `--ip dhcp` to take an address from DHCP,
 and `--dry-run` to print every mutating command without running it. Start from `deploy/ct/concord.ct.example.toml`
@@ -212,7 +214,7 @@ restart.
 
 Build or download the new template, then on the host:
 
-    bash ./deploy.sh --upgrade 9100 --template concord-0.1.1-amd64.tar.xz
+    bash ./deploy.sh --upgrade 9100 --template concord-0.2.0-amd64.tar.xz
 
 It checks the `concord` tag and the marker, takes a snapshot while the
 container keeps running (a warning if the storage cannot), stops only the
@@ -280,7 +282,10 @@ its own file (yours, mode 0600):
 created from, so Concord has to be told which image a guest runs:
 
     concordctl oci adopt --target t.toml --record r.json --journal-dir j \
-        --node node1 --vmid 120 docker.io/library/nginx:1.27 [--digest sha256:...]
+        --vmid 120 docker.io/library/nginx:1.27 [--digest sha256:...]
+
+The node comes from the target file. Every update command also takes `--node`,
+as a cross-check only: it must match the target file, or be left out.
 
 Without `--digest`, adopt records what the tag resolves to now and writes it
 only with `--yes`. If the tag has moved since the guest was created, that record
@@ -309,9 +314,47 @@ when it was parked, because PVE reuses the names of deleted volumes. ZFS and RBD
 report no creation time, so on those storages Concord never frees a parked
 volume. It prints the command for doing it by hand.
 
-Guests with a configuration bind mount are refused until the host agent exists:
-host paths cannot be copied through PVE's API. Read-only binds, and binds named
-with `--bulk-bind PATH`, are allowed.
+**Bind mounts.** Host paths cannot be copied through PVE's API, so a guest with
+a writable configuration bind mount is updated only with the host agent of its
+node: [install it](#installing-the-host-agent) first, then name each such bind
+with `--config-bind PATH` and pass the `--agent-*` options (see
+[Using the agent](#using-the-agent)). Without the agent such a guest is refused.
+Read-only binds, and binds named with `--bulk-bind PATH` (data the new image
+keeps using as it is), are left alone.
+
+A hookscript on **any** guest of the host blocks every configuration-bind update
+on that host, not only the hooked guest's: a hookscript can start a virtiofsd or
+mount a path that no config names, so the agent cannot prove a bind is unshared
+and refuses. The same holds for a running virtiofsd whose shared directory is
+relative or cannot be resolved. Remove the hookscript (`pct set N --delete
+hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
+
+### First OCI update: checklist
+
+1. **Fresh backup.** `vzdump N --storage STORAGE` (a storage the update token
+   can see); the preflight wants one newer than `--backup-max-age-hours`.
+2. **Adopt** with the exact running digest if you know it (`--digest
+   sha256:...`, from wherever the guest was created). Without it, check the
+   printed digest is what the guest runs before you pass `--yes`.
+3. **Classify binds.** `pct config N`: every writable `mpN` with a host path is
+   either `--config-bind` (copied by the agent, restored on rollback) or
+   `--bulk-bind` (left as is). For config binds, install the agent first and
+   check `concordctl agent binds --vmid N ...` lists what you expect.
+4. **Dry run.** `concordctl oci update ... --dry-run` with the same options as
+   the real run. It changes nothing; read the plan, and fix anything refused.
+5. **Update.** The same command without `--dry-run`. A failed verification
+   rolls back on its own; an interrupted run is finished or undone by
+   `oci recover`.
+6. **Soak.** Use the guest for as long as you need. The old root stays attached
+   as an unused volume, so `oci rollback` still returns to it. If you roll back,
+   the binds are restored but the bind snapshot is kept (with what the new image
+   wrote beside each bind) until `concordctl agent delete-snapshot` removes it;
+   the new root stays parked until `oci discard-parked --yes`.
+7. **Commit.** `concordctl oci commit ...` makes the update final: it deletes the
+   old root volume (the unused volume kept since the swap) and the bind snapshot,
+   so after it `oci rollback` no longer applies and only the backup from step 1
+   can return to the old image. Pass the same `--agent-*` options for a guest
+   with config binds.
 
 ## Removal
 
@@ -320,27 +363,37 @@ with `--bulk-bind PATH`, are allowed.
 This deletes the users file and state with it. Then run `--unenroll` on every
 host it tracked.
 
-## Host agent
+## Installing the host agent
 
-The agent runs on the PVE host itself, never in a guest, and only an operator
-installs it. It is needed only to update OCI containers whose configuration
-lives in bind mounts (ARCHITECTURE section 7). As root on the host, from a
-checkout or release with the binary built (`cargo build --release -p
-concord-agent`):
+The agent runs on the PVE host itself, never in a guest, and nothing installs
+it for you: install it explicitly, **per host**, as root, on each host whose
+guests need config-bind updates. It is needed only for OCI containers whose
+configuration lives in bind mounts (ARCHITECTURE section 7).
 
-    deploy/agent/install.sh --dry-run --binary target/release/concord-agent
-    deploy/agent/install.sh --binary target/release/concord-agent \
+From a release, in the root-only directory the files were checked in (see
+[Install from a release](#install-from-a-release)):
+
+    cd /root/concord-X && sha256sum -c SHA256SUMS
+    bash ./concord-agent-install.sh --dry-run --binary ./concord-agent
+    bash ./concord-agent-install.sh --binary ./concord-agent \
         [--listen ADDR:PORT] [--store DIR]
+
+Under its release name the installer refuses unless `SHA256SUMS` beside it (or
+`--sums FILE`) lists a `concord-agent` hash that the binary matches, and checks
+the installed copy again. From a checkout, build the static binary (`cargo
+build --release --locked --target x86_64-unknown-linux-musl -p concord-agent`)
+and run `deploy/agent/install.sh --binary PATH` the same way.
 
 It installs `/usr/local/sbin/concord-agent` and `concord-agent.service`, writes
 `/etc/concord-agent/agent.toml` (0600; listen `0.0.0.0:8017` and store
 `/var/lib/concord-agent` by default; the store needs room for a full copy of the
 configuration binds plus 1 GiB), makes the certificate and token, and starts the
 service. It prints the certificate fingerprint every run, and the token **once**:
-store it in a 0600 file for `concordctl --agent-token-file`. A rerun changes only
-what changed; `--rotate-token` makes a new token.
+store it in a 0600 file for `concordctl --agent-token-file`; it is kept on the
+host only as a hash. A rerun changes only what changed; `--rotate-token` makes a
+new token. `--remove` uninstalls it (below).
 
-Use it from concordctl:
+### Using the agent
 
     concordctl oci update ... --config-bind /srv/app/conf \
         --agent-url https://NODE:8017 --agent-fingerprint FP --agent-token-file FILE
@@ -361,15 +414,11 @@ copies or restores, it holds the guest's PVE config lock (`backup` or
 it left behind.
 
 `--store` must be a new or empty directory of its own (not a system or PVE
-path); the installer marks it. Remove the agent with `deploy/agent/install.sh
---remove`, which refuses while the store holds bind snapshots unless `--force`.
+path); the installer marks it. Remove the agent with `concord-agent-install.sh
+--remove` (or `deploy/agent/install.sh --remove`), which refuses while the store holds bind snapshots unless `--force`.
 It deletes only what it made: the store's `snapshots/` and marker, then the
 store directory if nothing else is in it. Copies that restores set aside beside
 the binds are listed, never deleted.
-
-A release does not ship the agent binary yet: a static musl build attached to
-the release is a follow-up. Until then, build it on a machine with the host's
-glibc (PVE 9 is Debian 13) or newer-compatible.
 
 ## Footprint
 

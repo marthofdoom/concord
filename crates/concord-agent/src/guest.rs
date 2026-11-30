@@ -396,6 +396,11 @@ pub fn virtiofsd_shared_dirs(argv: &[String]) -> Result<Vec<String>, String> {
             "virtiofsd without a shared directory read here: {argv:?}"
         ));
     }
+    // A relative directory is relative to that daemon's cwd, which the agent
+    // cannot see; treat it as an unknown sharer so the caller refuses.
+    if let Some(d) = out.iter().find(|d| !d.starts_with('/')) {
+        return Err(format!("virtiofsd shares a relative directory ({d})"));
+    }
     Ok(out)
 }
 
@@ -550,5 +555,7 @@ mod tests {
             ["/srv/c", "/srv/d"]
         );
         assert!(virtiofsd_shared_dirs(&v(&["virtiofsd", "--fd=3"])).is_err());
+        assert!(virtiofsd_shared_dirs(&v(&["virtiofsd", "--shared-dir", "srv/a"])).is_err());
+        assert!(virtiofsd_shared_dirs(&v(&["virtiofsd", "-o", "source=./b"])).is_err());
     }
 }
