@@ -152,12 +152,14 @@ if [[ ! -f $R$store/$MARK ]]; then
 	act touch "$R$store/$MARK"
 fi
 
+# A downloaded binary has lost its executable bit. That is fine: it is never
+# run from where it is, only hashed and copied, and the copy is made 0755.
 if [[ -z $binary ]]; then
 	for c in "$here/concord-agent" "$here/../../target/release/concord-agent"; do
-		[[ -x $c ]] && { binary=$c; break; }
+		[[ -f $c ]] && { binary=$c; break; }
 	done
 fi
-[[ -n $binary && -x $binary ]] || die "no agent binary; pass --binary PATH"
+[[ -n $binary && -f $binary ]] || die "no agent binary; pass --binary PATH"
 [[ -z $sums && -f $here/SHA256SUMS ]] && sums=$here/SHA256SUMS
 if [[ -z $sums && ${BASH_SOURCE[0]##*/} == concord-agent-install.sh ]]; then
 	die "no SHA256SUMS beside this script; keep the release files together or pass --sums FILE"

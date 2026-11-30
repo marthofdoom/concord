@@ -701,6 +701,16 @@ pub struct TargetConfig {
     /// storages. `--backup-storage` overrides it.
     #[serde(default)]
     pub backup_storage: Option<String>,
+    /// The node's host agent, as `--agent-url`, `--agent-fingerprint` and
+    /// `--agent-token-file` would give it: all three or none. `deploy.sh
+    /// --enroll` writes them, so no update needs the options; options given
+    /// on the command line win.
+    #[serde(default)]
+    pub agent_url: Option<String>,
+    #[serde(default)]
+    pub agent_fingerprint: Option<String>,
+    #[serde(default)]
+    pub agent_token_file: Option<PathBuf>,
 }
 
 /// The platforms PVE nodes run on that Concord maps (as `uname -m`
@@ -746,10 +756,34 @@ impl TargetConfig {
         if self.fingerprint.parse::<Fingerprint>().is_err() {
             return bad("fingerprint is not a SHA-256 fingerprint");
         }
+        match (
+            &self.agent_url,
+            &self.agent_fingerprint,
+            &self.agent_token_file,
+        ) {
+            (None, None, None) => {}
+            (Some(_), Some(f), Some(_)) => {
+                if f.parse::<Fingerprint>().is_err() {
+                    return bad("agent_fingerprint is not a SHA-256 fingerprint");
+                }
+            }
+            _ => return bad("agent_url, agent_fingerprint and agent_token_file go together"),
+        }
         match Url::parse(&format!("https://{}", self.api)) {
             Ok(u) if u.path() == "/" && u.host_str().is_some() && u.query().is_none() => Ok(()),
             _ => bad("api must be host:port"),
         }
+    }
+
+    /// The command line's agent options, or else the config's.
+    fn agent(&self, given: &AgentArgs) -> AgentArgs {
+        let mut a = given.clone();
+        if a.agent_url.is_none() && a.agent_fingerprint.is_none() && a.agent_token_file.is_none() {
+            a.agent_url = self.agent_url.clone();
+            a.agent_fingerprint = self.agent_fingerprint.clone();
+            a.agent_token_file = self.agent_token_file.clone();
+        }
+        a
     }
 
     /// The token, read now from its 0600 file; never kept past the client.
@@ -835,7 +869,7 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
                 .parse()
                 .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?,
         );
-        o.agent = host_agent(&a.agent)?;
+        o.agent = host_agent(&t.agent(&a.agent))?;
         return Ok((Box::new(t.connect().await?), o));
     }
     let Some(path) = &a.harness else {
@@ -859,6 +893,63 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
     o.agent = host_agent(&a.agent)?;
     let api = concord_harness::connect(&h).await.map_err(|e| cfg(&e))?;
     Ok((Box::new(api), o))
+}
+
+/// The update token sees a guest only through its pool, and cannot put one
+/// there: PUT /pools needs Pool.Allocate on the pool and VM.Allocate (or
+/// Permissions.Modify) on /vms/{vmid} (pve-access-control API2/Pool.pm,
+/// RPCEnvironment::check_perm_modify), and a guest outside the pool gives the
+/// token nothing on its /vms path. Granting that would widen the token to every
+/// guest, so root adds it, once, and this says how.
+///
+/// Membership is read from the pool itself, `GET /pools?poolid=P`, which needs
+/// Pool.Audit on /pool/P (API2/Pool.pm index). Seeing the guest is no proof:
+/// VM.Audit on it can come from other ACLs, groups or pools. A token made
+/// before the update role carried Pool.Audit gets a 403, and `deploy.sh
+/// --enroll` adds that privilege.
+async fn require_in_pool(api: &dyn PveApi, vmid: u32, pool: &str) -> Result<(), CtlError> {
+    let pools = match api
+        .request(
+            concord_pve::Method::Get,
+            "/pools",
+            &[("poolid", pool.to_string())],
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(concord_pve::PveError::Http { status: 403, .. }) => {
+            return Err(CtlError::Refused(
+                "oci adopt".into(),
+                sanitize_lines(&[
+                    format!("the update token cannot read the members of pool {pool} (it has no Pool.Audit there, as a token made before Concord gave it that privilege)."),
+                    "Add it as root, once: on the host, in the release directory, run".into(),
+                    "  sudo bash ./deploy.sh --enroll".into(),
+                    "which adds Pool.Audit to the ConcordUpdate role and replaces no token; then adopt again.".into(),
+                ]),
+            ))
+        }
+        Err(e) => return Err(CtlError::Config(sanitize(&format!("reading pool {pool}: {e}")))),
+    };
+    let in_pool = pools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("poolid").and_then(Value::as_str) == Some(pool))
+        .filter_map(|p| p.get("members").and_then(Value::as_array))
+        .flatten()
+        .any(|m| m.get("vmid").and_then(Value::as_u64) == Some(u64::from(vmid)));
+    if in_pool {
+        return Ok(());
+    }
+    Err(CtlError::Refused(
+        "oci adopt".into(),
+        sanitize_lines(&[
+            format!("guest {vmid} is not in pool {pool}, so the update token cannot update it (or there is no guest {vmid} on this host)."),
+            "Putting a guest in the pool needs root, once: on the host, in the release directory, run".into(),
+            format!("  sudo bash ./deploy.sh --enroll --add-guest {vmid}"),
+            "then adopt again.".into(),
+        ]),
+    ))
 }
 
 fn adoption_text(node: &str, vmid: u32, a: &update::Adoption, by_digest: bool) -> String {
@@ -1017,6 +1108,11 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
                     ));
                 }
                 r.digest = Some(d);
+            }
+            if target.target_file.is_some() {
+                if let Some(pool) = &o.scratch_pool {
+                    require_in_pool(api, o.vmid, pool).await?;
+                }
             }
             let a = update::adopt(api, &resolver, &o, &r, *yes)
                 .await
@@ -1513,6 +1609,7 @@ fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use concord_pve::MockPve;
 
     #[test]
     fn sanitize_removes_control_characters() {
@@ -1711,6 +1808,109 @@ mod tests {
             std::fs::write(&p, text).unwrap();
             assert!(TargetConfig::load(&p).is_err(), "{from} -> {to}");
         }
+    }
+
+    #[test]
+    fn the_target_config_may_name_the_agent_but_only_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let fp = "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F";
+        let all = format!("agent_url = \"https://127.0.0.1:8017\"\nagent_fingerprint = \"{fp}\"\nagent_token_file = \"/x/agent.token\"\n");
+        let t = TargetConfig::load(&target_file(d.path(), &all)).unwrap();
+        let none = AgentArgs {
+            agent_url: None,
+            agent_fingerprint: None,
+            agent_token_file: None,
+            agent_timeout_secs: 60,
+        };
+        let a = t.agent(&none);
+        assert_eq!(a.agent_url.as_deref(), Some("https://127.0.0.1:8017"));
+        assert_eq!(a.agent_token_file, Some(PathBuf::from("/x/agent.token")));
+        // Options on the command line win, as a whole.
+        let given = AgentArgs {
+            agent_url: Some("https://192.0.2.10:8017".into()),
+            ..none.clone()
+        };
+        assert_eq!(
+            t.agent(&given).agent_url.as_deref(),
+            Some("https://192.0.2.10:8017")
+        );
+        assert_eq!(t.agent(&given).agent_token_file, None);
+        let part = all.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+        assert!(TargetConfig::load(&target_file(d.path(), &part)).is_err());
+        let badfp = all.replace(fp, "00:01");
+        assert!(TargetConfig::load(&target_file(d.path(), &badfp)).is_err());
+    }
+
+    // GET /pools?poolid=P as the update token answered on a PVE 9.2 node
+    // (names and IDs replaced): with Pool.Audit on the pool, with the guest
+    // in it and with the pool empty.
+    const POOLS_MEMBER: &str = include_str!("fixtures/pools_member.json");
+    const POOLS_EMPTY: &str = include_str!("fixtures/pools_empty.json");
+
+    fn pools(body: &str) -> MockPve {
+        MockPve::new().on(
+            concord_pve::Method::Get,
+            "/pools",
+            serde_json::from_str(body).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn adopt_requires_the_guest_in_the_pool_as_pve_lists_it() {
+        let api = pools(POOLS_MEMBER);
+        require_in_pool(&api, 120, "concord-update").await.unwrap();
+        assert_eq!(
+            api.calls()[0].params,
+            vec![("poolid".to_string(), "concord-update".to_string())]
+        );
+        // A guest in another pool or none, or no guest at all, is not in it;
+        // nor is any guest when the pool PVE answers for is another one.
+        for (api, vmid) in [
+            (pools(POOLS_MEMBER), 121),
+            (pools(POOLS_EMPTY), 120),
+            (pools(&POOLS_MEMBER.replace("concord-update", "other")), 120),
+        ] {
+            match require_in_pool(&api, vmid, "concord-update").await {
+                Err(CtlError::Refused(_, why)) => {
+                    assert!(
+                        why.contains(&format!("deploy.sh --enroll --add-guest {vmid}")),
+                        "{why}"
+                    );
+                }
+                other => panic!("{vmid}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn adopt_names_the_top_up_when_the_token_cannot_read_the_pool() {
+        // As PVE answers a token whose role on the pool lacks Pool.Audit.
+        let api = MockPve::new().on_err(
+            concord_pve::Method::Get,
+            "/pools",
+            concord_pve::PveError::Http {
+                status: 403,
+                message: "Permission check failed (/pool/concord-update, Pool.Audit)\n".into(),
+                errors: None,
+            },
+        );
+        match require_in_pool(&api, 120, "concord-update").await {
+            Err(CtlError::Refused(_, why)) => {
+                assert!(why.contains("sudo bash ./deploy.sh --enroll\n"), "{why}");
+                assert!(!why.contains("--add-guest"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Anything else is reported as it is, with no command to run.
+        let api = MockPve::new().on_err(
+            concord_pve::Method::Get,
+            "/pools",
+            concord_pve::PveError::Timeout,
+        );
+        assert!(matches!(
+            require_in_pool(&api, 120, "concord-update").await,
+            Err(CtlError::Config(_))
+        ));
     }
 
     #[test]

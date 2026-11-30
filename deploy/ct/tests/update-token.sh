@@ -83,7 +83,7 @@ reset
 out=$(D "${ARGS[@]}" 2>"$T/err") || fail "create: $(cat "$T/err")"
 [[ $out == 00000000-0000-4000-8000-0123456789ab ]] || fail "stdout is not the secret alone: $out"
 ! grep -q 0123abcd "$T/err" || fail "secret on stderr"
-[[ $(cat "$T/db/roles/ConcordUpdate") == VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt ]] || fail "pool role privs"
+[[ $(cat "$T/db/roles/ConcordUpdate") == Pool.Audit,VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt ]] || fail "pool role privs"
 [[ $(cat "$T/db/roles/ConcordUpdateStore") == Datastore.AllocateSpace,Datastore.Audit ]] || fail "store role"
 [[ $(cat "$T/db/roles/ConcordUpdateTemplate") == Datastore.AllocateTemplate,Datastore.Audit ]] || fail "template role"
 [[ $(cat "$T/db/roles/ConcordUpdateNode") == Sys.AccessNetwork ]] || fail "node role (no Sys.Audit)"

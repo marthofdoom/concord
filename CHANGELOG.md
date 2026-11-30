@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+**OCI updates are enabled with one command.** Run `sudo bash ./deploy.sh
+--enroll` once on the host, in the checked release directory. It checks the
+release files against `SHA256SUMS`, makes the update token and its pool, and
+installs the host agent and `concordctl` from checked copies. It then writes a
+complete `concordctl` target config with its secret files (0600, owned by the
+user who ran `sudo`, in `~/.config/concord`), and prints the undo command. It
+replaces the five hand-run steps of 0.2.x, which stay documented as a
+reference.
+
+- `deploy.sh --enroll` finds the storages for root volumes, backups and
+  templates itself, and refuses to guess where there are several. A rerun
+  reports `already enrolled` and changes nothing; with a newer release it
+  upgrades the agent and keeps the tokens. A host enrolled by hand is
+  recognised and kept as it is when its target config is found. If none is
+  found, the run stops: secrets are replaced only with `--rotate`, the host
+  agent's token included. A failed run undoes what it made.
+- The update role gains `Pool.Audit` on its pool, and `concordctl oci adopt`
+  requires the guest to be one of the pool's members as PVE lists them. On a
+  host enrolled before, `deploy.sh --enroll` adds that one privilege to the
+  role and replaces nothing; `oci adopt` prints that command until it has.
+- `deploy.sh --enroll --add-guest N` puts a container in the update pool. The
+  update token cannot do that itself: PVE needs `Pool.Allocate` on the pool and
+  `VM.Allocate` on the guest's `/vms` path, and granting that would cover every
+  guest. `concordctl oci adopt` refuses a guest outside the pool and prints
+  this command.
+- `deploy.sh --unenroll --updates` removes it all: the pool's guests (only
+  those it added, from a pool it did not make), the token, its user, roles and
+  pool, the agent, and the `concordctl` and target config it installed and
+  wrote. Image records and journals are kept. It refuses while an update is
+  in progress or awaits commit, as seen in PVE (a scratch VMID recorded at
+  enrolment, the scratch container's marker, a lock) and in the user's update
+  journals, whichever way the host was enrolled. On a host with only this
+  enrolment, plain `--unenroll` does the same. On a host a Concord container
+  also watches, plain `--unenroll` asks which enrolment to undo.
+- The config `--enroll` writes sets `backup_storage` (below): the update
+  token's one storage that holds backups, or `--backup-storage S`.
+- The target config may name the host agent (`agent_url`, `agent_fingerprint`,
+  `agent_token_file`), so update commands need no `--agent-*` options.
+- The agent installer accepts a downloaded binary without the executable bit:
+  it checks the hash, then installs a 0755 copy. No more `chmod +x`.
+
 - **`oci update` takes its own backup.** Before it changes anything, the update
   runs `vzdump` of the guest (snapshot mode) to the target config's new
   `backup_storage`, or to `--backup-storage S`. It waits for the backup to

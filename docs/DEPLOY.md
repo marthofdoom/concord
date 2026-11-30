@@ -20,9 +20,9 @@ Run as root only files that check passed: `deploy.sh` runs as root and so does
 everything it calls. The checksums come from the same place as the files, so
 they show the download is intact, not who published it. Downloads lose the
 executable bit, so run `bash ./deploy.sh ...` (or `chmod +x deploy.sh` first).
-Then continue with [Deploy](#deploy), using the files from that directory. The
-host agent is installed separately, see
-[Installing the host agent](#installing-the-host-agent). Maintainers:
+Then continue with [Deploy](#deploy), using the files from that directory. OCI
+updates are enabled on a host with one more command from the same directory,
+see [Enable updates on a host](#enable-updates-on-a-host). Maintainers:
 [RELEASING.md](RELEASING.md).
 
 ## Build the template
@@ -184,7 +184,8 @@ its token sees no guests; set the permission again or enroll again.
 `--unenroll` deletes this installation's tokens, and the user when it has no
 token left. It does not touch a user it did not create. The nodes of a cluster
 share users, so there `--unenroll` on one is for all of them, and each node
-needs its own `--install` ID.
+needs its own `--install` ID. On a host also enrolled for OCI updates, plain
+`--unenroll` asks which to undo: give `--install concord` (or the ID) here.
 
 These commands edit the config line by line, and stop if it uses multi-line
 strings, an inline `hosts` list or another secrets file. `--dry-run` works with
@@ -231,6 +232,106 @@ Concord's server holds only read-only tokens. An image update runs from
 `concordctl` straight against one PVE host, with a token made for that and
 nothing else.
 
+### Enable updates on a host
+
+Once per host, as root, in the release directory whose files passed
+`sha256sum -c SHA256SUMS` (see [Install from a release](#install-from-a-release)):
+
+    sudo bash ./deploy.sh --enroll --dry-run
+    sudo bash ./deploy.sh --enroll
+
+That is the whole setup. The run:
+
+1. checks every release file it finds against `SHA256SUMS`, and copies the
+   ones it uses into a root-only directory, where they are checked again;
+2. makes the update token (below) and its pool, `concord-update`, with the
+   grants listed in [By hand](#by-hand-reference). It finds the storages
+   itself: the node's one active storage for container root volumes, its one
+   for backups, and its one for templates. Where there are several of a kind
+   it refuses rather than guess: then name them with `--storage S` (repeat it
+   for the root volumes' storage and the backups') and `--template-storage T`;
+3. installs the host agent on `127.0.0.1:8017` from the checked copy (a
+   download needs no `chmod +x`) and `concordctl` in `/usr/local/bin`;
+4. reads the node's own certificate fingerprint and platform, picks free
+   scratch VMIDs (99990-99999, or `--scratch-vmids FIRST-LAST`), and writes a
+   complete target config for `concordctl` (its `backup_storage` is the one
+   granted storage that holds backups, or `--backup-storage S` where there are
+   several), with the token secret and the
+   agent token in files of their own. All three are 0600 and belong to the
+   user who ran `sudo` (or `--for-user USER`), in `~/.config/concord/NODE.toml`.
+   The config talks to this host's API and agent on loopback, so it is for use
+   on the host itself. No secret is printed;
+5. prints what it did, the commands to adopt and update a guest, and the one
+   command that undoes all of it.
+
+`--dry-run` shows every step and changes nothing. A run that fails part-way
+undoes what it made. Running it again is safe: on a host that is enrolled and
+matches, it says `already enrolled; nothing changed`. With a newer release it
+upgrades the agent (and `concordctl`, if `--enroll` installed it) and keeps
+the tokens. A host enrolled by hand with the steps below is recognised: if a
+target config for its token is found in the user's `~/.config/concord`, all
+of it is kept as it is; if none is, the run stops, because PVE cannot give the
+secret back, and `--rotate` replaces the token (and the agent's) on request.
+The same holds for a host agent that is installed while no config written by
+`--enroll` holds its token: the agent keeps only a hash, so the run stops and
+names `--rotate`. It never replaces a secret without `--rotate`.
+
+A token made before the update role carried `Pool.Audit` (by `--update-token`
+of 0.2.x, or by hand) cannot read its pool's members, and `concordctl oci
+adopt` then refuses and prints `sudo bash ./deploy.sh --enroll`. A rerun adds
+`Pool.Audit` to the `ConcordUpdate` role, says so, and changes nothing else: no
+token or secret is replaced. It refuses if anyone else holds that role, or if
+the role has privileges `--update-token` does not give it.
+
+**Adding a guest.** Only guests in the pool can be updated, and putting a guest
+there takes root, once per guest:
+
+    sudo bash ./deploy.sh --enroll --add-guest 120
+
+(It may be given on the first run too.) It takes containers on this node that
+are in no other pool. `concordctl oci adopt` reads the pool's members from PVE
+(`GET /pools?poolid=P`, which needs `Pool.Audit` on the pool, and nothing
+else; the update role has it. PVE 9.2.21 lists the members without
+`Pool.Audit`, 9.2.28 requires it; Concord works either way) and prints that
+command when the guest is not one of them. Seeing the guest is not taken as proof: the token may see a guest
+through other grants. The update token cannot do it
+itself: PVE's `PUT /pools` needs `Pool.Allocate` on the pool and `VM.Allocate`
+(or `Permissions.Modify`) on `/vms/{vmid}` of each guest it adds, and a guest
+outside the pool gives the token nothing there. Granting that would let the
+token create, change and destroy every guest on the host.
+
+**Undo.** `sudo bash ./deploy.sh --unenroll --updates` (also `--dry-run`)
+takes the pool's guests back out (only the ones `--add-guest` put in, when the
+pool is not Concord's), deletes the update user with its token and grants, the
+`ConcordUpdate*` roles, and the pool if Concord made it, removes the agent as
+`concord-agent-install.sh --remove` does, and removes `concordctl` and the
+target config with its two secret files if `--enroll` installed and wrote
+them. Image records and journals in `~/.config/concord` are kept.
+
+Unless `--force`, it refuses while an update is in progress or awaits commit,
+however the host was enrolled and whether or not a target config is found. It
+looks at what root can see, never at values in the user's files: the agent's
+bind snapshots; in PVE, a member of the pool in the scratch VMID range
+`--enroll` recorded in its root-only state (for a hand enrolment, the range of
+the hand config, checked as digits when `--enroll` reads it), a member that
+carries the marker every update's scratch container is created with, or a
+member with a lock (a backup or create running); and any `update-*.json`
+journal in the user's `~/.config/concord` or one directory below it. A host
+never run through `--enroll` has no recorded range; the marker and locks still
+show a running update there, and a journal kept elsewhere (`--journal-dir`) is
+not seen. If an update was truly abandoned (its guest is gone), delete its
+journal, `~/.config/concord/update-*.json` (or one directory below), instead
+of reaching for `--force`, which also skips the agent's snapshot guard. Plain
+`--unenroll` does the same on
+a host that has only this enrolment; on a host that a Concord container
+watches as well, it asks which to undo (`--install ID` for the container's
+token).
+
+### By hand (reference)
+
+What `--enroll` does, step by step, for a host where it cannot run or a setup
+it does not cover (for example a `concordctl` on another machine).
+
 **1. The update token.** On the host, as root:
 
     bash ./deploy.sh --update-token --pool concord-update \
@@ -241,7 +342,8 @@ This creates the user `concord-update` (realm `pve`) and four roles, and grants 
 the pool (created if absent), on each `--storage` (the guests' root volumes and
 their backups), on `--template-storage` (where images are pulled), and on the
 node (`Sys.AccessNetwork` only, which `oci-registry-pull` needs; not
-`Sys.Audit`, so the target config states the node's platform). It grants
+`Sys.Audit`, so the target config states the node's platform). The pool's
+role carries `Pool.Audit`, so that `oci adopt` can read the pool's members. It grants
 nothing on `/` or `/vms`, and it refuses if the user ends up with any
 privilege on either. It refuses a `ConcordUpdate*` role that already exists,
 because PVE roles carry no mark to tell whose they are. Each privilege, and the API call that needs it,
@@ -288,6 +390,15 @@ its own file (yours, mode 0600):
     pool = "concord-update"
     platform = "linux/amd64"      # the node's own: linux/amd64 or linux/arm64
     backup_storage = "backups"    # where each update's own backup goes; one of the --storage values
+    # Optional, all three or none: the host agent, so that no command needs
+    # the --agent-* options (given options win).
+    agent_url = "https://192.0.2.10:8017"
+    agent_fingerprint = "00:01:...:1F"   # as the agent installer printed it
+    agent_token_file = "/root/.config/concord/agent.token"
+
+The fingerprint is the SHA-256 of the host's API certificate:
+`openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256`
+(`pveproxy-ssl.pem` instead, if the host has one).
 
 **3. Adopt, then update.** PVE does not keep the digest a container was
 created from, so Concord has to be told which image a guest runs:
@@ -428,23 +539,25 @@ host it tracked.
 
 ## Installing the host agent
 
-The agent runs on the PVE host itself, never in a guest, and nothing installs
-it for you: install it explicitly, **per host**, as root, on each host whose
-guests need config-bind updates. It is needed only for OCI containers whose
+The agent runs on the PVE host itself, never in a guest, and only when you
+install it, **per host**, as root. It is needed only for OCI containers whose
 configuration lives in bind mounts (ARCHITECTURE section 7).
+[`deploy.sh --enroll`](#enable-updates-on-a-host) installs it, with its token
+stored for `concordctl`; what follows is the installer on its own.
 
 From a release, in the root-only directory the files were checked in (see
 [Install from a release](#install-from-a-release)):
 
     cd /root/concord-X && sha256sum -c SHA256SUMS
-    chmod +x concord-agent    # downloads lose the bit; the installer needs it
     bash ./concord-agent-install.sh --dry-run --binary ./concord-agent
     bash ./concord-agent-install.sh --binary ./concord-agent \
         [--listen ADDR:PORT] [--store DIR]
 
 Under its release name the installer refuses unless `SHA256SUMS` beside it (or
 `--sums FILE`) lists a `concord-agent` hash that the binary matches, and checks
-the installed copy again. From a checkout, build the static binary (`cargo
+the installed copy again. The binary is only hashed and copied, never run
+from where it is, so a download without the executable bit is fine; the
+installed copy is 0755. From a checkout, build the static binary (`cargo
 build --release --locked --target x86_64-unknown-linux-musl -p concord-agent`)
 and run `deploy/agent/install.sh --binary PATH` the same way.
 
@@ -457,8 +570,8 @@ store it in a 0600 file for `concordctl --agent-token-file`; it is kept on the
 host only as a hash. A rerun changes only what changed; `--rotate-token` makes a
 new token. `--remove` uninstalls it (below).
 
-To upgrade the agent, rerun the new release's installer the same way (after
-`chmod +x concord-agent`). It replaces the binary and restarts the service, and
+To upgrade the agent, rerun the new release's installer the same way (or
+`deploy.sh --enroll` from the new release). It replaces the binary and restarts the service, and
 keeps the rest: the token (not shown again; the token file you stored stays
 valid), the certificate and so the fingerprint callers pin, `agent.toml`
 (`--listen` and `--store` are ignored once it exists), and the store with its
@@ -473,7 +586,9 @@ bind snapshots. Upgrade the agent together with `concordctl`: a newer
     concordctl agent delete-snapshot --vmid N --id ID --agent-url ... --yes
 
 Pass the same `--agent-*` options to `oci commit`, `oci rollback` and `oci
-recover` of such an update. A rollback keeps its bind snapshot (it holds what the
+recover` of such an update. A target config that names the agent
+(`agent_url`, `agent_fingerprint`, `agent_token_file`, as `--enroll` writes
+it) makes them unnecessary; options given still win. A rollback keeps its bind snapshot (it holds what the
 new image wrote, beside each bind); `agent delete-snapshot` removes it, and
 refuses while any guest config or directory mapping still reaches a kept copy.
 

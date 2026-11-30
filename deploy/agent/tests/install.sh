@@ -148,4 +148,17 @@ run --binary "$D/concord-agent" && fail "a release install without SHA256SUMS pa
 grep -q 'no SHA256SUMS beside this script' "$T/err" || fail "missing sums message"
 run --binary "$D/concord-agent" --sums "$D/sums.x" || fail "--sums: $(cat "$T/err")"
 ok "a release install checks the binary against SHA256SUMS and ships its own unit"
+# A download has no executable bit: installed anyway, as a 0755 copy, but only
+# when it matches.
+mv "$D/sums.x" "$D/SHA256SUMS"
+rm -rf "$R/usr/local/sbin/concord-agent" "$R/etc/concord-agent" "$R/etc/systemd" "$R/var/lib/concord-agent"
+chmod 0644 "$D/concord-agent"
+echo "# tampered" >>"$D/concord-agent"
+run && fail "a non-executable binary that fails SHA256SUMS was installed"
+[[ ! -e $R/usr/local/sbin/concord-agent ]] || fail "refused binary installed anyway"
+cp "$T/agent" "$D/concord-agent"; chmod 0644 "$D/concord-agent"
+run || fail "install of a non-executable download: $(cat "$T/err")"
+[[ $(stat -c %a "$R/usr/local/sbin/concord-agent") == 755 ]] || fail "installed copy is not 0755"
+[[ $(stat -c %a "$D/concord-agent") == 644 ]] || fail "the download was changed"
+ok "a download without the executable bit is checked and installed as a 0755 copy"
 echo "all install.sh tests passed"
