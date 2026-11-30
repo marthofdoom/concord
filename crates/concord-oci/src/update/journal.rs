@@ -77,6 +77,11 @@ pub struct Journal {
     /// The guest's unused volumes before the move, so a volume PVE attached
     /// can be told from one that was there.
     pub unused_before: Vec<(String, String)>,
+    /// Every `rootfs`, `mpN` and `unusedN` line of the guest at plan time.
+    /// No volume named here is ever deleted or detached by an update, except
+    /// that commit frees `old_volid`; the swap refuses if these lines changed.
+    #[serde(default)]
+    pub plan_volumes: Vec<(String, String)>,
     pub was_running: bool,
     pub new_entrypoint: Option<String>,
     pub new_env: Option<String>,
@@ -187,50 +192,105 @@ impl JournalFile {
 
     /// Makes `j` durable before returning.
     pub fn write(&self, j: &Journal) -> Result<(), JournalError> {
-        let path = &self.path;
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
         let bytes = serde_json::to_vec_pretty(j)
-            .map_err(|e| io(path)(std::io::Error::other(e.to_string())))?;
-        let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(format!(
-            ".tmp.{}.{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tmp = PathBuf::from(tmp);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            // The journal holds the guest's environment, which may hold secrets.
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(io(path))?;
-        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io(path)(e));
-        }
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io(path)(e));
-        }
-        File::open(dir).and_then(|d| d.sync_all()).map_err(io(path))
+            .map_err(|e| io(&self.path)(std::io::Error::other(e.to_string())))?;
+        write_atomic(&self.path, &bytes)
     }
 
     /// The update is over (undone, rolled back or committed): the journal goes.
     pub fn finish(self) -> Result<(), JournalError> {
         fs::remove_file(&self.path).map_err(io(&self.path))?;
-        let dir = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(dir)
+        File::open(parent(&self.path))
             .and_then(|d| d.sync_all())
             .map_err(io(&self.path))
     }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// A uniquely named sibling, fsynced, renamed over `path`, directory fsynced.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), JournalError> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        // The journal holds the guest's environment, which may hold secrets.
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(io(path))?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(path)(e));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(path)(e));
+    }
+    File::open(parent(path))
+        .and_then(|d| d.sync_all())
+        .map_err(io(path))
+}
+
+/// The guest's update lock without a journal, for work that must not run
+/// alongside an update (freeing parked volumes).
+pub struct GuestLock(#[allow(dead_code)] File);
+
+pub fn lock_guest(journal: &Path) -> Result<GuestLock, JournalError> {
+    JournalFile::lock(journal).map(GuestLock)
+}
+
+/// A new root volume a rollback left parked on the guest. It outlives the
+/// update's journal, so it is listed in a file of its own next to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parked {
+    pub key: String,
+    pub volid: String,
+    /// The image it holds, by platform digest.
+    pub image: String,
+    pub since: u64,
+    /// The volumes the guest had when that update was planned; never freed
+    /// as parked, whatever the list says.
+    pub plan_volids: Vec<String>,
+}
+
+pub fn parked_path(dir: &Path, node: &str, vmid: u32) -> PathBuf {
+    dir.join(format!("parked-{node}-{vmid}.json"))
+}
+
+pub fn read_parked(path: &Path) -> Result<Vec<Parked>, JournalError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io(path)(e)),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_JOURNAL + 1)
+        .read_to_end(&mut buf)
+        .map_err(io(path))?;
+    serde_json::from_slice(&buf).map_err(|_| JournalError::Format(path.to_path_buf()))
+}
+
+/// Call with the guest's lock held. An empty list removes the file.
+pub fn write_parked(path: &Path, list: &[Parked]) -> Result<(), JournalError> {
+    if list.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(path)(e)),
+            _ => Ok(()),
+        };
+    }
+    let bytes = serde_json::to_vec_pretty(list)
+        .map_err(|e| io(path)(std::io::Error::other(e.to_string())))?;
+    write_atomic(path, &bytes)
 }
 
 pub(crate) const fn new_journal_version() -> u32 {

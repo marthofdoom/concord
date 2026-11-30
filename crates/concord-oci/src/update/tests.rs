@@ -45,6 +45,12 @@ struct State {
     calls: Vec<(Method, String)>,
     fail: Option<(Method, String, When)>,
     reboot_breaks: bool,
+    /// Runs as `move_volume` arrives, before PVE checks anything: an
+    /// operator acting while the move is on its way.
+    before_move: Option<fn(&mut State)>,
+    /// Runs on the guest once the scratch container is deleted, between
+    /// the preflight and the swap.
+    after_scratch_delete: Option<fn(&mut Guest)>,
 }
 
 struct Fake(Mutex<State>);
@@ -149,6 +155,16 @@ impl State {
             ])),
             (Get, ["nodes", _, "storage", st, "content"]) => Ok(match arg("content").as_str() {
                 "backup" => Value::Array(self.backups.clone()),
+                "" => {
+                    let vmid: u32 = arg("vmid").parse().unwrap();
+                    Value::Array(
+                        self.volumes
+                            .iter()
+                            .filter(|v| v.starts_with(&format!("{st}:")) && owned_by(v, vmid))
+                            .map(|v| json!({ "volid": v, "content": "rootdir" }))
+                            .collect(),
+                    )
+                }
                 _ => Value::Array(
                     self.templates
                         .keys()
@@ -293,8 +309,23 @@ impl State {
                 Ok(Value::Null)
             }
             (Post, ["nodes", _, "lxc", v, "move_volume"]) => {
+                if let Some(hook) = self.before_move.take() {
+                    hook(self);
+                }
                 let target: u32 = arg("target-vmid").parse().unwrap();
                 let key = arg("target-volume");
+                let d = self.digest();
+                for k in ["digest", "target-digest"] {
+                    if p.get(k).is_some_and(|x| *x != d) {
+                        return Err(http(500, "config file has been modified by another user"));
+                    }
+                }
+                if self.guests[&target].conf.contains_key(&key) {
+                    return Err(http(
+                        500,
+                        &format!("Target volume key '{key}' is already in use"),
+                    ));
+                }
                 let src = self
                     .guest(v)?
                     .conf
@@ -309,7 +340,6 @@ impl State {
                 self.volumes.remove(&old);
                 self.volumes.insert(new.clone());
                 let tg = self.guests.get_mut(&target).unwrap();
-                assert!(!tg.conf.contains_key(&key), "move onto a used key");
                 tg.conf.insert(key, json!(new));
                 self.gen += 1;
                 Ok(upid("move_volume"))
@@ -323,6 +353,10 @@ impl State {
                     }
                 }
                 self.guests.remove(&v.parse::<u32>().unwrap());
+                if let Some(hook) = self.after_scratch_delete.take() {
+                    hook(self.guests.get_mut(&T).unwrap());
+                    self.gen += 1;
+                }
                 Ok(upid("vzdestroy"))
             }
             (Post, ["nodes", _, "lxc", v, "status", op]) => {
@@ -941,4 +975,180 @@ fn helpers() {
     assert!(rename_supported("lvm", "st:vm-181-disk-0.qcow2").is_err());
     assert!(rename_supported("lvmthin", "st:vm-181-disk-0").is_ok());
     assert!(rename_supported("pbs", "st:x").is_err());
+}
+
+/// What `pct set --delete mp0` does to a stopped guest: the volume goes to
+/// the lowest free unusedN.
+fn detach_mp0(g: &mut Guest) {
+    let line = g.conf.remove("mp0").unwrap();
+    let key = (0..)
+        .map(|n| format!("unused{n}"))
+        .find(|k| !g.conf.contains_key(k))
+        .unwrap();
+    g.conf.insert(key, json!(volid_of(line.as_str().unwrap())));
+}
+
+fn detach_mp0_of_t(s: &mut State) {
+    detach_mp0(s.guests.get_mut(&T).unwrap());
+    s.gen += 1;
+}
+
+#[tokio::test]
+async fn crash_at_moving_then_mp0_detached_into_the_park_key_is_kept() {
+    let mut w = world();
+    w.opts.faults.crash_after = Some(Step::Moving);
+    assert!(matches!(
+        w.run().await,
+        Err(UpdateError::Crashed(Step::Moving))
+    ));
+    detach_mp0_of_t(&mut w.s());
+    assert_eq!(w.t()["unused0"], json!(DATA));
+    w.opts.faults = Faults::default();
+    let out = recover(&w.fake, &w.images, &w.opts).await.unwrap();
+    assert!(matches!(out, Outcome::Undone(_)), "{out:?}");
+    w.assert_safe(false);
+    assert_eq!(w.t()["unused0"], json!(DATA));
+    assert!(!w.s().guests.contains_key(&S));
+}
+
+#[tokio::test]
+async fn mp0_detached_while_the_move_is_sent_is_kept() {
+    let w = world();
+    w.s().before_move = Some(detach_mp0_of_t);
+    let e = w.run().await.unwrap_err();
+    assert!(matches!(e, UpdateError::Undone { .. }), "{e}");
+    w.assert_safe(false);
+    assert_eq!(w.t()["unused0"], json!(DATA));
+    assert!(!w.s().guests.contains_key(&S));
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn guest_edited_before_the_swap_refuses_and_keeps_the_edit() {
+    type Edit = fn(&mut Guest);
+    let edits: [(Edit, &str); 5] = [
+        (
+            |g| {
+                let e = g.conf["env"].as_str().unwrap().to_string();
+                g.conf.insert("env".into(), json!(format!("{e}\0EDITED=1")));
+            },
+            "env",
+        ),
+        (
+            |g| {
+                g.conf.insert("entrypoint".into(), json!("/bin/edited"));
+            },
+            "entrypoint",
+        ),
+        (
+            |g| {
+                g.conf.insert(
+                    "rootfs".into(),
+                    json!(format!("{OLD_ROOT},size=4G,quota=1")),
+                );
+            },
+            "rootfs",
+        ),
+        (
+            |g| {
+                g.conf.insert(
+                    "mp0".into(),
+                    json!(format!("{DATA},mp=/data,backup=1,size=1G,ro=1")),
+                );
+            },
+            "mount",
+        ),
+        (detach_mp0, "mount"),
+    ];
+    for (edit, what) in edits {
+        let w = world();
+        w.s().after_scratch_delete = Some(edit);
+        let e = w.run().await.unwrap_err();
+        let UpdateError::Undone { cause, .. } = &e else {
+            panic!("{what}: {e}");
+        };
+        assert!(
+            cause.contains("changed since the preflight"),
+            "{what}: {cause}"
+        );
+        w.assert_safe(false);
+        let mut expect = Guest {
+            conf: world().t(),
+            ..Guest::default()
+        };
+        // While the edit lands, the new volume holds unused0.
+        expect.conf.insert("unused0".into(), json!("new"));
+        edit(&mut expect);
+        expect.conf.remove("unused0");
+        assert_eq!(
+            w.t(),
+            expect.conf,
+            "{what}: the edit must survive, nothing added"
+        );
+        assert!(!w.journal());
+    }
+}
+
+#[tokio::test]
+async fn volume_renamed_by_a_cut_short_move_is_reported_not_deleted() {
+    let mut w = world();
+    w.opts.faults.crash_after = Some(Step::Moving);
+    assert!(w.run().await.is_err());
+    // PVE renamed the scratch volume to the guest's name, then died before
+    // writing either config.
+    let orphan = "tank:vm-181-disk-2";
+    {
+        let mut s = w.s();
+        assert!(s.volumes.remove("tank:vm-180-disk-0"));
+        s.volumes.insert(orphan.into());
+    }
+    w.opts.faults = Faults::default();
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    let n = notes.join("\n");
+    assert!(n.contains(&format!("config unused0={orphan}")), "{n}");
+    assert!(w.s().volumes.contains(orphan));
+    assert!(!w.s().destroyed.iter().any(|v| v == orphan));
+    w.assert_safe(false);
+}
+
+#[tokio::test]
+async fn parked_volumes_are_listed_and_freed_only_on_request() {
+    let mut w = world();
+    w.opts.faults.fail_verify = true;
+    assert!(matches!(w.run().await, Err(UpdateError::RolledBack { .. })));
+    let parked = w.t()["unused0"].as_str().unwrap().to_string();
+    let path = parked_path(&w.opts.journal_dir, NODE, T);
+    let list = journal::read_parked(&path).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].volid, parked);
+
+    // A forged entry for the data volume, detached so it looks parked.
+    detach_mp0_of_t(&mut w.s());
+    let mut forged = list.clone();
+    forged.push(journal::Parked {
+        key: "unused1".into(),
+        volid: DATA.into(),
+        image: "x".into(),
+        since: 0,
+        plan_volids: vec![DATA.into()],
+    });
+    journal::write_parked(&path, &forged).unwrap();
+
+    w.opts.faults = Faults::default();
+    let plan = preflight(&w.fake, &w.images, &w.opts).await.unwrap();
+    assert!(plan.summary().join("\n").contains(&parked));
+
+    let dry = discard_parked(&w.fake, &w.opts, false).await.unwrap();
+    assert!(dry.iter().any(|n| n.contains("would free")), "{dry:?}");
+    assert!(w.t().contains_key("unused0"));
+    let done = discard_parked(&w.fake, &w.opts, true).await.unwrap();
+    assert!(done.iter().any(|n| n.contains("freed")), "{done:?}");
+    assert!(!w.t().contains_key("unused0"));
+    assert_eq!(w.t()["unused1"], json!(DATA));
+    assert_eq!(w.s().destroyed, vec![parked]);
+    w.assert_safe(false);
+    // The forged entry stays listed and untouched.
+    assert_eq!(journal::read_parked(&path).unwrap().len(), 1);
 }

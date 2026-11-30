@@ -22,7 +22,7 @@ mod merge;
 #[cfg(test)]
 mod tests;
 
-pub use journal::{journal_path, Journal, JournalError, Step};
+pub use journal::{journal_path, parked_path, Journal, JournalError, Parked, Step};
 
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use concord_pve::{api_path, wait_for_task, Method, PveApi, PveError};
 use serde_json::Value;
 
-use journal::{new_journal_version, JournalFile};
+use journal::{lock_guest, new_journal_version, read_parked, write_parked, JournalFile};
 
 use crate::layout::{ConfigSource, EnvVisibility, Layout, MountSlot, MountSource};
 use crate::pull::{node_platform, pull_template_named, template_name, PullError, PullOptions};
@@ -71,6 +71,9 @@ pub struct Faults {
     pub crash_after: Option<Step>,
     /// Report the new image as failing verification, forcing a rollback.
     pub fail_verify: bool,
+    /// Act as an operator would between the preflight and the swap: add a
+    /// variable to the guest's env, which the swap must then refuse over.
+    pub edit_env_before_swap: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +340,26 @@ fn text(cfg: &Value, key: &str) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+fn is_volume_key(k: &str) -> bool {
+    let num = |r: &str| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit());
+    k == "rootfs"
+        || k.strip_prefix("mp").is_some_and(num)
+        || k.strip_prefix("unused").is_some_and(num)
+}
+
+/// Every `rootfs`, `mpN` and `unusedN` line of a config, sorted by key.
+fn vol_lines(cfg: &Value) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = cfg
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| is_volume_key(k))
+        .filter_map(|(k, l)| Some((k.clone(), l.as_str()?.to_string())))
+        .collect();
+    v.sort();
+    v
 }
 
 /// Keys with a pending change in `GET .../pending`.
@@ -737,6 +760,12 @@ pub async fn preflight(
             )
         })
         .collect();
+    for e in read_parked(&parked_path(&o.journal_dir, &o.node, o.vmid))? {
+        notes.push(format!(
+            "{} ({}) is still parked from an earlier rollback; `oci discard-parked` frees it",
+            e.volid, e.key
+        ));
+    }
     let mut wanted = new.reference.clone();
     wanted.digest = None;
     if !old_known {
@@ -760,6 +789,7 @@ pub async fn preflight(
             old_entrypoint: text(&cfg, "entrypoint"),
             old_env: text(&cfg, "env"),
             unused_before,
+            plan_volumes: vol_lines(&cfg),
             was_running,
             new_entrypoint: None,
             new_env: None,
@@ -966,6 +996,17 @@ impl Ctx<'_> {
             .await?;
         self.save(Step::ScratchMounted)?;
 
+        // Both digests: PVE then refuses the move if either config changed
+        // since these reads, instead of moving onto a key an operator just
+        // filled.
+        let s_cfg = self.p.config(s).await?;
+        let t_cfg = self.p.config(self.j.vmid).await?;
+        if t_cfg.get(&self.j.park_key).is_some() {
+            return Err(UpdateError::Refused(vec![format!(
+                "{} of the guest was taken since the preflight",
+                self.j.park_key
+            )]));
+        }
         self.save(Step::Moving)?;
         self.p
             .guest_post(
@@ -975,13 +1016,15 @@ impl Ctx<'_> {
                     ("volume", SCRATCH_MP.into()),
                     ("target-vmid", self.j.vmid.to_string()),
                     ("target-volume", self.j.park_key.clone()),
+                    ("digest", text(&s_cfg, "digest").unwrap_or_default()),
+                    ("target-digest", text(&t_cfg, "digest").unwrap_or_default()),
                 ],
             )
             .await?;
         let t_cfg = self.p.config(self.j.vmid).await?;
         let new_volid = text(&t_cfg, &self.j.park_key)
             .map(|l| volid_of(&l).to_string())
-            .filter(|v| owned_by(v, self.j.vmid) && *v != self.j.old_volid)
+            .filter(|v| owned_by(v, self.j.vmid) && !self.protected(v))
             .ok_or_else(|| state("after the move the guest does not hold the new volume"))?;
         let size = self
             .j
@@ -1080,9 +1123,103 @@ impl Ctx<'_> {
         Ok(true)
     }
 
+    /// Whether a volume was the guest's when the update was planned. None of
+    /// those is ever removed, whatever the journal's step says.
+    fn protected(&self, volid: &str) -> bool {
+        volid == self.j.old_volid
+            || self
+                .j
+                .plan_volumes
+                .iter()
+                .any(|(_, l)| volid_of(l) == volid)
+            || self.j.unused_before.iter().any(|(_, v)| v == volid)
+    }
+
+    /// The only way an update removes a volume of the guest (commit's freeing
+    /// of the old root aside): `key` must be unused, hold exactly `volid`,
+    /// and `volid` must be one the update itself created.
+    async fn drop_unused(&self, cfg: &Value, key: &str, volid: &str) -> Result<(), UpdateError> {
+        let held = text(cfg, key).map(|l| volid_of(&l).to_string());
+        if !key.starts_with("unused")
+            || held.as_deref() != Some(volid)
+            || self.protected(volid)
+            || !owned_by(volid, self.j.vmid)
+        {
+            return Err(state(format!(
+                "refusing to remove {key} ({held:?}): not a volume this update created"
+            )));
+        }
+        let digest = text(cfg, "digest").unwrap_or_default();
+        self.p
+            .put(
+                self.j.vmid,
+                &[("delete", key.to_string()), ("digest", digest)],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Volumes named for the guest that no config references and that were
+    /// not the guest's at plan time: what a move cut short between PVE's
+    /// rename and its config writes leaves. Reported, never deleted.
+    async fn orphans(&self) -> Vec<String> {
+        let vmid = self.j.vmid;
+        let listed = self
+            .p
+            .get(
+                &["storage", &self.j.storage, "content"],
+                &[("vmid", vmid.to_string())],
+            )
+            .await;
+        let cfg = self.p.config(vmid).await;
+        let pending = self.p.pending(vmid).await;
+        let (Ok(listed), Ok(cfg), Ok(pending)) = (listed, cfg, pending) else {
+            return vec![format!(
+                "could not list storage {} to look for a volume a cut-short move left behind",
+                self.j.storage
+            )];
+        };
+        let mut referenced: Vec<String> = vol_lines(&cfg)
+            .iter()
+            .map(|(_, l)| volid_of(l).to_string())
+            .collect();
+        referenced.extend(
+            pending
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["pending"].as_str())
+                .map(|l| volid_of(l).to_string()),
+        );
+        let mut used: Vec<String> = vol_lines(&cfg).into_iter().map(|(k, _)| k).collect();
+        let mut out = Vec::new();
+        for v in listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["volid"].as_str())
+        {
+            if !owned_by(v, vmid) || referenced.iter().any(|r| r == v) || self.protected(v) {
+                continue;
+            }
+            let Some(key) = (0..=255u16)
+                .map(|n| format!("unused{n}"))
+                .find(|k| !used.contains(k))
+            else {
+                break;
+            };
+            out.push(format!(
+                "{v} is named for guest {vmid} but no config references it (a move may have been cut short); nothing deleted it. Re-attach it with PUT /nodes/{}/lxc/{vmid}/config {key}={v}",
+                self.j.node
+            ));
+            used.push(key);
+        }
+        out
+    }
+
     /// Removes what the update created. The guest's own config and volumes
-    /// are not touched; the only volume of the guest removed is the one the
-    /// move added, identified by its volid, never booted.
+    /// are not touched: the only volume of the guest removed is the one the
+    /// move added, and only when the facts on PVE show the move happened.
     async fn undo(&mut self) -> Result<Vec<String>, UpdateError> {
         let mut notes = Vec::new();
         if self.j.step >= Step::SwapRequested {
@@ -1097,9 +1234,8 @@ impl Ctx<'_> {
                 Swap::NotTaken => {}
             }
         }
-        if self.j.step >= Step::ScratchCreating {
-            notes.extend(self.delete_scratch().await?);
-        }
+        // Before the scratch container goes: whether it still holds mp200 is
+        // the proof that the move did not happen.
         if self.j.step >= Step::Moving {
             let cfg = self.p.config(self.j.vmid).await?;
             if cfg.get("lock").is_some() {
@@ -1107,25 +1243,78 @@ impl Ctx<'_> {
                     "the guest is locked; a move may still run, recover later",
                 ));
             }
-            let key = &self.j.park_key;
-            if let Some(v) = text(&cfg, key).map(|l| volid_of(&l).to_string()) {
-                let was_there = self
-                    .j
-                    .unused_before
-                    .iter()
-                    .any(|(k, b)| k == key && *b == v);
-                let ours = self.j.new_volid.as_ref().is_none_or(|n| *n == v);
-                if !was_there && ours && owned_by(&v, self.j.vmid) && v != self.j.old_volid {
-                    let digest = text(&cfg, "digest").unwrap_or_default();
-                    self.p
-                        .put(self.j.vmid, &[("delete", key.clone()), ("digest", digest)])
-                        .await?;
+            let s = self.j.scratch_vmid;
+            let scratch_holds_mp = if self.p.vmid_free(s).await? {
+                None
+            } else {
+                let sc = self.p.config(s).await?;
+                let ours = text(&sc, "description").as_deref().map(str::trim)
+                    == Some(self.j.marker.as_str());
+                ours.then(|| sc.get(SCRATCH_MP).is_some())
+            };
+            let key = self.j.park_key.clone();
+            let held = text(&cfg, &key).map(|l| volid_of(&l).to_string());
+            let moved = match (&self.j.new_volid, scratch_holds_mp) {
+                // Read back from the guest's config right after the move.
+                (Some(n), _) => Some(n.clone()),
+                (None, Some(false)) => held.clone(),
+                // The scratch still holds it, or is gone and cannot tell.
+                (None, _) => None,
+            };
+            match (&held, moved) {
+                (Some(v), Some(m)) if *v == m && !self.protected(v) => {
+                    self.drop_unused(&cfg, &key, v).await?;
                     notes.push(format!("new volume {v} removed from {key}"));
                 }
+                (Some(v), _) if !self.protected(v) => notes.push(format!(
+                    "{key} holds {v}, which Concord cannot show it created; left alone"
+                )),
+                _ => {}
             }
         }
+        if self.j.step >= Step::ScratchCreating {
+            notes.extend(self.delete_scratch().await?);
+        }
         notes.extend(self.delete_template().await?);
+        if self.j.step >= Step::Moving {
+            notes.extend(self.orphans().await);
+        }
         Ok(notes)
+    }
+
+    /// What changed on the guest since the plan, in the keys the swap
+    /// rewrites or relies on.
+    async fn drift(&self, cfg: &Value) -> Result<Vec<String>, UpdateError> {
+        let mut why = Vec::new();
+        for (k, want) in [
+            ("rootfs", Some(&self.j.old_rootfs)),
+            ("env", self.j.old_env.as_ref()),
+            ("entrypoint", self.j.old_entrypoint.as_ref()),
+        ] {
+            if text(cfg, k).as_ref() != want {
+                why.push(format!("{k} changed"));
+            }
+        }
+        let others = |v: &[(String, String)]| -> Vec<(String, String)> {
+            v.iter()
+                .filter(|(k, _)| k != "rootfs" && *k != self.j.park_key)
+                .cloned()
+                .collect()
+        };
+        if others(&vol_lines(cfg)) != others(&self.j.plan_volumes) {
+            why.push("mount points or unused volumes changed".into());
+        }
+        if text(cfg, &self.j.park_key).as_deref().map(volid_of) != self.j.new_volid.as_deref() {
+            why.push(format!(
+                "{} no longer holds the new volume",
+                self.j.park_key
+            ));
+        }
+        let pending = pending_keys(&self.p.pending(self.j.vmid).await?);
+        if !pending.is_empty() {
+            why.push(format!("changes are pending: {pending:?}"));
+        }
+        Ok(why)
     }
 
     /// Restarts the guest if it was running so PVE applies pending changes,
@@ -1202,8 +1391,22 @@ impl Ctx<'_> {
             .clone()
             .ok_or_else(|| state("no new volume recorded"))?;
         if self.j.step <= Step::SwapRequested && self.swap_state().await? == Swap::NotTaken {
-            self.save(Step::SwapRequested)?;
+            if self.o.faults.edit_env_before_swap {
+                let cfg = self.p.config(self.j.vmid).await?;
+                let env = text(&cfg, "env").map_or_else(String::new, |e| format!("{e}\0"));
+                self.p
+                    .put(self.j.vmid, &[("env", format!("{env}CONCORD_EDIT=1"))])
+                    .await?;
+            }
             let cfg = self.p.config(self.j.vmid).await?;
+            let drift = self.drift(&cfg).await?;
+            if !drift.is_empty() {
+                return Err(UpdateError::Refused(vec![format!(
+                    "the guest changed since the preflight ({}); its config was left as it is",
+                    drift.join(", ")
+                )]));
+            }
+            self.save(Step::SwapRequested)?;
             let new_rootfs = self
                 .j
                 .new_rootfs
@@ -1276,6 +1479,7 @@ impl Ctx<'_> {
         self.save(Step::RollingBack)?;
         match self.rollback_steps().await {
             Ok(mut notes) => {
+                self.record_parked().await?;
                 self.put_record(&self.j.old_image.clone())?;
                 if let Ok(Some(n)) = self.delete_template().await {
                     notes.push(n);
@@ -1313,6 +1517,35 @@ impl Ctx<'_> {
         }
     }
 
+    /// Lists the new volume as parked if the guest still holds it.
+    async fn record_parked(&self) -> Result<(), UpdateError> {
+        let Some(n) = &self.j.new_volid else {
+            return Ok(());
+        };
+        let cfg = self.p.config(self.j.vmid).await?;
+        if text(&cfg, &self.j.park_key).as_deref() != Some(n.as_str()) || self.protected(n) {
+            return Ok(());
+        }
+        let path = parked_path(&self.o.journal_dir, &self.j.node, self.j.vmid);
+        let mut list = read_parked(&path)?;
+        if !list.iter().any(|e| e.volid == *n) {
+            list.push(Parked {
+                key: self.j.park_key.clone(),
+                volid: n.clone(),
+                image: self.j.new_image.platform_digest.to_string(),
+                since: now_secs(),
+                plan_volids: self
+                    .j
+                    .plan_volumes
+                    .iter()
+                    .map(|(_, l)| volid_of(l).to_string())
+                    .collect(),
+            });
+            write_parked(&path, &list)?;
+        }
+        Ok(())
+    }
+
     async fn rollback_steps(&mut self) -> Result<Vec<String>, UpdateError> {
         let mut notes = Vec::new();
         match self.swap_state().await? {
@@ -1324,6 +1557,16 @@ impl Ctx<'_> {
             Swap::Applied => {
                 let cfg = self.p.config(self.j.vmid).await?;
                 let new = self.j.new_volid.clone().unwrap_or_default();
+                // Writing the new volume into the park key replaces what it
+                // holds; that must be the old root, which goes back to rootfs.
+                if text(&cfg, &self.j.park_key).as_deref().map(volid_of)
+                    != Some(self.j.old_volid.as_str())
+                {
+                    return Err(state(format!(
+                        "{} no longer holds the old root volume; not swapping back over it",
+                        self.j.park_key
+                    )));
+                }
                 let mut params = vec![
                     ("digest", text(&cfg, "digest").unwrap_or_default()),
                     ("rootfs", self.j.old_rootfs.clone()),
@@ -1351,7 +1594,7 @@ impl Ctx<'_> {
         self.restart_and_verify(&old, false).await?;
         if let Some(n) = &self.j.new_volid {
             notes.push(format!(
-                "the new volume {n} stays parked as {}; remove it once it is not needed",
+                "the new volume {n} stays parked as {}; `oci discard-parked --yes` frees it",
                 self.j.park_key
             ));
         }
@@ -1495,4 +1738,71 @@ async fn commit_ctx(c: &mut Ctx<'_>) -> Result<Outcome, UpdateError> {
     Ok(Outcome::Committed {
         freed: c.j.old_volid.clone(),
     })
+}
+
+/// Frees the new root volumes earlier rollbacks left parked. Only volumes on
+/// Concord's parked list, still attached as unusedN holding exactly that
+/// volume, and never one the guest had when that update was planned. Without
+/// `confirm` it only says what it would free.
+pub async fn discard_parked(
+    api: &dyn PveApi,
+    o: &UpdateOptions,
+    confirm: bool,
+) -> Result<Vec<String>, UpdateError> {
+    let jpath = o.journal_path();
+    let _lock = lock_guest(&jpath)?;
+    if jpath.exists() {
+        return Err(state(
+            "an update of this guest is in progress; finish it first",
+        ));
+    }
+    let path = parked_path(&o.journal_dir, &o.node, o.vmid);
+    let list = read_parked(&path)?;
+    if list.is_empty() {
+        return Ok(vec!["nothing is parked".into()]);
+    }
+    let p = pve(api, o);
+    let mut notes = Vec::new();
+    let mut keep = Vec::new();
+    for e in list {
+        let cfg = p.config(o.vmid).await?;
+        let at: Vec<String> = vol_lines(&cfg)
+            .into_iter()
+            .filter(|(_, l)| volid_of(l) == e.volid)
+            .map(|(k, _)| k)
+            .collect();
+        let freeable = owned_by(&e.volid, o.vmid) && !e.plan_volids.contains(&e.volid);
+        match at.as_slice() {
+            [] => notes.push(format!(
+                "{} is no longer attached to the guest; taken off the list, nothing deleted",
+                e.volid
+            )),
+            [k] if freeable
+                && k.starts_with("unused")
+                && text(&cfg, k).as_deref() == Some(e.volid.as_str()) =>
+            {
+                if confirm {
+                    let digest = text(&cfg, "digest").unwrap_or_default();
+                    p.put(o.vmid, &[("delete", k.clone()), ("digest", digest)])
+                        .await?;
+                    notes.push(format!("{} ({k}) freed", e.volid));
+                } else {
+                    notes.push(format!("would free {} ({k})", e.volid));
+                    keep.push(e);
+                }
+            }
+            keys => {
+                notes.push(format!(
+                    "{} is attached as {keys:?} or not Concord's to free; left alone",
+                    e.volid
+                ));
+                keep.push(e);
+            }
+        }
+    }
+    write_parked(&path, &keep)?;
+    if !confirm && !keep.is_empty() {
+        notes.push("run again with --yes to free them".into());
+    }
+    Ok(notes)
 }

@@ -157,6 +157,16 @@ pub enum OciCommand {
         #[command(flatten)]
         target: UpdateArgs,
     },
+    /// Lists, and with `--yes` frees, the new root volumes that rollbacks
+    /// left parked on the guest. Only volumes Concord created and listed;
+    /// never one the guest had before an update.
+    DiscardParked {
+        #[command(flatten)]
+        target: UpdateArgs,
+        /// Free them; without this only lists what would be freed.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -525,7 +535,8 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
     let (OciCommand::Update { target, .. }
     | OciCommand::Commit { target }
     | OciCommand::Rollback { target }
-    | OciCommand::Recover { target }) = cmd
+    | OciCommand::Recover { target }
+    | OciCommand::DiscardParked { target, .. }) = cmd
     else {
         return Err(CtlError::Config("not an update command".into()));
     };
@@ -570,6 +581,10 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
             }
             update::run(&api, &resolver, &o).await
         }
+        OciCommand::DiscardParked { yes, .. } => {
+            let notes = update::discard_parked(&api, &o, *yes).await.map_err(fail)?;
+            return Ok(sanitize(&notes.join("\n")));
+        }
         OciCommand::Commit { .. } => update::commit(&api, &resolver, &o).await,
         OciCommand::Rollback { .. } => update::rollback(&api, &resolver, &o).await,
         _ => update::recover(&api, &resolver, &o).await,
@@ -583,7 +598,8 @@ async fn oci(cmd: &OciCommand, json: bool) -> Result<String, CtlError> {
         OciCommand::Update { .. }
         | OciCommand::Commit { .. }
         | OciCommand::Rollback { .. }
-        | OciCommand::Recover { .. } => update_cmd(cmd).await,
+        | OciCommand::Recover { .. }
+        | OciCommand::DiscardParked { .. } => update_cmd(cmd).await,
         OciCommand::Resolve {
             reference,
             platform,

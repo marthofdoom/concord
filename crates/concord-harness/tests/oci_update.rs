@@ -178,6 +178,59 @@ async fn flow(
         .map_err(|e| e.to_string())?;
     eprintln!("dry run:\n  {}", plan.summary().join("\n  "));
 
+    // An operator edit between the preflight and the swap: refused, the
+    // edit kept, nothing else of the guest changed.
+    let v = T.to_string();
+    let before = send(h, node, Method::Get, &["lxc", &v, "config"], &[]).await?;
+    o.faults.edit_env_before_swap = true;
+    let e = update::run(h, reg, &o).await.err();
+    o.faults.edit_env_before_swap = false;
+    eprintln!("edited before the swap: {e:?}");
+    ensure(
+        matches!(&e, Some(UpdateError::Undone { cause, .. }) if cause.contains("changed since the preflight")),
+        "an edit before the swap is refused and undone",
+    )?;
+    let after = send(h, node, Method::Get, &["lxc", &v, "config"], &[]).await?;
+    ensure(
+        after["env"]
+            .as_str()
+            .is_some_and(|e| e.ends_with("CONCORD_EDIT=1")),
+        "the operator's edit survived",
+    )?;
+    let vols = |c: &Value| -> Vec<(String, Value)> {
+        c.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| {
+                k.as_str() == "rootfs" || k.starts_with("mp") || k.starts_with("unused")
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    ensure(
+        vols(&after) == vols(&before),
+        "volumes untouched by the refused run",
+    )?;
+    ensure(
+        inside(&["md5sum", "/usr/sbin/nginx"])? == sum_old,
+        "old image after the refused run",
+    )?;
+    // On a running guest the edit is pending; take it back the same way.
+    let pending = send(h, node, Method::Get, &["lxc", &v, "pending"], &[]).await?;
+    let env_pending = pending
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|e| e["key"] == "env" && e.get("pending").is_some());
+    let digest = after["digest"].as_str().unwrap_or_default().to_string();
+    let mut put = vec![("digest", digest)];
+    match before["env"].as_str() {
+        _ if env_pending => put.push(("revert", "env".into())),
+        Some(env) => put.push(("env", env.to_string())),
+        None => put.push(("delete", "env".into())),
+    }
+    send(h, node, Method::Put, &["lxc", &v, "config"], &put).await?;
+
     let out = update::run(h, reg, &o).await.map_err(|e| e.to_string())?;
     eprintln!("update: {out:?}");
     ensure(matches!(out, Outcome::Verified { .. }), "update verified")?;
@@ -230,6 +283,29 @@ async fn flow(
     ensure(
         inside(&["cat", "/data/marker"])? == marker,
         "marker survived to the end",
+    )?;
+
+    // The two rollbacks each left their new volume parked.
+    let dry = update::discard_parked(h, &o, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!("discard-parked (dry): {dry:?}");
+    ensure(
+        dry.iter().filter(|n| n.starts_with("would free")).count() == 2,
+        "two parked volumes listed",
+    )?;
+    let freed = update::discard_parked(h, &o, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!("discard-parked: {freed:?}");
+    let c = send(h, node, Method::Get, &["lxc", &v, "config"], &[]).await?;
+    ensure(
+        !vols(&c).iter().any(|(k, _)| k.starts_with("unused")),
+        "no unused volume left",
+    )?;
+    ensure(
+        inside(&["cat", "/data/marker"])? == marker,
+        "marker survived discarding the parked volumes",
     )?;
     Ok(())
 }
