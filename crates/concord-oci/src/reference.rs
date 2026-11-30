@@ -261,9 +261,12 @@ impl FromStr for ImageRef {
         if !is_registry(&registry) {
             return Err(err("bad registry host"));
         }
+        // Host names are case-insensitive; fold before the alias lookup so
+        // INDEX.DOCKER.IO gets the same library/ treatment as the lower form.
+        let registry = registry.to_ascii_lowercase();
         let registry = match registry.as_str() {
             "index.docker.io" | "registry-1.docker.io" => DEFAULT_REGISTRY.to_string(),
-            _ => registry.to_ascii_lowercase(),
+            _ => registry,
         };
         if path.is_empty() || !path.split('/').all(is_component) {
             return Err(err("bad repository name"));

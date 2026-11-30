@@ -321,6 +321,7 @@ dependencies = [
  "concord-core",
  "concord-oci",
  "concord-pve",
+ "libc",
  "reqwest",
  "rustls",
  "serde",

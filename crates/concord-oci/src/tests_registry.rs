@@ -309,7 +309,8 @@ async fn records_round_trip_and_compare() {
         UpdateStatus::DifferentReference
     );
     // No leftovers beside the file.
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    // The file and its lock file.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]
@@ -327,17 +328,21 @@ fn a_foreign_file_is_not_overwritten() {
 // ---- pull ----
 
 /// Answers each resolve from a queue; the last answer repeats.
-struct Stub(std::sync::Mutex<Vec<Resolved>>);
+struct Stub(
+    std::sync::Mutex<Vec<Resolved>>,
+    std::sync::Mutex<Vec<Platform>>,
+);
 
 impl Stub {
     fn new(v: Vec<Resolved>) -> Self {
-        Stub(std::sync::Mutex::new(v))
+        Stub(std::sync::Mutex::new(v), Default::default())
     }
 }
 
 #[async_trait]
 impl ImageResolver for Stub {
-    async fn resolve(&self, _: &ImageRef, _: &Platform) -> Result<Resolved, OciError> {
+    async fn resolve(&self, _: &ImageRef, p: &Platform) -> Result<Resolved, OciError> {
+        self.1.lock().unwrap().push(p.clone());
         let mut v = self.0.lock().unwrap();
         Ok(if v.len() > 1 {
             v.remove(0)
@@ -356,6 +361,8 @@ struct FakePve {
     name: std::sync::Mutex<String>,
     exit: &'static str,
     listed: bool,
+    machine: &'static str,
+    list_fails: bool,
 }
 
 impl FakePve {
@@ -365,6 +372,8 @@ impl FakePve {
             name: Default::default(),
             exit,
             listed,
+            machine: "x86_64",
+            list_fails: false,
         }
     }
 }
@@ -378,7 +387,9 @@ impl concord_pve::PveApi for FakePve {
         params: &[(&str, String)],
     ) -> Result<serde_json::Value, PveError> {
         let _ = self.log.request(m, p, params).await;
-        if p.ends_with("/oci-registry-pull") {
+        if p == "/nodes/n1/status" {
+            Ok(json!({"current-kernel": {"machine": self.machine}}))
+        } else if p.ends_with("/oci-registry-pull") {
             *self.name.lock().unwrap() = params
                 .iter()
                 .find(|(k, _)| *k == "filename")
@@ -388,6 +399,8 @@ impl concord_pve::PveApi for FakePve {
             Ok(json!(UPID))
         } else if p.ends_with("/status") {
             Ok(json!({"status": "stopped", "exitstatus": self.exit}))
+        } else if p.ends_with("/content") && m == Method::Get && self.list_fails {
+            Err(PveError::Mock("listing refused".into()))
         } else if p.ends_with("/content") && m == Method::Get {
             let name = self.name.lock().unwrap().clone();
             Ok(if self.listed {
@@ -404,16 +417,7 @@ impl concord_pve::PveApi for FakePve {
 }
 
 async fn pull(pve: &FakePve, stub: &Stub, image: &ImageRef) -> Result<PulledTemplate, PullError> {
-    pull_template(
-        pve,
-        stub,
-        "n1",
-        "s",
-        image,
-        &Platform::linux_amd64(),
-        PullOptions::default(),
-    )
-    .await
+    pull_template(pve, stub, "n1", "s", image, PullOptions::default()).await
 }
 
 fn no_guest_calls(pve: &FakePve) {
@@ -444,7 +448,7 @@ async fn pull_succeeds_and_confirms_the_template() {
         .unwrap();
     assert!(got.volid.starts_with("s:vztmpl/concord-alpine-") && got.volid.ends_with(".tar"));
     assert_eq!(got.resolved, base);
-    let first = &pve.log.calls()[0];
+    let first = &pve.log.calls()[1]; // [0] is the node status read
     assert_eq!(first.path, "/nodes/n1/storage/s/oci-registry-pull");
     assert!(first
         .params
@@ -514,4 +518,112 @@ async fn digest_reference_is_refused_before_any_call() {
     let res = pull(&pve, &Stub::new(vec![base]), &image).await;
     assert!(matches!(res, Err(PullError::DigestReference)));
     assert!(pve.log.calls().is_empty());
+}
+
+#[tokio::test]
+async fn pull_resolves_the_nodes_own_platform() {
+    let mut pve = FakePve::new("OK", true);
+    pve.machine = "aarch64";
+    let stub = Stub::new(vec![sample().await]);
+    pull(&pve, &stub, &r("alpine")).await.unwrap();
+    let asked = stub.1.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    assert!(asked
+        .iter()
+        .all(|p| p.os == "linux" && p.architecture == "arm64"));
+}
+
+#[tokio::test]
+async fn unknown_node_architecture_is_refused_before_pulling() {
+    let mut pve = FakePve::new("OK", true);
+    pve.machine = "riscv64";
+    let res = pull(&pve, &Stub::new(vec![sample().await]), &r("alpine")).await;
+    assert!(
+        matches!(&res, Err(PullError::UnknownArchitecture(m)) if m == "riscv64"),
+        "{res:?}"
+    );
+    assert!(!pve.log.calls().iter().any(|c| c.method == Method::Post));
+}
+
+#[tokio::test]
+async fn listing_failure_after_a_pull_deletes_the_template() {
+    let mut pve = FakePve::new("OK", true);
+    pve.list_fails = true;
+    let res = pull(&pve, &Stub::new(vec![sample().await]), &r("alpine")).await;
+    assert!(
+        matches!(res, Err(PullError::ListingFailed { .. })),
+        "{res:?}"
+    );
+    assert_eq!(deletes(&pve).len(), 1);
+}
+
+#[test]
+fn concurrent_writers_both_survive() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let res = rt.block_on(sample());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("images.json");
+    // Both stores are opened before either writes: the second must not
+    // overwrite the first's entry with its stale view.
+    let mut a = RecordStore::open(&path).unwrap();
+    let mut b = RecordStore::open(&path).unwrap();
+    let rec = DeployedImage::from_resolved(&res, "local:vztmpl/x.tar", 1);
+    let (ra, rb) = (rec.clone(), rec);
+    let ta = std::thread::spawn(move || {
+        for i in 0..20 {
+            a.put("n1", 100 + i, ra.clone()).unwrap();
+        }
+    });
+    let tb = std::thread::spawn(move || {
+        for i in 0..20 {
+            b.put("n2", 200 + i, rb.clone()).unwrap();
+        }
+    });
+    ta.join().unwrap();
+    tb.join().unwrap();
+    let all = RecordStore::open(&path).unwrap();
+    for i in 0..20 {
+        assert!(all.get("n1", 100 + i).is_some() && all.get("n2", 200 + i).is_some());
+    }
+}
+
+#[test]
+fn registry_host_case_is_folded_before_alias_mapping() {
+    let got: ImageRef = "INDEX.DOCKER.IO/nginx:1".parse().unwrap();
+    assert_eq!(got.registry, "docker.io");
+    assert_eq!(got.repository, "library/nginx");
+}
+
+#[test]
+fn variant_may_be_omitted_by_the_config_only_where_the_spec_defaults_it() {
+    let want = |arch: &str, v: &str| Platform {
+        os: "linux".into(),
+        architecture: arch.into(),
+        variant: Some(v.into()),
+    };
+    assert!(crate::registry::variant_ok(&want("arm64", "v8"), None));
+    assert!(!crate::registry::variant_ok(&want("arm64", "v7"), None));
+    assert!(!crate::registry::variant_ok(&want("arm", "v8"), None));
+    assert!(!crate::registry::variant_ok(
+        &want("arm64", "v8"),
+        Some("v7")
+    ));
+    assert!(crate::registry::variant_ok(&want("arm", "v7"), Some("v7")));
+}
+
+#[test]
+fn token_realms_on_local_or_literal_hosts_are_refused() {
+    let ok = |u: &str| crate::registry::realm_host_is_public_name(&u.parse().unwrap());
+    assert!(ok("https://auth.docker.io/token"));
+    for bad in [
+        "https://192.0.2.1/token",
+        "https://[2001:db8::1]/token",
+        "https://localhost/token",
+        "https://nas.local/token",
+        "https://registry/token",
+    ] {
+        assert!(!ok(bad), "{bad}");
+    }
 }

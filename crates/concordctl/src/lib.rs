@@ -470,6 +470,30 @@ async fn oci(cmd: &OciCommand, json: bool) -> Result<String, CtlError> {
                 .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
             let r = resolve_ref(reference, platform).await?;
             let status = update_available(store.get(node, *vmid), &r);
+            if json {
+                let (state, from, to) = match &status {
+                    UpdateStatus::NotAdopted => ("not-adopted", None, None),
+                    UpdateStatus::UpToDate => ("up-to-date", None, None),
+                    UpdateStatus::Available { from, to } => (
+                        "update-available",
+                        Some(from.to_string()),
+                        Some(to.to_string()),
+                    ),
+                    UpdateStatus::DifferentReference => ("different-reference", None, None),
+                };
+                return Ok(escape_json(&format!(
+                    "{:#}",
+                    serde_json::json!({
+                        "node": node,
+                        "vmid": vmid,
+                        "reference": r.reference.to_string(),
+                        "status": state,
+                        "platform_digest": r.platform_digest.to_string(),
+                        "from": from,
+                        "to": to,
+                    })
+                )));
+            }
             let who = format!("{}/{vmid}", sanitize(node));
             Ok(match status {
                 UpdateStatus::NotAdopted => format!(

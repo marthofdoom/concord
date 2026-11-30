@@ -21,6 +21,7 @@ required-features = ["capture"]
 concord-core = { path = "../concord-core" }
 concord-pve = { path = "../concord-pve" }
 async-trait = "0.1"
+libc = "0.2"
 # Roots are explicit (Mozilla's, compiled in) so a registry is verified the same
 # on every host and never against the host's own trust store or a PVE pin.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-no-provider"] }

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -70,39 +71,45 @@ fn key(node: &str, vmid: u32) -> String {
     format!("{node}/{vmid}")
 }
 
+fn read_doc(path: &Path) -> Result<FileDoc, RecordError> {
+    let io = |e: std::io::Error| RecordError::Io {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let doc = match File::open(path) {
+        Ok(f) => {
+            let mut buf = Vec::new();
+            f.take(MAX_RECORD_FILE + 1)
+                .read_to_end(&mut buf)
+                .map_err(io)?;
+            if buf.len() as u64 > MAX_RECORD_FILE {
+                return Err(RecordError::Format(path.to_path_buf()));
+            }
+            let d: FileDoc = serde_json::from_slice(&buf)
+                .map_err(|_| RecordError::Format(path.to_path_buf()))?;
+            if d.version != FORMAT_VERSION {
+                return Err(RecordError::Format(path.to_path_buf()));
+            }
+            d
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileDoc {
+            version: FORMAT_VERSION,
+            guests: BTreeMap::new(),
+        },
+        Err(e) => return Err(io(e)),
+    };
+    Ok(doc)
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 impl RecordStore {
     /// A missing file is an empty store; a file that is not ours is an error,
     /// so a typo in the path cannot start overwriting something else.
     pub fn open(path: &Path) -> Result<Self, RecordError> {
-        let io = |e: std::io::Error| RecordError::Io {
-            path: path.to_path_buf(),
-            reason: e.to_string(),
-        };
-        let doc = match File::open(path) {
-            Ok(f) => {
-                let mut buf = Vec::new();
-                f.take(MAX_RECORD_FILE + 1)
-                    .read_to_end(&mut buf)
-                    .map_err(io)?;
-                if buf.len() as u64 > MAX_RECORD_FILE {
-                    return Err(RecordError::Format(path.to_path_buf()));
-                }
-                let d: FileDoc = serde_json::from_slice(&buf)
-                    .map_err(|_| RecordError::Format(path.to_path_buf()))?;
-                if d.version != FORMAT_VERSION {
-                    return Err(RecordError::Format(path.to_path_buf()));
-                }
-                d
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileDoc {
-                version: FORMAT_VERSION,
-                guests: BTreeMap::new(),
-            },
-            Err(e) => return Err(io(e)),
-        };
         Ok(RecordStore {
             path: path.to_path_buf(),
-            doc,
+            doc: read_doc(path)?,
         })
     }
 
@@ -111,7 +118,9 @@ impl RecordStore {
     }
 
     /// Records (or replaces) a guest's image and makes it durable before
-    /// returning: write a sibling, fsync it, rename over, fsync the directory.
+    /// returning: lock a sibling lock file, re-read the file (another writer
+    /// may have added guests since this store was opened), write a uniquely
+    /// named sibling, fsync it, rename over, fsync the directory.
     pub fn put(&mut self, node: &str, vmid: u32, image: DeployedImage) -> Result<(), RecordError> {
         let io = |e: std::io::Error| RecordError::Io {
             path: self.path.clone(),
@@ -120,13 +129,6 @@ impl RecordStore {
         if node.is_empty() || node.contains('/') {
             return Err(RecordError::Format(self.path.clone()));
         }
-        let mut next = FileDoc {
-            version: FORMAT_VERSION,
-            guests: self.doc.guests.clone(),
-        };
-        next.guests.insert(key(node, vmid), image);
-        let bytes = serde_json::to_vec_pretty(&next)
-            .map_err(|e| io(std::io::Error::other(e.to_string())))?;
         let dir = self
             .path
             .parent()
@@ -136,13 +138,36 @@ impl RecordStore {
             .path
             .file_name()
             .ok_or_else(|| RecordError::Format(self.path.clone()))?;
+        let mut lock_name = name.to_os_string();
+        lock_name.push(".lock");
+        // Held until the end of the function; the lock goes with the handle.
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(lock_name))
+            .map_err(io)?;
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for the whole call.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(io(std::io::Error::last_os_error()));
+            }
+        }
+        let mut next = read_doc(&self.path)?;
+        next.guests.insert(key(node, vmid), image);
+        let bytes = serde_json::to_vec_pretty(&next)
+            .map_err(|e| io(std::io::Error::other(e.to_string())))?;
         let mut tmp_name = name.to_os_string();
-        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        tmp_name.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let tmp = dir.join(tmp_name);
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp)
             .map_err(io)?;
         let written = f.write_all(&bytes).and_then(|()| f.sync_all());

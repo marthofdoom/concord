@@ -42,6 +42,12 @@ pub struct PulledTemplate {
 pub enum PullError {
     #[error("PVE cannot pull by digest; give a tag, and Concord pins the digest it resolves")]
     DigestReference,
+    #[error(
+        "the node reports the architecture {0:?}, which Concord does not map to an OCI platform"
+    )]
+    UnknownArchitecture(String),
+    #[error("could not list the storage content after the pull ({reason}); {cleanup}")]
+    ListingFailed { reason: PveError, cleanup: String },
     #[error("registry: {0}")]
     Registry(#[from] OciError),
     #[error("PVE: {0}")]
@@ -120,21 +126,42 @@ async fn delete_template(
     }
 }
 
-/// Resolves, pulls, re-resolves and checks the template exists. The caller
-/// gets a template that is verified to hold the digest in `resolved`, or an
-/// error and no new template.
+/// The OCI platform of a node, from `current-kernel.machine` of
+/// `GET /nodes/{node}/status` (the uname machine). PVE's skopeo takes no
+/// platform override, so the pulled template is always the node's own.
+async fn node_platform(api: &dyn PveApi, node: &str) -> Result<Platform, PullError> {
+    let path = api_path(&["nodes", node, "status"])?;
+    let status = api.request(Method::Get, &path, &[]).await?;
+    let machine = status["current-kernel"]["machine"]
+        .as_str()
+        .unwrap_or_default();
+    let architecture = match machine {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => return Err(PullError::UnknownArchitecture(other.to_string())),
+    };
+    Ok(Platform {
+        os: "linux".into(),
+        architecture: architecture.into(),
+        variant: None,
+    })
+}
+
+/// Resolves the node's own platform, pulls, re-resolves and checks the
+/// template exists. The caller gets a template that is verified to hold the
+/// digest in `resolved`, or an error and no new template.
 pub async fn pull_template(
     api: &dyn PveApi,
     resolver: &dyn ImageResolver,
     node: &str,
     storage: &str,
     image: &ImageRef,
-    platform: &Platform,
     opts: PullOptions,
 ) -> Result<PulledTemplate, PullError> {
     let Some(reference) = image.pve_reference().filter(|_| image.digest.is_none()) else {
         return Err(PullError::DigestReference);
     };
+    let platform = &node_platform(api, node).await?;
     let before = resolver.resolve(image, platform).await?;
     let name = template_name(image, &before.platform_digest);
     let volid = format!("{storage}:vztmpl/{name}.tar");
@@ -150,9 +177,19 @@ pub async fn pull_template(
     await_task(api, node, upid, opts).await?;
 
     let list_path = api_path(&["nodes", node, "storage", storage, "content"])?;
-    let listing = api
+    let listing = match api
         .request(Method::Get, &list_path, &[("content", "vztmpl".into())])
-        .await?;
+        .await
+    {
+        Ok(l) => l,
+        // The pull may well have worked; do not leave the template behind.
+        Err(reason) => {
+            return Err(PullError::ListingFailed {
+                reason,
+                cleanup: delete_template(api, node, storage, &volid, opts).await,
+            })
+        }
+    };
     let present = listing.as_array().is_some_and(|a| {
         a.iter()
             .any(|e| e["volid"].as_str() == Some(volid.as_str()))

@@ -227,6 +227,14 @@ impl RegistryClient {
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
             return Err(OciError::Malformed("token realm is not a plain https URL"));
         }
+        // Refuse realms that name a machine on the local network: IP literals,
+        // localhost, .local and single-label names. Residual: a public DNS name
+        // that resolves to a private address is not caught without resolving it
+        // ourselves; the request is a credential-free GET and the reply is only
+        // parsed as a token, which bounds the harm.
+        if !realm_host_is_public_name(&url) {
+            return Err(OciError::Malformed("token realm is not a public host name"));
+        }
         let default_scope = format!("repository:{}:pull", image.repository);
         {
             let mut q = url.query_pairs_mut();
@@ -353,6 +361,24 @@ fn parse_challenge(h: &str) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
+/// A requested variant matches the config's, or a config that omits it only
+/// where the spec's default applies (arm64 is v8); anything else is a mismatch.
+pub(crate) fn variant_ok(want: &Platform, have: Option<&str>) -> bool {
+    match (want.variant.as_deref(), have) {
+        (None, _) => true,
+        (Some(w), Some(h)) => w == h,
+        (Some(w), None) => want.architecture == "arm64" && w == "v8",
+    }
+}
+
+/// `Url::domain` is None for IP literals; the rest must be a dotted name that
+/// is not localhost or mDNS.
+pub(crate) fn realm_host_is_public_name(url: &reqwest::Url) -> bool {
+    let Some(d) = url.domain() else { return false };
+    let d = d.trim_end_matches('.').to_ascii_lowercase();
+    d.contains('.') && d != "localhost" && !d.ends_with(".localhost") && !d.ends_with(".local")
+}
+
 fn pick_platform(entries: &[IndexEntry], want: &Platform) -> Result<Digest, OciError> {
     let matches: Vec<&IndexEntry> = entries
         .iter()
@@ -442,7 +468,7 @@ impl ImageResolver for RegistryClient {
         // An index can lie about a platform; the config is what the image is.
         let same = cfg.os.as_deref() == Some(&want.os)
             && cfg.architecture.as_deref() == Some(&want.architecture)
-            && (want.variant.is_none() || cfg.variant == want.variant);
+            && variant_ok(want, cfg.variant.as_deref());
         if !same {
             return Err(OciError::PlatformMismatch(want.clone()));
         }
