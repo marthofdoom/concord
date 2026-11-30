@@ -87,10 +87,19 @@ impl Auth {
         if bool::from(hash_token(presented).ct_eq(&self.hash)) && !presented.is_empty() {
             return Verdict::Allowed;
         }
-        if f.len() >= MAX_TRACKED {
+        if f.len() >= MAX_TRACKED && !f.contains_key(&peer) {
             f.retain(|_, (_, since)| now.duration_since(*since) < WINDOW);
+            // Still full: the oldest window goes, so a flood of new
+            // addresses cannot reset the count of the one being throttled
+            // now unless it is also the oldest.
             if f.len() >= MAX_TRACKED {
-                f.clear();
+                if let Some(oldest) = f
+                    .iter()
+                    .min_by_key(|(_, (_, since))| *since)
+                    .map(|(p, _)| *p)
+                {
+                    f.remove(&oldest);
+                }
             }
         }
         let e = f.entry(peer).or_insert((0, now));
@@ -102,6 +111,27 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_table_evicts_the_oldest_not_everyone() {
+        let a = Auth::from_hex(&hex(&hash_token("s3cret"))).unwrap();
+        let t0 = Instant::now();
+        for i in 0..MAX_TRACKED - 1 {
+            let ip = IpAddr::from([10, 0, (i >> 8) as u8, i as u8]);
+            a.check_at(ip, None, t0);
+        }
+        let bad: IpAddr = "192.0.2.9".parse().unwrap();
+        let later = t0 + Duration::from_secs(1);
+        for _ in 0..MAX_FAILURES {
+            a.check_at(bad, None, later);
+        }
+        assert_eq!(a.check_at(bad, None, later), Verdict::Throttled);
+        // The table is full; new addresses keep arriving.
+        for i in 0..10u8 {
+            a.check_at(IpAddr::from([198, 51, 100, i]), None, later);
+        }
+        assert_eq!(a.check_at(bad, None, later), Verdict::Throttled);
+    }
 
     #[test]
     fn token_and_throttle() {

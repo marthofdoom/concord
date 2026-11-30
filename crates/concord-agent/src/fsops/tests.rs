@@ -17,7 +17,33 @@ const CP: &str = "/usr/bin/cp";
 
 /// A guest whose config and status the test controls.
 #[derive(Clone, Default)]
-struct FakeHost(Arc<Mutex<BTreeMap<u32, (String, String)>>>);
+struct FakeHost(
+    Arc<Mutex<BTreeMap<u32, (String, String)>>>,
+    Arc<Mutex<Extra>>,
+);
+
+/// PVE's config locks and directory mappings, and a start that someone
+/// attempts at the `start_at` status read after `arm_start`.
+#[derive(Default)]
+struct Extra {
+    maps: String,
+    locks: BTreeMap<u32, String>,
+    log: Vec<String>,
+    calls: usize,
+    /// (status read that triggers it, whether it forces past the lock)
+    start_at: Option<(usize, bool)>,
+}
+
+impl FakeHost {
+    fn arm_start(&self, at: usize, skiplock: bool) {
+        let mut x = self.1.lock().unwrap();
+        x.calls = 0;
+        x.start_at = Some((at, skiplock));
+    }
+    fn x(&self) -> std::sync::MutexGuard<'_, Extra> {
+        self.1.lock().unwrap()
+    }
+}
 
 impl FakeHost {
     fn set(&self, vmid: u32, conf: &str, status: &str) {
@@ -38,6 +64,20 @@ impl Host for FakeHost {
             .ok_or_else(|| format!("no guest {vmid}"))
     }
     fn status(&self, vmid: u32) -> Result<String, String> {
+        let mut x = self.1.lock().unwrap();
+        x.calls += 1;
+        if let Some((at, skip)) = x.start_at {
+            if x.calls == at {
+                x.start_at = None;
+                if x.locks.contains_key(&vmid) && !skip {
+                    x.log.push(format!("start {vmid} refused: locked"));
+                } else if let Some(g) = self.0.lock().unwrap().get_mut(&vmid) {
+                    x.log.push(format!("start {vmid}"));
+                    g.1 = "running".into();
+                }
+            }
+        }
+        drop(x);
         self.0
             .lock()
             .unwrap()
@@ -53,6 +93,30 @@ impl Host for FakeHost {
             .iter()
             .map(|(v, g)| (*v, g.0.clone()))
             .collect())
+    }
+    fn dir_mappings(&self) -> Result<String, String> {
+        Ok(self.x().maps.clone())
+    }
+    fn set_lock(&self, vmid: u32, lock: &str) -> Result<(), String> {
+        let mut x = self.x();
+        if let Some(l) = x.locks.get(&vmid) {
+            return Err(format!("CT is locked ({l})"));
+        }
+        x.locks.insert(vmid, lock.into());
+        x.log.push(format!("lock {vmid} {lock}"));
+        Ok(())
+    }
+    fn remove_lock(&self, vmid: u32, lock: &str) -> Result<(), String> {
+        let mut x = self.x();
+        match x.locks.get(&vmid) {
+            None => Ok(()),
+            Some(l) if l == lock => {
+                x.locks.remove(&vmid);
+                x.log.push(format!("unlock {vmid} {lock}"));
+                Ok(())
+            }
+            Some(l) => Err(format!("found lock '{l}'")),
+        }
     }
 }
 
@@ -154,6 +218,15 @@ fn bind_paths_are_refused_unless_plain_real_directories() {
     let ok = real.display().to_string();
     assert_eq!(check_bind_dir(&ok, &store).unwrap(), real);
     let b = base.display();
+    for sys in [
+        "/etc/app",
+        "/usr/local/share/x",
+        "/var/lib/pve-cluster",
+        "/var/lib/vz/dump",
+    ] {
+        let e = check_bind_dir(sys, &store).unwrap_err();
+        assert!(e.contains("system path"), "{sys}: {e}");
+    }
     for bad in [
         "relative/path".to_string(),
         format!("{b}/real/../real"),
@@ -295,15 +368,10 @@ fn snapshots_refuse_what_the_config_does_not_say() {
     let e = snap(7, "/x".into()).unwrap_err();
     assert!(matches!(e, AgentError::Refused(_)), "{e:?}");
     assert!(matches!(s.list(999, &[]), Err(AgentError::NotFound(_))));
-    // Another guest binding the same tree, or a part of it, refuses the copy.
-    host.set(
-        182,
-        &format!("mp3: {}/app/sub,mp=/s\n", base.display()),
-        "running",
-    );
+    // mp1 reaches mp0 through a symlink: the same tree twice in one guest.
     let e = snap(0, bind.display().to_string()).unwrap_err();
     assert!(
-        matches!(e, AgentError::Refused(ref m) if m.contains("guest 182")),
+        matches!(e, AgentError::Refused(ref m) if m.contains("guest 181 (mp1")),
         "{e:?}"
     );
     let bad_id = SnapshotRequest {
@@ -384,4 +452,183 @@ async fn the_api_wants_the_token() {
             .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+/// A guest 181 with one configuration bind, `base/binds/app`, stopped.
+fn one_bind(base: &Path) -> (FakeHost, PathBuf, String, SnapshotRequest) {
+    let bind = base.join("binds/app");
+    fs::create_dir_all(bind.join("sub")).unwrap();
+    fs::write(bind.join("a.conf"), "v1").unwrap();
+    let host = FakeHost::default();
+    let conf = format!("mp0: {},mp=/etc/app\n", bind.display());
+    host.set(181, &conf, "stopped");
+    let req = SnapshotRequest {
+        id: "upd-1".into(),
+        mounts: vec![MountRef {
+            index: 0,
+            source: bind.display().to_string(),
+        }],
+    };
+    (host, bind, conf, req)
+}
+
+#[test]
+fn shared_or_nested_binds_are_refused_however_they_are_spelled() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, bind, conf, req) = one_bind(&base);
+    symlink(base.join("binds"), base.join("link")).unwrap();
+    let s = store_with(&host, &base.join("store"));
+    let (b, l) = (bind.display(), base.join("link").display().to_string());
+    let others = [
+        format!("lxc.mount.entry: {b} srv/app none bind,create=dir 0 0\n"),
+        format!("mp0: {l}/app/sub,mp=/x\n"),
+        format!("mp0: {l}/app/not-yet,mp=/x\n"),
+        format!(
+            "arch: amd64\n[snap1]\nmp0: {},mp=/x\n",
+            base.join("binds").display()
+        ),
+        format!("[pve:pending]\nmp3: {b},mp=/x\n"),
+        "lxc.mount.fstab: /etc/ct.fstab\n".to_string(),
+        format!("args: -virtfs local,path={l},mount_tag=t,security_model=none\n"),
+    ];
+    for o in &others {
+        host.set(182, o, "running");
+        let e = s.snapshot(181, &req).unwrap_err();
+        assert!(
+            matches!(&e, AgentError::Refused(m) if m.contains("guest 182")),
+            "{o}: {e:?}"
+        );
+    }
+    // A sibling whose name only starts the same is not shared.
+    host.set(182, &format!("mp0: {b}lication,mp=/x\n"), "running");
+    host.x().maps = format!("dir: d\n\tmap node=n,path={l}/app\n");
+    let e = s.snapshot(181, &req).unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Refused(m) if m.contains("virtiofs")),
+        "{e:?}"
+    );
+    host.x().maps.clear();
+    // Nested within the guest itself; its own snapshot section is fine.
+    host.set(181, &format!("{conf}mp1: {b}/sub,mp=/sub\n"), "stopped");
+    let e = s.snapshot(181, &req).unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Refused(m) if m.contains("guest 181")),
+        "{e:?}"
+    );
+    host.set(181, &format!("{conf}[snap]\n{conf}"), "stopped");
+    s.snapshot(181, &req).unwrap();
+}
+
+#[test]
+fn delete_keeps_a_replaced_copy_that_a_guest_reaches() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, _bind, _conf, req) = one_bind(&base);
+    let s = store_with(&host, &base.join("store"));
+    s.snapshot(181, &req).unwrap();
+    let r = s.restore(181, "upd-1").unwrap();
+    let kept = PathBuf::from(&r.replaced[0]);
+    host.set(
+        182,
+        &format!("lxc.mount.entry: {} x none bind 0 0\n", kept.display()),
+        "running",
+    );
+    let e = s.delete(181, "upd-1").unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Conflict(m) if m.contains("guest 182")),
+        "{e:?}"
+    );
+    assert!(kept.exists());
+    host.set(182, "arch: amd64\n", "running");
+    s.delete(181, "upd-1").unwrap();
+    assert!(!kept.exists());
+}
+
+#[test]
+fn copies_and_restores_hold_the_pve_lock() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, bind, conf, req) = one_bind(&base);
+    let s = store_with(&host, &base.join("store"));
+    // Someone tries to start the guest while it is copied, then restored.
+    host.arm_start(2, false);
+    s.snapshot(181, &req).unwrap();
+    fs::write(bind.join("a.conf"), "v2").unwrap();
+    host.arm_start(2, false);
+    s.restore(181, "upd-1").unwrap();
+    assert_eq!(
+        host.x().log,
+        [
+            "lock 181 backup",
+            "start 181 refused: locked",
+            "unlock 181 backup",
+            "lock 181 rollback",
+            "start 181 refused: locked",
+            "unlock 181 rollback"
+        ]
+    );
+    assert_eq!(host.status(181).unwrap(), "stopped");
+    assert_eq!(fs::read_to_string(bind.join("a.conf")).unwrap(), "v1");
+    // A start forced past the lock is reported with what it may be using.
+    host.arm_start(2, true);
+    let e = s.restore(181, "upd-1").unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Conflict(m) if m.contains("concord-replaced")),
+        "{e:?}"
+    );
+    assert!(host.x().locks.is_empty());
+    // Another lock (a migration, a backup) means hands off.
+    host.set(181, &conf, "stopped");
+    host.x().locks.insert(181, "migrate".into());
+    let e = s.restore(181, "upd-1").unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Conflict(m) if m.contains("cannot be locked")),
+        "{e:?}"
+    );
+    assert_eq!(host.x().locks[&181], "migrate");
+}
+
+#[test]
+fn a_lock_left_by_a_crash_is_cleared_at_start() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, _bind, _conf, req) = one_bind(&base);
+    let store = base.join("store");
+    let rec = store.join("snapshots/181/.pve-lock");
+    fs::create_dir_all(rec.parent().unwrap()).unwrap();
+    fs::write(&rec, "rollback").unwrap();
+    host.x().locks.insert(181, "rollback".into());
+    let s = store_with(&host, &store);
+    s.recover_locks();
+    assert!(host.x().locks.is_empty());
+    assert!(!rec.exists());
+    // Left again, and found by the next operation instead.
+    fs::create_dir_all(rec.parent().unwrap()).unwrap();
+    fs::write(&rec, "backup").unwrap();
+    host.x().locks.insert(181, "backup".into());
+    s.snapshot(181, &req).unwrap();
+    assert!(host.x().locks.is_empty());
+    // Someone else's lock is not ours to clear.
+    let rec2 = store.join("snapshots/182/.pve-lock");
+    fs::create_dir_all(rec2.parent().unwrap()).unwrap();
+    fs::write(&rec2, "rollback").unwrap();
+    host.set(182, "arch: amd64\n", "stopped");
+    host.x().locks.insert(182, "migrate".into());
+    s.recover_locks();
+    assert_eq!(host.x().locks[&182], "migrate");
+    assert!(rec2.exists());
+    // The guest is destroyed: its record goes, and asking about it is 404.
+    let rec3 = store.join("snapshots/183/.pve-lock");
+    fs::create_dir_all(rec3.parent().unwrap()).unwrap();
+    fs::write(&rec3, "rollback").unwrap();
+    s.recover_locks();
+    assert!(!rec3.exists());
+    let mut r = req.clone();
+    r.id = "upd-2".into();
+    assert!(matches!(s.snapshot(183, &r), Err(AgentError::NotFound(_))));
+    assert!(matches!(
+        s.restore(183, "upd-1"),
+        Err(AgentError::NotFound(_))
+    ));
 }

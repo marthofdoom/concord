@@ -134,11 +134,9 @@ async fn run(path: &Path) -> anyhow::Result<()> {
         c.store.clone(),
         c.cp.clone(),
         c.margin_bytes,
-        Box::new(PveHost {
-            lxc_config_dir: c.lxc_config_dir.clone(),
-            pct: c.pct.clone(),
-        }),
+        Box::new(PveHost::new(c.lxc_config_dir.clone(), c.pct.clone())),
     );
+    store.recover_locks();
     let app = router(App {
         store: Arc::new(store),
         auth: Arc::new(auth),

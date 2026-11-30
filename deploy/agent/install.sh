@@ -10,7 +10,8 @@
 # first run (or --rotate-token) prints the bearer token once; it is stored only
 # as a hash. Every run prints the certificate fingerprint callers pin.
 # --remove refuses while the store holds bind snapshots (they are restore
-# points of updates in progress) unless --force.
+# points of updates in progress) unless --force. It removes only what this
+# script made: the store is marked at install and must still carry the mark.
 set -euo pipefail
 
 R=${CONCORD_AGENT_ROOT:-}
@@ -20,7 +21,8 @@ ETC=$R/etc/concord-agent
 CONF=$ETC/agent.toml
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-dry=0 remove=0 force=0 rotate=0
+MARK=.concord-agent-store
+dry=0 remove=0 force=0 rotate=0 store_given=0
 binary="" listen="0.0.0.0:8017" store=/var/lib/concord-agent
 while (($#)); do
 	case $1 in
@@ -30,8 +32,8 @@ while (($#)); do
 	--rotate-token) rotate=1 ;;
 	--binary) binary=${2:?}; shift ;;
 	--listen) listen=${2:?}; shift ;;
-	--store) store=${2:?}; shift ;;
-	-h | --help) sed -n '2,14p' "$0"; exit 0 ;;
+	--store) store=${2:?}; store_given=1; shift ;;
+	-h | --help) sed -n '2,15p' "$0"; exit 0 ;;
 	*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 	shift
@@ -49,28 +51,71 @@ if virt=$(systemd-detect-virt --container 2>/dev/null) && [[ $virt != none ]]; t
 	die "this is a container ($virt); the agent runs on the PVE host itself"
 fi
 [[ -d $R/etc/pve ]] && command -v pct >/dev/null || die "not a Proxmox VE host (no /etc/pve or pct)"
-[[ $store == /* && $store != / ]] || die "--store must be an absolute directory"
+# The store is created here and deleted by --remove, so it must be a
+# directory of its own: plain, absolute, and not a system or PVE tree.
+store_ok() {
+	local s=$1
+	[[ $s == /?* && $s != */ && $s != *//* && $s/ != */./* && $s/ != */../* ]] || return 1
+	case $s in
+	/etc | /etc/* | /usr | /usr/* | /bin | /bin/* | /sbin | /sbin/* | /lib | /lib/* | /lib64 | /lib64/* | \
+		/boot | /boot/* | /proc | /proc/* | /sys | /sys/* | /dev | /dev/* | /run | /run/* | \
+		/var | /var/lib | /var/lib/pve* | /var/lib/vz | /var/lib/vz/* | /var/log | /var/log/* | \
+		/root | /home | /tmp | /var/tmp | /srv | /mnt | /opt | /media)
+		return 1 ;;
+	esac
+}
+# The store the installed agent uses, when there is one, wins over --store.
+if [[ -f $CONF ]]; then
+	s=$(sed -n 's/^store = "\(.*\)"$/\1/p' "$CONF")
+	if [[ -n $s ]]; then
+		((store_given)) && [[ $s != "$store" ]] && say "keeping the store in $CONF ($s), not --store $store"
+		store=$s
+	fi
+fi
 
 if ((remove)); then
-	if [[ -f $CONF ]]; then
-		s=$(sed -n 's/^store = "\(.*\)"$/\1/p' "$CONF")
-		[[ -n $s ]] && store=$s
-	fi
 	snaps=$R$store/snapshots
 	if [[ -d $snaps ]] && [[ -n $(ls -A "$snaps") ]]; then
 		((force)) || die "$snaps holds bind snapshots (restore points of updates not yet committed); commit or roll those back, delete them with concordctl agent delete-snapshot, or pass --force"
 		say "removing bind snapshots in $snaps (--force)"
+		# What restores set aside lives beside the binds, outside the store,
+		# and may be in use by a guest: it is listed, never deleted here.
+		for m in "$snaps"/*/*/meta.json; do
+			[[ -f $m ]] || continue
+			perl -MJSON::PP -0777 -ne 'print "$_\n" for @{ decode_json($_)->{replaced} // [] }' "$m" |
+				while IFS= read -r r; do
+					[[ -e $R$r ]] && say "left in place (set aside by a restore; delete it once no guest uses it): $r"
+				done
+		done
 	fi
 	if [[ -f $UNIT ]]; then
 		act systemctl disable --now concord-agent.service
 		act rm -f -- "$UNIT"
 		act systemctl daemon-reload
 	fi
-	for p in "$BIN" "$ETC" "$R$store"; do
+	for p in "$BIN" "$ETC"; do
 		[[ -e $p ]] && act rm -rf -- "$p"
 	done
+	if [[ -d $R$store ]]; then
+		if ! store_ok "$store" || [[ ! -f $R$store/$MARK ]]; then
+			say "$store is not a store this script made (no $MARK, or not a path it manages); left in place"
+		else
+			[[ -e $R$store/snapshots ]] && act rm -rf -- "$R$store/snapshots"
+			act rm -f -- "$R$store/$MARK"
+			if ((!dry)) && ! rmdir -- "$R$store" 2>/dev/null; then
+				say "$store holds files the agent did not make; left in place"
+			fi
+		fi
+	fi
 	say "concord-agent removed"
 	exit 0
+fi
+
+store_ok "$store" || die "--store $store: give a plain absolute directory of its own, not a system or PVE path"
+if [[ ! -f $R$store/$MARK ]]; then
+	[[ -d $R$store && -n $(ls -A "$R$store") ]] && die "--store $store exists and is not empty; give a new or empty directory"
+	act install -d -m 0700 "$R$store"
+	act touch "$R$store/$MARK"
 fi
 
 if [[ -z $binary ]]; then

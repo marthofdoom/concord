@@ -17,7 +17,7 @@ use concord_core::agent::{
 };
 
 use crate::fsops::{self, Manifest};
-use crate::guest::{binds, Bind, Host};
+use crate::guest::{binds, host_sources, mapping_paths, Bind, Host};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AgentError {
@@ -93,6 +93,69 @@ fn write_atomic(p: &Path, data: &[u8]) -> Result<(), AgentError> {
     Ok(())
 }
 
+/// `p` with symlinks resolved as far as it exists; the rest, which a mount
+/// may still create, is appended as written.
+fn resolve(p: &str) -> Result<PathBuf, String> {
+    let path = Path::new(p);
+    if !path.is_absolute() {
+        return Err(format!("{p}: not an absolute path"));
+    }
+    let mut base = path;
+    let mut rest = Vec::new();
+    loop {
+        match fs::canonicalize(base) {
+            Ok(c) => {
+                let mut out = c;
+                for r in rest.iter().rev() {
+                    out.push(r);
+                }
+                return Ok(out);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let name = base
+                    .file_name()
+                    .ok_or_else(|| format!("{p}: cannot be resolved"))?;
+                rest.push(name.to_os_string());
+                base = base
+                    .parent()
+                    .ok_or_else(|| format!("{p}: cannot be resolved"))?;
+            }
+            Err(e) => return Err(format!("{p}: {e}")),
+        }
+    }
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The name of the PVE lock Concord sets while it copies or restores, and
+/// the record of it kept so a restarted agent can clear what it left.
+const LOCK_RECORD: &str = ".pve-lock";
+
+/// Holds the guest's PVE config lock: PVE refuses to start a locked guest.
+/// Dropped on every path out of the operation, including a panic.
+struct PveLock<'a> {
+    store: &'a Store,
+    vmid: u32,
+    lock: &'static str,
+}
+
+impl Drop for PveLock<'_> {
+    fn drop(&mut self) {
+        match self.store.host.remove_lock(self.vmid, self.lock) {
+            Ok(()) => {
+                let _ = fs::remove_file(self.store.vm_dir(self.vmid).join(LOCK_RECORD));
+                let _ = fs::remove_dir(self.store.vm_dir(self.vmid));
+            }
+            // The record stays, so the next operation or start clears it.
+            Err(e) => {
+                tracing::error!(vmid = self.vmid, lock = self.lock, error = %e, "PVE lock not removed")
+            }
+        }
+    }
+}
+
 impl Store {
     pub fn new(root: PathBuf, cp: PathBuf, margin: u64, host: Box<dyn Host>) -> Self {
         Store {
@@ -147,8 +210,115 @@ impl Store {
         Ok(binds(&self.host.config(vmid).map_err(NotFound)?))
     }
 
+    /// The first guest config line or directory mapping that reaches `dir`
+    /// (equal, inside or around it), skipping what `skip` accepts. A config
+    /// the agent cannot read fully counts as reaching it.
+    fn sharer(
+        &self,
+        dir: &Path,
+        skip: impl Fn(u32, &crate::guest::Source, &Path) -> bool,
+    ) -> Result<Option<String>, AgentError> {
+        for (vmid, conf) in self.host.all_configs().map_err(Internal)? {
+            let srcs = match host_sources(&conf) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(Some(format!(
+                        "guest {vmid} (its config is not understood: {e})"
+                    )))
+                }
+            };
+            for src in srcs {
+                let r = match resolve(&src.path) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Some(format!("guest {vmid} ({}: {e})", src.key))),
+                };
+                if overlaps(&r, dir) && !skip(vmid, &src, &r) {
+                    return Ok(Some(format!("guest {vmid} ({}: {})", src.key, src.path)));
+                }
+            }
+        }
+        let maps = match mapping_paths(&self.host.dir_mappings().map_err(Internal)?) {
+            Ok(m) => m,
+            Err(e) => return Ok(Some(format!("the directory mappings ({e})"))),
+        };
+        for m in maps {
+            match resolve(&m) {
+                Ok(r) if !overlaps(&r, dir) => {}
+                Ok(_) => return Ok(Some(format!("directory mapping {m} (virtiofs)"))),
+                Err(e) => return Ok(Some(format!("directory mapping {m} ({e})"))),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Takes the guest's PVE lock for one copy or restore. A record left by
+    /// an agent that stopped while holding it is cleared first.
+    fn pve_lock(&self, vmid: u32, lock: &'static str) -> Result<PveLock<'_>, AgentError> {
+        self.host.config(vmid).map_err(NotFound)?;
+        self.clear_stale_lock(vmid)?;
+        let dir = self.vm_dir(vmid);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| Internal(format!("{}: {e}", dir.display())))?;
+        // Recorded before it is set: a crash in between leaves a record of a
+        // lock that is not there, which clearing accepts.
+        write_atomic(&dir.join(LOCK_RECORD), lock.as_bytes())?;
+        if let Err(e) = self.host.set_lock(vmid, lock) {
+            let _ = fs::remove_file(dir.join(LOCK_RECORD));
+            let _ = fs::remove_dir(&dir);
+            return Err(Conflict(format!("guest {vmid} cannot be locked: {e}")));
+        }
+        Ok(PveLock {
+            store: self,
+            vmid,
+            lock,
+        })
+    }
+
+    fn clear_stale_lock(&self, vmid: u32) -> Result<(), AgentError> {
+        let rec = self.vm_dir(vmid).join(LOCK_RECORD);
+        let lock = match fs::read_to_string(&rec) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Internal(format!("{}: {e}", rec.display()))),
+        };
+        // A guest destroyed since has no lock left to clear.
+        if self.host.config(vmid).is_ok() {
+            self.host.remove_lock(vmid, lock.trim()).map_err(|e| {
+                Conflict(format!(
+                    "guest {vmid}: clearing the agent's earlier lock: {e}"
+                ))
+            })?;
+        }
+        tracing::warn!(
+            vmid,
+            lock = lock.trim(),
+            "cleared a PVE lock left by an earlier run"
+        );
+        fs::remove_file(&rec).map_err(|e| Internal(format!("{}: {e}", rec.display())))?;
+        let _ = fs::remove_dir(self.vm_dir(vmid));
+        Ok(())
+    }
+
+    /// At start: an agent that stopped mid-operation left its PVE locks.
+    pub fn recover_locks(&self) {
+        let Ok(rd) = fs::read_dir(self.root.join("snapshots")) else {
+            return;
+        };
+        for d in rd.flatten() {
+            if let Some(vmid) = d.file_name().to_str().and_then(|v| v.parse().ok()) {
+                if let Err(e) = self.clear_stale_lock(vmid) {
+                    tracing::error!(vmid, error = %e, "stale PVE lock not cleared");
+                }
+            }
+        }
+    }
+
     /// The bind at `index`, if it still has the source the caller expects,
-    /// checked as a safe directory.
+    /// checked as a safe directory that no other guest, and no other bind of
+    /// this guest, reaches.
     fn bind_dir(
         &self,
         all: &[Bind],
@@ -167,20 +337,20 @@ impl Store {
             )));
         }
         let dir = fsops::check_bind_dir(&b.source, &self.root).map_err(Refused)?;
-        // A directory another guest also binds would be copied while that
+        // A directory another guest also reaches would be copied while that
         // guest may write it, and a restore's rename would leave that guest
-        // on the replaced copy.
-        for (other, conf) in self.host.all_configs().map_err(Internal)? {
-            for ob in binds(&conf).into_iter().filter(|_| other != vmid) {
-                let p = Path::new(&ob.source);
-                if p.starts_with(&dir) || dir.starts_with(p) {
-                    return Err(Refused(format!(
-                        "{} is also bound by guest {other} ({}); shared binds are not copied",
-                        dir.display(),
-                        ob.source
-                    )));
-                }
-            }
+        // on the replaced copy, which delete-snapshot later removes. Within
+        // this guest, a nested bind's replaced copy would land inside the
+        // other bind's live tree. Other sections of this guest's own config
+        // may name the same directory: it is still only this guest's.
+        let skip = |g: u32, s: &crate::guest::Source, r: &Path| {
+            g == vmid && (s.current_mp == Some(index) || (s.current_mp.is_none() && r == dir))
+        };
+        if let Some(who) = self.sharer(&dir, skip)? {
+            return Err(Refused(format!(
+                "{} is also reached by {who}; shared or nested binds are not copied",
+                dir.display()
+            )));
         }
         Ok(dir)
     }
@@ -267,6 +437,7 @@ impl Store {
             // Never completed (no meta): the agent stopped mid-copy.
             fs::remove_dir_all(&dir).map_err(|e| Internal(format!("{}: {e}", dir.display())))?;
         }
+        let _lock = self.pve_lock(vmid, "backup")?;
         self.require_stopped(vmid)?;
         let all = self.guest_binds(vmid)?;
         let mut srcs = Vec::new();
@@ -383,6 +554,7 @@ impl Store {
         let mut meta = self
             .read_meta(vmid, id)?
             .ok_or_else(|| NotFound(format!("no snapshot {id} of guest {vmid}")))?;
+        let _lock = self.pve_lock(vmid, "rollback")?;
         self.require_stopped(vmid)?;
         let all = self.guest_binds(vmid)?;
         let mut targets = Vec::new();
@@ -444,6 +616,14 @@ impl Store {
         }
         meta.restores += 1;
         self.write_meta(&meta)?;
+        // The lock forbids a start; this catches one it could not, such as
+        // a start forced past it with skiplock.
+        if let Err(e) = self.require_stopped(vmid) {
+            return Err(Conflict(format!(
+                "{e}; it was started during the restore and may be using the replaced copies {}",
+                meta.replaced.join(", ")
+            )));
+        }
         Ok(meta)
     }
 
@@ -468,6 +648,16 @@ impl Store {
                         .is_some_and(|n| n.starts_with('.') && n.contains(&marker));
                 if !ours {
                     return Err(Internal(format!("{r}: not a path this agent set aside")));
+                }
+                // A guest started on the replaced inode, or one that binds
+                // it since, would lose live data.
+                if fs::symlink_metadata(p).is_ok() {
+                    let rp = resolve(r).map_err(Internal)?;
+                    if let Some(who) = self.sharer(&rp, |_, _, _| false)? {
+                        return Err(Conflict(format!(
+                            "{r} is reached by {who}; it is not deleted while a guest may use it"
+                        )));
+                    }
                 }
                 match fs::symlink_metadata(p) {
                     Ok(_) => fs::remove_dir_all(p).map_err(|e| Internal(format!("{r}: {e}")))?,

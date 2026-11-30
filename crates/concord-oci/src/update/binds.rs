@@ -221,7 +221,7 @@ impl Ctx<'_> {
             self.bj().restored = true;
             self.bind_save(BindPoint::Restored)?;
             notes.push(format!(
-                "{} restored from bind snapshot {}; it keeps what the new image left beside each bind until `concordctl agent delete-snapshot` removes it",
+                "{} restored from bind snapshot {}; it keeps what the new image left beside each bind until `concordctl agent delete-snapshot` removes it, which the agent refuses while any guest config or directory mapping still reaches a kept copy",
                 b.keys(),
                 b.snapshot_id
             ));

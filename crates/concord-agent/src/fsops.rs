@@ -27,7 +27,26 @@ use crate::auth::hex;
 
 /// Host paths no bind may be or sit under: the agent will not copy from or
 /// rename over them, whatever a guest config says.
-const FORBIDDEN_TREES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/boot", "/etc/pve"];
+// Bind sources are root-only in PVE, so this is defence in depth: nothing
+// under the system trees, PVE's own state or its default storage is copied
+// or replaced.
+const FORBIDDEN_TREES: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/boot",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/var/lib/pve",
+    "/var/lib/vz",
+    "/var/lib/ceph",
+    "/var/log",
+];
 const FORBIDDEN_EXACT: &[&str] = &[
     "/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/var", "/var/lib", "/root", "/home",
     "/tmp", "/srv", "/mnt", "/opt",
@@ -54,6 +73,9 @@ pub fn check_bind_dir(src: &str, store: &Path) -> Result<PathBuf, String> {
         || FORBIDDEN_TREES
             .iter()
             .any(|t| p == Path::new(t) || p.starts_with(t))
+        // pve-cluster, pve-firewall, pve-manager, ...: a name prefix, which
+        // `Path::starts_with` does not match.
+        || src.starts_with("/var/lib/pve")
     {
         return Err(format!("{src}: a system path; the agent does not copy it"));
     }

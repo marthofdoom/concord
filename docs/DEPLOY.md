@@ -349,10 +349,23 @@ Use it from concordctl:
 
 Pass the same `--agent-*` options to `oci commit`, `oci rollback` and `oci
 recover` of such an update. A rollback keeps its bind snapshot (it holds what the
-new image wrote, beside each bind); `agent delete-snapshot` removes it.
+new image wrote, beside each bind); `agent delete-snapshot` removes it, and
+refuses while any guest config or directory mapping still reaches a kept copy.
 
-Remove it with `deploy/agent/install.sh --remove`, which refuses while the store
-holds bind snapshots unless `--force`.
+The agent copies a bind only when no other guest reaches the same tree (by
+`mpN` in any config section, `lxc.mount.entry`, QEMU `args` `path=`, or a
+virtiofs directory mapping), with symlinks resolved, and only when the guest's
+own binds do not nest; a config it cannot read fully counts as sharing. While it
+copies or restores, it holds the guest's PVE config lock (`backup` or
+`rollback`), so PVE refuses to start the guest; a restarted agent clears a lock
+it left behind.
+
+`--store` must be a new or empty directory of its own (not a system or PVE
+path); the installer marks it. Remove the agent with `deploy/agent/install.sh
+--remove`, which refuses while the store holds bind snapshots unless `--force`.
+It deletes only what it made: the store's `snapshots/` and marker, then the
+store directory if nothing else is in it. Copies that restores set aside beside
+the binds are listed, never deleted.
 
 A release does not ship the agent binary yet: a static musl build attached to
 the release is a follow-up. Until then, build it on a machine with the host's
