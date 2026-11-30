@@ -1,5 +1,6 @@
 //! `concordctl`: a thin client for the Concord API. It never talks to PVE.
-//! `layout` is the exception: it reads files, and talks to nothing.
+//! `layout` is the exception: it reads files, and talks to nothing. `oci` talks
+//! to container registries (anonymously) and reads a record file.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -8,7 +9,11 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use concord_inventory::{Conflict, EstateSnapshot, Guest, HostSummary};
-use concord_oci::{ConfigSource, EnvVisibility, ImageCandidate, Layout, MountSource, Property};
+use concord_oci::{
+    update_available, ConfigSource, EnvVisibility, ImageCandidate, ImageRef, ImageResolver, Layout,
+    MountSource, Platform, Property, RecordStore, RegistryClient, ReqwestFetch, Resolved,
+    UpdateStatus,
+};
 use concord_pve::{pinned_client_config, Fingerprint};
 use serde::Deserialize;
 use serde_json::Value;
@@ -77,6 +82,37 @@ pub enum Command {
         /// absent `env` means there is none.
         #[arg(long)]
         env_visible: bool,
+    },
+    /// Container images, straight from the registry. Never touches PVE.
+    #[command(subcommand)]
+    Oci(OciCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OciCommand {
+    /// What a reference means right now: digests and the image's config.
+    Resolve {
+        reference: String,
+        /// `os/arch[/variant]`.
+        #[arg(long, default_value = "linux/amd64")]
+        platform: String,
+        /// Print environment values; they are hidden by default, as images
+        /// sometimes carry credentials.
+        #[arg(long)]
+        show_env: bool,
+    },
+    /// Whether a guest's recorded image is behind its tag. Changes nothing.
+    Check {
+        /// The image record file (a stand-in until the state store exists).
+        #[arg(long)]
+        record: PathBuf,
+        #[arg(long)]
+        vmid: u32,
+        #[arg(long)]
+        node: String,
+        reference: String,
+        #[arg(long, default_value = "linux/amd64")]
+        platform: String,
     },
 }
 
@@ -271,6 +307,10 @@ fn decode<T: for<'de> Deserialize<'de>>(v: Value) -> Result<T, CtlError> {
 /// Runs one command, writing its output to `out`.
 pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
     let (path, query): (String, Vec<(&str, &str)>) = match &cli.command {
+        Command::Oci(cmd) => {
+            let text = oci(cmd, cli.json).await?;
+            return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
+        }
         Command::Layout {
             file,
             pending,
@@ -316,6 +356,136 @@ pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
         render(&cli.command, body)?
     };
     writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()))
+}
+
+async fn resolve_ref(reference: &str, platform: &str) -> Result<Resolved, CtlError> {
+    // The text is not repeated in errors: a reference can be pasted wrongly.
+    let image: ImageRef = reference
+        .parse()
+        .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?;
+    let platform: Platform = platform
+        .parse()
+        .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?;
+    let fetch = ReqwestFetch::new().map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+    RegistryClient::new(Box::new(fetch))
+        .resolve(&image, &platform)
+        .await
+        .map_err(|e| CtlError::Config(sanitize(&e.to_string())))
+}
+
+/// Registry text is untrusted: every value passes through [`sanitize`].
+fn list(v: &Option<Vec<String>>) -> String {
+    match v {
+        None => "-".into(),
+        Some(v) => sanitize(&serde_json::to_string(v).unwrap_or_default()),
+    }
+}
+
+fn resolved_json(r: &Resolved, show_env: bool) -> Value {
+    let env = r
+        .config
+        .env
+        .as_ref()
+        .map(|e| e.iter().map(|v| env_line(v, show_env)).collect::<Vec<_>>());
+    serde_json::json!({
+        "reference": r.reference.to_string(),
+        "platform": r.platform.to_string(),
+        "index_digest": r.index_digest.as_ref().map(ToString::to_string),
+        "platform_digest": r.platform_digest.to_string(),
+        "config_digest": r.config_digest.to_string(),
+        "user": r.config.user,
+        "working_dir": r.config.working_dir,
+        "stop_signal": r.config.stop_signal,
+        "env": env,
+        "entrypoint": r.config.entrypoint,
+        "cmd": r.config.cmd,
+    })
+}
+
+fn env_line(v: &str, show: bool) -> String {
+    match v.split_once('=') {
+        Some((k, val)) if !show => format!("{k}=<hidden, {} bytes>", val.len()),
+        _ if show => v.to_string(),
+        _ => "<hidden>".into(),
+    }
+}
+
+async fn oci(cmd: &OciCommand, json: bool) -> Result<String, CtlError> {
+    match cmd {
+        OciCommand::Resolve {
+            reference,
+            platform,
+            show_env,
+        } => {
+            let r = resolve_ref(reference, platform).await?;
+            if json {
+                return Ok(escape_json(&format!("{:#}", resolved_json(&r, *show_env))));
+            }
+            let env = match &r.config.env {
+                None => "-".to_string(),
+                Some(e) => sanitize(
+                    &e.iter()
+                        .map(|v| env_line(v, *show_env))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+            };
+            let none = |s: &str| {
+                if s.is_empty() {
+                    "-".to_string()
+                } else {
+                    sanitize(s)
+                }
+            };
+            Ok(table(
+                &["FIELD", "VALUE"],
+                vec![
+                    vec!["reference".into(), r.reference.to_string()],
+                    vec!["platform".into(), r.platform.to_string()],
+                    vec![
+                        "index digest".into(),
+                        r.index_digest
+                            .as_ref()
+                            .map_or("-".into(), ToString::to_string),
+                    ],
+                    vec!["platform digest".into(), r.platform_digest.to_string()],
+                    vec!["config digest".into(), r.config_digest.to_string()],
+                    vec!["user".into(), none(&r.config.user)],
+                    vec!["working dir".into(), none(&r.config.working_dir)],
+                    vec!["stop signal".into(), none(&r.config.stop_signal)],
+                    vec!["env".into(), env],
+                    vec!["entrypoint".into(), list(&r.config.entrypoint)],
+                    vec!["cmd".into(), list(&r.config.cmd)],
+                ],
+            ))
+        }
+        OciCommand::Check {
+            record,
+            vmid,
+            node,
+            reference,
+            platform,
+        } => {
+            let store = RecordStore::open(record)
+                .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+            let r = resolve_ref(reference, platform).await?;
+            let status = update_available(store.get(node, *vmid), &r);
+            let who = format!("{}/{vmid}", sanitize(node));
+            Ok(match status {
+                UpdateStatus::NotAdopted => format!(
+                    "{who}: not adopted; Concord has no record of its image and will not guess one"
+                ),
+                UpdateStatus::UpToDate => format!("{who}: up to date ({})", r.platform_digest),
+                UpdateStatus::Available { from, to } => {
+                    format!("{who}: update available, {from} -> {to}")
+                }
+                UpdateStatus::DifferentReference => format!(
+                    "{who}: recorded for another reference than {}; nothing compared",
+                    r.reference
+                ),
+            })
+        }
+    }
 }
 
 fn read_json(path: &Path) -> Result<Value, CtlError> {
@@ -567,7 +737,9 @@ struct GuestRow {
 fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
     Ok(match cmd {
         // Handled without the server.
-        Command::Layout { .. } => return Err(CtlError::Decode("no response".into())),
+        Command::Layout { .. } | Command::Oci(_) => {
+            return Err(CtlError::Decode("no response".into()))
+        }
         Command::Version => body
             .get("version")
             .and_then(Value::as_str)
@@ -694,6 +866,29 @@ mod tests {
         std::fs::write(&file, r#"{"a": SECRET}"#).unwrap();
         let e = run(&args(&[]), &mut out).await.unwrap_err().to_string();
         assert!(e.contains("line 1") && !e.contains("SECRET"), "{e}");
+    }
+
+    #[test]
+    fn env_values_are_hidden_unless_asked() {
+        assert_eq!(env_line("TOKEN=hunter2", false), "TOKEN=<hidden, 7 bytes>");
+        assert_eq!(env_line("TOKEN=hunter2", true), "TOKEN=hunter2");
+        assert_eq!(env_line("junk", false), "<hidden>");
+    }
+
+    #[tokio::test]
+    async fn oci_rejects_bad_input_without_echoing_it() {
+        let err = oci(
+            &OciCommand::Resolve {
+                reference: "Bad\u{1b}[31mRef".into(),
+                platform: "linux/amd64".into(),
+                show_env: false,
+            },
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains('\u{1b}') && !err.contains("Bad"), "{err}");
     }
 
     #[test]

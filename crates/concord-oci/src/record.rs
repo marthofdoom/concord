@@ -1,0 +1,197 @@
+//! Which image a guest was made from, as far as Concord knows.
+//!
+//! PVE records nothing about a container's image, so Concord keeps its own
+//! record. This JSON file is a stand-in: there is no state store yet, and
+//! CON-14 replaces it. Adoption (stating the image of an existing guest) is an
+//! explicit operator act, wired in CON-9; nothing here guesses one.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::reference::Digest;
+use crate::registry::Resolved;
+
+const MAX_RECORD_FILE: u64 = 4 << 20;
+const FORMAT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployedImage {
+    /// The normalised reference the guest follows, tag form.
+    pub reference: String,
+    pub index_digest: Option<Digest>,
+    pub platform_digest: Digest,
+    pub config_digest: Digest,
+    /// The template volume the guest was created from.
+    pub template_volid: String,
+    /// Seconds since the Unix epoch.
+    pub recorded_at: u64,
+}
+
+impl DeployedImage {
+    pub fn from_resolved(r: &Resolved, template_volid: &str, recorded_at: u64) -> Self {
+        let mut reference = r.reference.clone();
+        reference.digest = None;
+        DeployedImage {
+            reference: reference.to_string(),
+            index_digest: r.index_digest.clone(),
+            platform_digest: r.platform_digest.clone(),
+            config_digest: r.config_digest.clone(),
+            template_volid: template_volid.to_string(),
+            recorded_at,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecordError {
+    #[error("{path}: {reason}")]
+    Io { path: PathBuf, reason: String },
+    #[error("{0}: not a Concord image record file")]
+    Format(PathBuf),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct FileDoc {
+    version: u32,
+    /// Keyed `node/vmid`; node names cannot contain `/`.
+    guests: BTreeMap<String, DeployedImage>,
+}
+
+pub struct RecordStore {
+    path: PathBuf,
+    doc: FileDoc,
+}
+
+fn key(node: &str, vmid: u32) -> String {
+    format!("{node}/{vmid}")
+}
+
+impl RecordStore {
+    /// A missing file is an empty store; a file that is not ours is an error,
+    /// so a typo in the path cannot start overwriting something else.
+    pub fn open(path: &Path) -> Result<Self, RecordError> {
+        let io = |e: std::io::Error| RecordError::Io {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        };
+        let doc = match File::open(path) {
+            Ok(f) => {
+                let mut buf = Vec::new();
+                f.take(MAX_RECORD_FILE + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(io)?;
+                if buf.len() as u64 > MAX_RECORD_FILE {
+                    return Err(RecordError::Format(path.to_path_buf()));
+                }
+                let d: FileDoc = serde_json::from_slice(&buf)
+                    .map_err(|_| RecordError::Format(path.to_path_buf()))?;
+                if d.version != FORMAT_VERSION {
+                    return Err(RecordError::Format(path.to_path_buf()));
+                }
+                d
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileDoc {
+                version: FORMAT_VERSION,
+                guests: BTreeMap::new(),
+            },
+            Err(e) => return Err(io(e)),
+        };
+        Ok(RecordStore {
+            path: path.to_path_buf(),
+            doc,
+        })
+    }
+
+    pub fn get(&self, node: &str, vmid: u32) -> Option<&DeployedImage> {
+        self.doc.guests.get(&key(node, vmid))
+    }
+
+    /// Records (or replaces) a guest's image and makes it durable before
+    /// returning: write a sibling, fsync it, rename over, fsync the directory.
+    pub fn put(&mut self, node: &str, vmid: u32, image: DeployedImage) -> Result<(), RecordError> {
+        let io = |e: std::io::Error| RecordError::Io {
+            path: self.path.clone(),
+            reason: e.to_string(),
+        };
+        if node.is_empty() || node.contains('/') {
+            return Err(RecordError::Format(self.path.clone()));
+        }
+        let mut next = FileDoc {
+            version: FORMAT_VERSION,
+            guests: self.doc.guests.clone(),
+        };
+        next.guests.insert(key(node, vmid), image);
+        let bytes = serde_json::to_vec_pretty(&next)
+            .map_err(|e| io(std::io::Error::other(e.to_string())))?;
+        let dir = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = self
+            .path
+            .file_name()
+            .ok_or_else(|| RecordError::Format(self.path.clone()))?;
+        let mut tmp_name = name.to_os_string();
+        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let tmp = dir.join(tmp_name);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(io)?;
+        let written = f.write_all(&bytes).and_then(|()| f.sync_all());
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(io(e));
+        }
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(io(e));
+        }
+        File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+        self.doc = next;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateStatus {
+    /// No record: Concord does not know what the guest runs, and will not say.
+    NotAdopted,
+    UpToDate,
+    Available {
+        from: Digest,
+        to: Digest,
+    },
+    /// The record follows another reference than the one resolved; comparing
+    /// their digests would say nothing.
+    DifferentReference,
+}
+
+/// Compares digests and nothing else, and changes nothing. The platform
+/// manifest digest decides: the index digest also changes when only another
+/// architecture was rebuilt, which is no update for this guest.
+pub fn update_available(record: Option<&DeployedImage>, resolved: &Resolved) -> UpdateStatus {
+    let Some(rec) = record else {
+        return UpdateStatus::NotAdopted;
+    };
+    let mut wanted = resolved.reference.clone();
+    wanted.digest = None;
+    if rec.reference != wanted.to_string() {
+        return UpdateStatus::DifferentReference;
+    }
+    if rec.platform_digest == resolved.platform_digest {
+        UpdateStatus::UpToDate
+    } else {
+        UpdateStatus::Available {
+            from: rec.platform_digest.clone(),
+            to: resolved.platform_digest.clone(),
+        }
+    }
+}

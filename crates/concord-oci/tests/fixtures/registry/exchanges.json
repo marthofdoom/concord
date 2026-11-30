@@ -1,0 +1,267 @@
+[
+  {
+    "url": "https://registry-1.docker.io/v2/library/nginx/manifests/latest",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": false,
+    "status": 401,
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "www-authenticate",
+        "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/nginx:pull\""
+      ]
+    ],
+    "body": "ddf147127ff92581344e053fab8738a830a48ebddf147890cfcd72f9b398bd0a"
+  },
+  {
+    "url": "https://auth.docker.io/token?service=registry.docker.io&scope=repository%3Alibrary%2Fnginx%3Apull",
+    "accept": null,
+    "authorized": false,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "body": "3d966941770e524d2b6933907b9f2601b008ca10f35a2ca3f68429c69e7613df"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/nginx/manifests/latest",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/vnd.oci.image.index.v1+json"
+      ],
+      [
+        "docker-content-digest",
+        "sha256:6a3df739b6312289e87d70947d900669c1b3087474ece5814b9c01bbf2e6dde3"
+      ]
+    ],
+    "body": "6a3df739b6312289e87d70947d900669c1b3087474ece5814b9c01bbf2e6dde3"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/nginx/manifests/sha256:9aa9949a8f50829ed3e3f5e14c95afd99caa00b0b5a5444ded23aca599458add",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/vnd.oci.image.manifest.v1+json"
+      ],
+      [
+        "docker-content-digest",
+        "sha256:9aa9949a8f50829ed3e3f5e14c95afd99caa00b0b5a5444ded23aca599458add"
+      ]
+    ],
+    "body": "9aa9949a8f50829ed3e3f5e14c95afd99caa00b0b5a5444ded23aca599458add"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/nginx/blobs/sha256:f603a61590af41c726dca7900c169a4c4768f834e540170da73e295f6726ba9b",
+    "accept": null,
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/octet-stream"
+      ]
+    ],
+    "body": "f603a61590af41c726dca7900c169a4c4768f834e540170da73e295f6726ba9b"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/nginx/manifests/stable",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": false,
+    "status": 401,
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "www-authenticate",
+        "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/nginx:pull\""
+      ]
+    ],
+    "body": "ddf147127ff92581344e053fab8738a830a48ebddf147890cfcd72f9b398bd0a"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/nginx/manifests/stable",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/vnd.oci.image.index.v1+json"
+      ],
+      [
+        "docker-content-digest",
+        "sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9"
+      ]
+    ],
+    "body": "755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/nginx/manifests/sha256:5fa52b9493ccae58b850274d6dcd64e4ec8cf6ab3d2db3120a3ea28aa01aef2a",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/vnd.oci.image.manifest.v1+json"
+      ],
+      [
+        "docker-content-digest",
+        "sha256:5fa52b9493ccae58b850274d6dcd64e4ec8cf6ab3d2db3120a3ea28aa01aef2a"
+      ]
+    ],
+    "body": "5fa52b9493ccae58b850274d6dcd64e4ec8cf6ab3d2db3120a3ea28aa01aef2a"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/nginx/blobs/sha256:77a4afeb99e02e0b067b4cb9c21e59eb8d9265d61289ab5a87510706ace581b5",
+    "accept": null,
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/octet-stream"
+      ]
+    ],
+    "body": "77a4afeb99e02e0b067b4cb9c21e59eb8d9265d61289ab5a87510706ace581b5"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/alpine/manifests/latest",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": false,
+    "status": 401,
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "www-authenticate",
+        "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/alpine:pull\""
+      ]
+    ],
+    "body": "b64af0241071c36dbcbde8f46a9194d2d1ca24fc22b4070d4d8f835ab12cc801"
+  },
+  {
+    "url": "https://auth.docker.io/token?service=registry.docker.io&scope=repository%3Alibrary%2Falpine%3Apull",
+    "accept": null,
+    "authorized": false,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "body": "78e4bac0d4867b685d4b36093c6d457ec25f3d282089017f2dd59fbd5eccf3e4"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/alpine/manifests/latest",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/vnd.oci.image.index.v1+json"
+      ],
+      [
+        "docker-content-digest",
+        "sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+      ]
+    ],
+    "body": "f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/alpine/manifests/sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/vnd.oci.image.manifest.v1+json"
+      ],
+      [
+        "docker-content-digest",
+        "sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"
+      ]
+    ],
+    "body": "0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/alpine/blobs/sha256:3ea06e4cb95e726ea6c6cc4377570ac4c4050d78710004cbd631ca809daf7e8e",
+    "accept": null,
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/octet-stream"
+      ]
+    ],
+    "body": "3ea06e4cb95e726ea6c6cc4377570ac4c4050d78710004cbd631ca809daf7e8e"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/alpine/manifests/sha256:1829893486be257df5049ab3b7fc95afbd0fc09d89803cbc580bda1ba5386b29",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/vnd.oci.image.manifest.v1+json"
+      ],
+      [
+        "docker-content-digest",
+        "sha256:1829893486be257df5049ab3b7fc95afbd0fc09d89803cbc580bda1ba5386b29"
+      ]
+    ],
+    "body": "1829893486be257df5049ab3b7fc95afbd0fc09d89803cbc580bda1ba5386b29"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/alpine/blobs/sha256:abbc135a7d3909a5eb6a56aac4c769cf15be025e3c9e226b8660f2b2b378158b",
+    "accept": null,
+    "authorized": true,
+    "status": 200,
+    "headers": [
+      [
+        "content-type",
+        "application/octet-stream"
+      ]
+    ],
+    "body": "abbc135a7d3909a5eb6a56aac4c769cf15be025e3c9e226b8660f2b2b378158b"
+  },
+  {
+    "url": "https://registry-1.docker.io/v2/library/alpine/manifests/sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b",
+    "accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+    "authorized": false,
+    "status": 401,
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "www-authenticate",
+        "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/alpine:pull\""
+      ]
+    ],
+    "body": "b64af0241071c36dbcbde8f46a9194d2d1ca24fc22b4070d4d8f835ab12cc801"
+  }
+]
