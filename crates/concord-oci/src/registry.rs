@@ -70,6 +70,16 @@ pub struct ImageConfig {
     pub env: Option<Vec<String>>,
     pub entrypoint: Option<Vec<String>>,
     pub cmd: Option<Vec<String>>,
+    /// The paths of `Volumes`: data the image expects to outlive its root
+    /// filesystem.
+    #[serde(deserialize_with = "volume_paths")]
+    pub volumes: Vec<String>,
+}
+
+fn volume_paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let m: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>> =
+        serde::Deserialize::deserialize(d)?;
+    Ok(m.map(|m| m.into_keys().collect()).unwrap_or_default())
 }
 
 /// An image reference pinned to the digests it meant when it was resolved.

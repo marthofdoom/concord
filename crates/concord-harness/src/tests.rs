@@ -417,7 +417,6 @@ fn unknown_write_paths_are_refused() {
         (Method::Post, "/nodes/node1/execute"),
         (Method::Post, "/nodes/node1/startall"),
         (Method::Post, "/nodes/node1/stopall"),
-        (Method::Post, "/nodes/node1/vzdump"),
         (Method::Post, "/nodes/node1/lxc/9180/firewall/rules"),
         (Method::Post, "/nodes/node1/lxc/9180/vncproxy"),
         (Method::Post, "/nodes/node1/lxc/9180/status/current"),
@@ -588,4 +587,90 @@ fn config_refuses_loose_scopes() {
     // No default host: a config without the endpoint does not parse.
     assert!(cfg(&GOOD.replace("endpoint = \"node1\"\n", "")).is_err());
     assert!(cfg(&format!("{GOOD}\nextra = 1")).is_err());
+}
+
+#[test]
+fn oci_update_writes_are_confined() {
+    let cfg = "/nodes/node1/lxc/9181/config";
+    for ok in [
+        p(&[("entrypoint", "/x 'a b'"), ("env", "A=1"), ("digest", "d")]),
+        p(&[("revert", "rootfs,unused0,env,entrypoint")]),
+        p(&[("delete", "env,entrypoint,unused1")]),
+    ] {
+        check_owned(Method::Put, cfg, &ok).unwrap();
+    }
+    for bad in [p(&[("revert", "digest")]), p(&[("revert", "hookscript")])] {
+        assert!(check_owned(Method::Put, cfg, &bad).is_err(), "{bad:?}");
+    }
+    let mv = "/nodes/node1/lxc/9180/move_volume";
+    check_owned(
+        Method::Post,
+        mv,
+        &p(&[
+            ("volume", "mp200"),
+            ("target-vmid", "9181"),
+            ("target-volume", "unused0"),
+            ("target-digest", "d"),
+        ]),
+    )
+    .unwrap();
+    assert!(check_owned(
+        Method::Post,
+        mv,
+        &p(&[("volume", "mp200"), ("target-vmid", "9190")])
+    )
+    .is_err());
+
+    let dump = "/nodes/node1/vzdump";
+    check_owned(
+        Method::Post,
+        dump,
+        &p(&[
+            ("vmid", "9181"),
+            ("storage", "scratch"),
+            ("mode", "snapshot"),
+            ("compress", "zstd"),
+        ]),
+    )
+    .unwrap();
+    for bad in [
+        p(&[("vmid", "9190"), ("storage", "scratch")]),
+        p(&[("vmid", "9181"), ("storage", "local")]),
+        p(&[("vmid", "9181"), ("storage", "scratch"), ("mode", "x")]),
+        p(&[("vmid", "9181"), ("storage", "scratch"), ("remove", "1")]),
+        p(&[("all", "1"), ("storage", "scratch")]),
+        p(&[]),
+    ] {
+        assert!(check_owned(Method::Post, dump, &bad).is_err(), "{bad:?}");
+    }
+
+    let content = |v: &str| {
+        format!(
+            "/nodes/node1/storage/scratch/content/{}",
+            v.replace(':', "%3A").replace('/', "%2F")
+        )
+    };
+    check_owned(
+        Method::Delete,
+        &content("scratch:backup/vzdump-lxc-9181-2026_11_29-10_00_00.tar.zst"),
+        &[],
+    )
+    .unwrap();
+    for bad in [
+        "scratch:backup/vzdump-lxc-9150-2026_11_29-10_00_00.tar.zst",
+        "scratch:backup/vzdump-lxc-9181/../x",
+        "other:backup/vzdump-lxc-9181-x.tar",
+        "scratch:backup/other-lxc-9181-x.tar",
+        "scratch:images/vm-9181-disk-0.raw",
+    ] {
+        assert!(
+            check_owned(Method::Delete, &content(bad), &[]).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+fn check_owned(m: Method, path: &str, v: &[(&'static str, String)]) -> Result<(), Refusal> {
+    let v: Vec<(&str, &str)> = v.iter().map(|(k, x)| (*k, x.as_str())).collect();
+    check(m, path, &v)
 }

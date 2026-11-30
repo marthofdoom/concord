@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 concord-config = { path = "../concord-config" }
 concord-core = { path = "../concord-core" }
+concord-harness = { path = "../concord-harness" }
 concord-inventory = { path = "../concord-inventory" }
 concord-oci = { path = "../concord-oci" }
 concord-pve = { path = "../concord-pve" }

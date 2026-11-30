@@ -166,6 +166,9 @@ const CONFIG_KEYS: &[&str] = &[
     "tags",
     "ostype",
     "digest",
+    // An OCI update carries the image's entrypoint and environment over.
+    "entrypoint",
+    "env",
 ];
 
 impl Scope {
@@ -222,15 +225,53 @@ impl Scope {
                 }
                 Ok(())
             }
+            (Method::Post, ["vzdump"]) => {
+                only(params, &["vmid", "storage", "mode", "compress"])?;
+                let vmid = get(params, "vmid").ok_or(Refusal::MissingParam("vmid"))?;
+                self.vmid("vmid", vmid)?;
+                self.storage(
+                    "storage",
+                    get(params, "storage").ok_or(Refusal::MissingParam("storage"))?,
+                )?;
+                let bad = |param: &str, why| Refusal::BadParam {
+                    param: param.into(),
+                    why,
+                };
+                if !matches!(
+                    get(params, "mode"),
+                    None | Some("snapshot" | "suspend" | "stop")
+                ) {
+                    return Err(bad("mode", "must be snapshot, suspend or stop"));
+                }
+                if !matches!(
+                    get(params, "compress"),
+                    None | Some("0" | "gzip" | "lzo" | "zstd")
+                ) {
+                    return Err(bad("compress", "must be 0, gzip, lzo or zstd"));
+                }
+                Ok(())
+            }
             (Method::Delete, ["storage", sid, "content", volid]) => {
                 let sid = plain(sid)?;
                 self.storage("storage", sid)?;
                 only(params, &["delay"])?;
-                let ok = volid
+                let name = volid
                     .split_once(':')
                     .filter(|(vs, _)| vs == &sid)
-                    .and_then(|(_, n)| n.strip_prefix("vztmpl/"))
+                    .map(|(_, n)| n);
+                let template = name
+                    .and_then(|n| n.strip_prefix("vztmpl/"))
                     .is_some_and(|n| !n.contains('/') && self.harness_name(n));
+                // A backup of a scratch guest: vzdump-lxc-<vmid>-<time>.<ext>.
+                let backup = name
+                    .and_then(|n| n.strip_prefix("backup/vzdump-"))
+                    .filter(|n| !n.contains('/') && !n.contains(".."))
+                    .and_then(|n| n.strip_prefix("lxc-").or_else(|| n.strip_prefix("qemu-")))
+                    .and_then(|n| n.split_once('-'))
+                    .is_some_and(|(id, _)| {
+                        parse_vmid(id).is_some_and(|id| self.vmids.contains(&id))
+                    });
+                let ok = template || backup;
                 if ok {
                     Ok(())
                 } else {
@@ -317,7 +358,10 @@ impl Scope {
             }
             (Put | Post, ["config"]) => {
                 return Some(self.params(kind, params, |k| {
-                    k == "delete" || CONFIG_KEYS.contains(&k) || is_volume_key(kind, k)
+                    k == "delete"
+                        || k == "revert"
+                        || CONFIG_KEYS.contains(&k)
+                        || is_volume_key(kind, k)
                 }))
             }
             (Put, ["resize"]) => &["disk", "size", "digest"],
@@ -328,6 +372,7 @@ impl Scope {
                 "target-volume",
                 "delete",
                 "digest",
+                "target-digest",
                 "bwlimit",
             ],
             (Post, ["move_disk"]) if kind == Kind::Qemu => &[
@@ -413,10 +458,11 @@ impl Scope {
                 // move_volume/move_disk take a boolean; config takes a list of
                 // keys to remove, each of which must be one we could set.
                 "delete" if matches!(v.as_str(), "0" | "1") => {}
-                "delete" => {
+                // `revert` drops pending changes: the same keys `delete` may name.
+                "delete" | "revert" => {
                     for d in v.split([',', ';', ' ']).filter(|d| !d.is_empty()) {
                         if d == "digest" || !(CONFIG_KEYS.contains(&d) || is_volume_key(kind, d)) {
-                            return Err(Refusal::UnknownParam(format!("delete={d}")));
+                            return Err(Refusal::UnknownParam(format!("{k}={d}")));
                         }
                     }
                 }

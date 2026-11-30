@@ -28,6 +28,7 @@ mod reference;
 mod refusal;
 mod registry;
 mod secret;
+pub mod update;
 
 pub use keys::{NotCarried, NotCarriedKey, NOT_CARRIED};
 pub use layout::{
@@ -41,7 +42,7 @@ pub use secret::Secret;
 #[cfg(any(test, feature = "capture"))]
 pub use fixtures::{Exchange, FixtureSet, RecordingFetch, ReplayFetch, PLACEHOLDER_TOKEN};
 pub use http::{HttpFetch, HttpResponse, ReqwestFetch};
-pub use pull::{pull_template, PullError, PullOptions, PulledTemplate};
+pub use pull::{pull_template, pull_template_named, PullError, PullOptions, PulledTemplate};
 pub use record::{update_available, DeployedImage, RecordError, RecordStore, UpdateStatus};
 pub use reference::{Digest, ImageRef, Platform, ReferenceError, DEFAULT_REGISTRY};
 pub use registry::{

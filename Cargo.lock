@@ -304,10 +304,12 @@ name = "concord-harness"
 version = "0.1.1"
 dependencies = [
  "async-trait",
+ "concord-oci",
  "concord-pve",
  "percent-encoding",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "toml",
@@ -415,6 +417,7 @@ dependencies = [
  "clap",
  "concord-config",
  "concord-core",
+ "concord-harness",
  "concord-inventory",
  "concord-oci",
  "concord-pve",

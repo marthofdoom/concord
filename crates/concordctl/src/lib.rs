@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use concord_inventory::{Conflict, EstateSnapshot, Guest, HostSummary};
+use concord_oci::update::{self, BindClass, Outcome, UpdateError, UpdateOptions};
 use concord_oci::{
     update_available, ConfigSource, EnvVisibility, ImageCandidate, ImageRef, ImageResolver, Layout,
     MountSource, Platform, Property, RecordStore, RegistryClient, ReqwestFetch, Resolved,
@@ -83,7 +84,7 @@ pub enum Command {
         #[arg(long)]
         env_visible: bool,
     },
-    /// Container images, straight from the registry. Never touches PVE.
+    /// Container images: from the registry, and their update on a PVE host.
     #[command(subcommand)]
     Oci(OciCommand),
 }
@@ -114,6 +115,77 @@ pub enum OciCommand {
         #[arg(long, default_value = "linux/amd64")]
         platform: String,
     },
+    /// Replaces a guest's image in place, keeping its config and data; the
+    /// old root volume stays parked until `commit`. Talks to one PVE host
+    /// directly, confined by a harness config: going through the Concord
+    /// server is not built yet.
+    Update {
+        #[command(flatten)]
+        target: UpdateArgs,
+        /// Check everything and print the plan; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Follow this reference instead of the recorded one (a new tag).
+        #[arg(long)]
+        to: Option<String>,
+        /// The newest backup of the guest may be at most this many hours old.
+        #[arg(long, default_value_t = 24)]
+        backup_max_age_hours: u64,
+        /// A bind mount source that holds bulk data (repeatable).
+        #[arg(long)]
+        bulk_bind: Vec<String>,
+        /// Take the new image's entrypoint and environment as they are when
+        /// the old image's config is no longer available.
+        #[arg(long)]
+        accept_image_defaults: bool,
+        /// Fail verification on purpose, to prove the rollback.
+        #[arg(long, hide = true)]
+        force_rollback: bool,
+    },
+    /// Frees the old root volume of a verified update.
+    Commit {
+        #[command(flatten)]
+        target: UpdateArgs,
+    },
+    /// Swaps a verified update back to the old image.
+    Rollback {
+        #[command(flatten)]
+        target: UpdateArgs,
+    },
+    /// Finishes or undoes an interrupted update from its journal.
+    Recover {
+        #[command(flatten)]
+        target: UpdateArgs,
+    },
+    /// Lists, and with `--yes` frees, the new root volumes that rollbacks
+    /// left parked on the guest. Only volumes Concord created and listed;
+    /// never one the guest had before an update.
+    DiscardParked {
+        #[command(flatten)]
+        target: UpdateArgs,
+        /// Free them; without this only lists what would be freed.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct UpdateArgs {
+    /// A harness config (TOML): the endpoint, its pin, token file, scratch
+    /// VMIDs, storages, pool and name prefix. Every write is confined to it.
+    #[arg(long)]
+    pub harness: PathBuf,
+    /// The image record file (a stand-in until the state store exists).
+    #[arg(long)]
+    pub record: PathBuf,
+    /// Where update journals live; must survive a crash of this process.
+    #[arg(long)]
+    pub journal_dir: PathBuf,
+    #[arg(long)]
+    pub vmid: u32,
+    /// The storage templates are pulled to; default the first scratch storage.
+    #[arg(long)]
+    pub template_storage: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -410,8 +482,124 @@ fn env_line(v: &str, show: bool) -> String {
     }
 }
 
+fn update_options(
+    a: &UpdateArgs,
+    h: &concord_harness::HarnessConfig,
+) -> Result<UpdateOptions, CtlError> {
+    let mut o = UpdateOptions::new(&h.endpoint, a.vmid, a.journal_dir.clone(), a.record.clone());
+    o.template_storage = match &a.template_storage {
+        Some(s) => s.clone(),
+        None => h
+            .storages
+            .first()
+            .cloned()
+            .ok_or_else(|| CtlError::Config("the harness config names no storage".into()))?,
+    };
+    o.template_prefix = h.name_prefix.clone();
+    o.scratch_vmids = h.vmid_first..=h.vmid_last;
+    o.scratch_pool = Some(h.pool.clone());
+    Ok(o)
+}
+
+fn outcome_text(o: &Outcome) -> String {
+    let lines = match o {
+        Outcome::Verified {
+            park_key,
+            old_volid,
+            new_volid,
+            notes,
+        } => {
+            let mut l = vec![
+                format!("updated: rootfs is now {new_volid}"),
+                format!("old root volume {old_volid} parked as {park_key}; run `oci commit` to free it or `oci rollback` to go back"),
+            ];
+            l.extend(notes.iter().cloned());
+            l
+        }
+        Outcome::Undone(n) => [vec!["undone".to_string()], n.clone()].concat(),
+        Outcome::RolledBack(n) => [vec!["rolled back".to_string()], n.clone()].concat(),
+        Outcome::Committed { freed } => vec![format!("committed: {freed} freed")],
+        Outcome::AwaitingCommit {
+            park_key,
+            old_volid,
+        } => {
+            vec![format!(
+                "verified, awaiting commit: old root volume {old_volid} is parked as {park_key}"
+            )]
+        }
+    };
+    sanitize(&lines.join("\n"))
+}
+
+async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
+    let (OciCommand::Update { target, .. }
+    | OciCommand::Commit { target }
+    | OciCommand::Rollback { target }
+    | OciCommand::Recover { target }
+    | OciCommand::DiscardParked { target, .. }) = cmd
+    else {
+        return Err(CtlError::Config("not an update command".into()));
+    };
+    let h = concord_harness::HarnessConfig::load(&target.harness)
+        .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+    let mut o = update_options(target, &h)?;
+    let api = concord_harness::connect(&h)
+        .await
+        .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+    let fetch = ReqwestFetch::new().map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+    let resolver = RegistryClient::new(Box::new(fetch));
+    let fail = |e: UpdateError| match e.not_supported() {
+        Some(ns) => CtlError::Refused("oci update".into(), sanitize(&ns.to_string())),
+        None => CtlError::Config(sanitize(&e.to_string())),
+    };
+    let out = match cmd {
+        OciCommand::Update {
+            dry_run,
+            to,
+            backup_max_age_hours,
+            bulk_bind,
+            accept_image_defaults,
+            force_rollback,
+            ..
+        } => {
+            if let Some(r) = to {
+                o.reference =
+                    Some(r.parse().map_err(|e: concord_oci::ReferenceError| {
+                        CtlError::Config(e.to_string())
+                    })?);
+            }
+            o.backup_max_age = Duration::from_secs(backup_max_age_hours.saturating_mul(3600));
+            o.binds = bulk_bind
+                .iter()
+                .map(|b| (b.clone(), BindClass::Bulk))
+                .collect();
+            o.accept_image_defaults = *accept_image_defaults;
+            o.faults.fail_verify = *force_rollback;
+            if *dry_run {
+                let plan = update::preflight(&api, &resolver, &o).await.map_err(fail)?;
+                return Ok(sanitize(&plan.summary().join("\n")));
+            }
+            update::run(&api, &resolver, &o).await
+        }
+        OciCommand::DiscardParked { yes, .. } => {
+            let notes = update::discard_parked(&api, &o, *yes).await.map_err(fail)?;
+            return Ok(sanitize(&notes.join("\n")));
+        }
+        OciCommand::Commit { .. } => update::commit(&api, &resolver, &o).await,
+        OciCommand::Rollback { .. } => update::rollback(&api, &resolver, &o).await,
+        _ => update::recover(&api, &resolver, &o).await,
+    }
+    .map_err(fail)?;
+    Ok(outcome_text(&out))
+}
+
 async fn oci(cmd: &OciCommand, json: bool) -> Result<String, CtlError> {
     match cmd {
+        OciCommand::Update { .. }
+        | OciCommand::Commit { .. }
+        | OciCommand::Rollback { .. }
+        | OciCommand::Recover { .. }
+        | OciCommand::DiscardParked { .. } => update_cmd(cmd).await,
         OciCommand::Resolve {
             reference,
             platform,

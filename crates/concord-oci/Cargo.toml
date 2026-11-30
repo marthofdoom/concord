@@ -30,6 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 webpki-roots = "1"
 zeroize = "1"
 
