@@ -9,7 +9,7 @@
 use concord_core::agent::{bind_source, MountRef, SnapshotRequest};
 use serde::{Deserialize, Serialize};
 
-use super::{now_secs, state, Ctx, UpdateError, UpdateOptions};
+use super::{now_secs, state, BackupJournal, Ctx, UpdateError, UpdateOptions};
 
 /// Points between the bind steps where a test can stop the update dead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,14 +180,11 @@ impl Ctx<'_> {
     /// Undoing an update that never swapped: remove the copy, start the
     /// guest again if the update stopped it.
     pub(super) async fn undo(&mut self) -> Result<Vec<String>, UpdateError> {
+        // First: a backup that may still be running keeps the journal.
+        let settled = self.settle_backup().await?;
         let mut notes = self.undo_volumes().await?;
-        match &self.j.backup {
-            Some(b) if b.volid.is_some() => notes.extend(b.kept_note()),
-            Some(b) => notes.extend(b.upid.as_ref().map(|u| {
-                format!("the backup task {u} was sent; if it still runs, its archive is yours and Concord leaves it alone")
-            })),
-            None => {}
-        }
+        notes.extend(self.j.backup.iter().flat_map(BackupJournal::notes));
+        notes.extend(settled);
         let Some(b) = self.j.binds.clone() else {
             return Ok(notes);
         };

@@ -1,0 +1,13 @@
+[
+ {
+  "content": "backup,rootdir,vztmpl,images",
+  "digest": "397321fc83f694a1bd0474f89cdb4188989dcb4d",
+  "is_mountpoint": "yes",
+  "max-protected-backups": 1,
+  "nodes": "node1",
+  "path": "/mnt/bk1",
+  "prune-backups": "keep-last=1",
+  "storage": "bk1",
+  "type": "dir"
+ }
+]

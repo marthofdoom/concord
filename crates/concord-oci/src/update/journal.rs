@@ -300,6 +300,39 @@ pub fn parked_path(dir: &Path, node: &str, vmid: u32) -> PathBuf {
 }
 
 pub fn read_parked(path: &Path) -> Result<Vec<Parked>, JournalError> {
+    read_list(path)
+}
+
+/// Call with the guest's lock held. An empty list removes the file.
+pub fn write_parked(path: &Path, list: &[Parked]) -> Result<(), JournalError> {
+    write_list(path, list)
+}
+
+/// A backup an update took with `protected=1`. Concord unprotects only the
+/// backups on this list, so one the user protected is never touched. It
+/// outlives the update's journal, so it is a file of its own next to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedBackup {
+    pub volid: String,
+    /// The reference the update that took it followed.
+    pub reference: String,
+    pub since: u64,
+}
+
+pub fn protected_path(dir: &Path, node: &str, vmid: u32) -> PathBuf {
+    dir.join(format!("protected-{node}-{vmid}.json"))
+}
+
+pub fn read_protected(path: &Path) -> Result<Vec<ProtectedBackup>, JournalError> {
+    read_list(path)
+}
+
+/// Call with the guest's lock held. An empty list removes the file.
+pub fn write_protected(path: &Path, list: &[ProtectedBackup]) -> Result<(), JournalError> {
+    write_list(path, list)
+}
+
+fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, JournalError> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -312,8 +345,7 @@ pub fn read_parked(path: &Path) -> Result<Vec<Parked>, JournalError> {
     serde_json::from_slice(&buf).map_err(|_| JournalError::Format(path.to_path_buf()))
 }
 
-/// Call with the guest's lock held. An empty list removes the file.
-pub fn write_parked(path: &Path, list: &[Parked]) -> Result<(), JournalError> {
+fn write_list<T: Serialize>(path: &Path, list: &[T]) -> Result<(), JournalError> {
     if list.is_empty() {
         return match fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(path)(e)),
