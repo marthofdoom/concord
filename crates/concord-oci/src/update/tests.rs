@@ -722,6 +722,44 @@ async fn preflight_lists_every_reason_and_writes_nothing() {
 }
 
 #[tokio::test]
+async fn preflight_refuses_a_bind_given_two_classes() {
+    let w = world();
+    w.s()
+        .guests
+        .get_mut(&T)
+        .unwrap()
+        .conf
+        .insert("mp1".into(), json!("/srv/conf/,mp=/etc/app"));
+    for binds in [
+        vec![
+            ("/srv/conf".to_string(), BindClass::Bulk),
+            ("/srv/conf".to_string(), BindClass::Configuration),
+        ],
+        vec![
+            ("/srv/conf/".to_string(), BindClass::Bulk),
+            ("/srv/conf".to_string(), BindClass::Configuration),
+        ],
+    ] {
+        let mut o = w.opts.clone();
+        o.binds = binds;
+        let Err(UpdateError::Refused(why)) = preflight(&w.fake, &w.images, &o).await else {
+            panic!("{:?} was not refused", o.binds)
+        };
+        assert_eq!(
+            why,
+            ["bind source /srv/conf is given two different classes; name it once, as bulk, read-only or configuration"]
+        );
+    }
+    // The same class twice is no contradiction.
+    let mut o = w.opts.clone();
+    o.binds = vec![
+        ("/srv/conf/".to_string(), BindClass::Bulk),
+        ("/srv/conf".to_string(), BindClass::Bulk),
+    ];
+    preflight(&w.fake, &w.images, &o).await.unwrap();
+}
+
+#[tokio::test]
 async fn refuses_unknown_old_image_unless_defaults_accepted() {
     let w = world();
     let mut images = BTreeMap::new();

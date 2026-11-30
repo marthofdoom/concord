@@ -58,7 +58,7 @@ Copy the template and `deploy.sh` to the PVE host, then, as root there:
 
     bash ./deploy.sh --vmid 9100 --storage local-lvm --bridge vmbr0 \
         --ip 192.0.2.50/24 --gateway 192.0.2.1 \
-        --template concord-0.2.0-amd64.tar.xz
+        --template concord-0.2.1-amd64.tar.xz
 
 This also creates what Concord needs to read this host, and writes the config:
 
@@ -89,7 +89,7 @@ container is healthy (a container still using the old one loses access).
     bash ./deploy.sh --vmid 9100 --storage local-lvm --bridge vmbr0 \
         --ip 192.0.2.50/24 --gateway 192.0.2.1 \
         --config concord.toml --secrets secrets.toml \
-        --template concord-0.2.0-amd64.tar.xz
+        --template concord-0.2.1-amd64.tar.xz
 
 Here nothing is created in PVE. Use `--ip dhcp` to take an address from DHCP,
 and `--dry-run` to print every mutating command without running it. Start from `deploy/ct/concord.ct.example.toml`
@@ -214,7 +214,7 @@ restart.
 
 Build or download the new template, then on the host:
 
-    bash ./deploy.sh --upgrade 9100 --template concord-0.2.0-amd64.tar.xz
+    bash ./deploy.sh --upgrade 9100 --template concord-0.2.1-amd64.tar.xz
 
 It checks the `concord` tag and the marker, takes a snapshot while the
 container keeps running (a warning if the storage cannot), stops only the
@@ -376,6 +376,7 @@ From a release, in the root-only directory the files were checked in (see
 [Install from a release](#install-from-a-release)):
 
     cd /root/concord-X && sha256sum -c SHA256SUMS
+    chmod +x concord-agent    # downloads lose the bit; the installer needs it
     bash ./concord-agent-install.sh --dry-run --binary ./concord-agent
     bash ./concord-agent-install.sh --binary ./concord-agent \
         [--listen ADDR:PORT] [--store DIR]
@@ -394,6 +395,14 @@ service. It prints the certificate fingerprint every run, and the token **once**
 store it in a 0600 file for `concordctl --agent-token-file`; it is kept on the
 host only as a hash. A rerun changes only what changed; `--rotate-token` makes a
 new token. `--remove` uninstalls it (below).
+
+To upgrade the agent, rerun the new release's installer the same way (after
+`chmod +x concord-agent`). It replaces the binary and restarts the service, and
+keeps the rest: the token (not shown again; the token file you stored stays
+valid), the certificate and so the fingerprint callers pin, `agent.toml`
+(`--listen` and `--store` are ignored once it exists), and the store with its
+bind snapshots. Upgrade the agent together with `concordctl`: a newer
+`concordctl` may need the newer agent.
 
 ### Using the agent
 

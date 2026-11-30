@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.1
+
+**Upgrade the host agent together with `concordctl`.** A 0.2.1 `concordctl`
+against a 0.2.0 agent fails closed on a configuration bind whose source the
+guest's config writes with a trailing slash: the preflight refuses with "the
+host agent refuses mpN: ...: not a plain path", and nothing is changed.
+Upgrade the agent on each host by running `concord-agent-install.sh` from the
+0.2.1 release, as root, in the checked release directory, after `chmod +x
+concord-agent` (downloads lose the executable bit and the installer refuses a
+binary it cannot execute). The rerun replaces the binary and restarts the
+agent; it keeps the token (not printed again, so the stored token file stays
+valid), the certificate and fingerprint, `agent.toml` and the store with any
+bind snapshots.
+
+- A bind source written with a trailing slash (`/srv/app/conf/`, as PVE keeps
+  it when typed that way) is the same bind as `/srv/app/conf`: on the command
+  line, in the guest's config, in the host agent's checks and in its snapshot
+  records. In 0.2.0 the agent refused such a bind, so the update did not start.
+- `oci update` refuses at preflight a bind source named with two different
+  classes (for example both `--bulk-bind` and `--config-bind`, also when the
+  two spellings differ only by a trailing slash). 0.2.0 silently treated it as
+  bulk, so a configuration bind named that way was not copied.
+
 ## 0.2.0
 
 - OCI image tracking: `concordctl oci resolve` shows what a reference means now
