@@ -8,7 +8,7 @@ resource-driven automatic placement, backup orchestration that repairs itself,
 and update automation for OCI-based guests — by driving Proxmox's own public
 API rather than by joining or reimplementing Corosync.
 
-> **Status:** 0.2.0 — early. Two features work: a live, **read-only inventory**
+> **Status:** 0.2.1 — early. Two features work: a live, **read-only inventory**
 > of several standalone hosts ([below](#what-works-today)), and an **in-place OCI
 > container update** with a restore point and rollback, run from `concordctl`
 > against one host ([docs/DEPLOY.md](docs/DEPLOY.md#updating-an-oci-container)).

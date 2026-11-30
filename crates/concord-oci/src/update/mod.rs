@@ -632,6 +632,24 @@ pub async fn preflight(
     let mut park_key = None;
     let mut config_binds: Vec<MountRef> = Vec::new();
     let mut bind_plan = None;
+    // A source given two classes would otherwise take whichever came first,
+    // so a bind named both bulk and configuration would go uncopied.
+    let mut contradicted: Vec<&str> = Vec::new();
+    for (i, (s, c)) in o.binds.iter().enumerate() {
+        let s = bind_source(s);
+        if contradicted.contains(&s) {
+            continue;
+        }
+        if o.binds[..i]
+            .iter()
+            .any(|(t, d)| bind_source(t) == s && d != c)
+        {
+            contradicted.push(s);
+            why.push(format!(
+                "bind source {s} is given two different classes; name it once, as bulk, read-only or configuration"
+            ));
+        }
+    }
     if let Some(l) = &layout {
         if l.flag("protection") == Some(true) {
             why.push("the guest is protected; PVE refuses to change its volumes".into());
@@ -665,6 +683,9 @@ pub async fn preflight(
                     // PVE keeps the source as typed, so `/x/` in the config and
                     // `/x` on the command line (or the other way) are one bind.
                     let src = bind_source(src.expose());
+                    if contradicted.contains(&src) {
+                        continue;
+                    }
                     match o.binds.iter().find(|(s, _)| bind_source(s) == src).map(|(_, c)| *c) {
                         Some(BindClass::Bulk) => {}
                         Some(BindClass::ReadOnly) if ro => {}
