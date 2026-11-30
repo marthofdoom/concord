@@ -34,7 +34,10 @@
 //! a crash) protects them again and puts them back on the list, so the guest
 //! is never left with fewer than before. One found already unprotected, or no
 //! longer matching, is never journaled: undo protects again only what
-//! Concord itself unprotected, never a backup the owner unprotected.
+//! Concord itself unprotected, not a backup the owner unprotected. The one
+//! exception is a crash between the journal write and the unprotect: if the
+//! owner unprotects it before recover, recover protects it again, since
+//! Concord cannot tell its own unprotect from theirs. That errs on the safe side.
 //!
 //! The backup is the user's from the moment it exists: rollback, recover and
 //! commit never delete it.

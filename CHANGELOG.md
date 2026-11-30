@@ -33,7 +33,9 @@
   recover` protect the earlier backup again and put it back on the list. The
   backups unprotected to make room are journaled just before the unprotect,
   once each is found still protected and matching; one that you unprotected
-  meanwhile is left as you left it, never protected again.
+  meanwhile is left as you left it. The one exception is a crash between the
+  journal write and the unprotect: if you unprotect it before `recover`, that
+  protects it again, which errs on the safe side.
 - Concord's list records each backup's ctime, size and notes as the storage
   listed them. A backup unprotects only while the storage still lists the same
   and its notes name the guest as it is now; otherwise (notes edited, guest

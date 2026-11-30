@@ -49,6 +49,8 @@ struct State {
     prune: String,
     /// Make the next vzdump task fail as PVE does at its retention limit.
     vzdump_fails: bool,
+    /// These backups are pruned by someone else while the next vzdump runs.
+    pruned_by_vzdump: BTreeSet<String>,
     /// The status and log fixtures of the last vzdump task.
     vzdump_result: Option<(&'static str, &'static str)>,
     /// vzdump runs until its task is stopped; it then still writes its
@@ -291,6 +293,9 @@ impl State {
                 assert_eq!(arg("remove"), "0", "a backup that may prune");
                 let vmid: u32 = arg("vmid").parse().unwrap();
                 let protected = arg("protected") == "1";
+                let gone = std::mem::take(&mut self.pruned_by_vzdump);
+                self.backups
+                    .retain(|b| !gone.contains(b["volid"].as_str().unwrap_or_default()));
                 let own: Vec<&Value> = self
                     .backups
                     .iter()
