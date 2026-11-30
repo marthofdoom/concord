@@ -80,7 +80,9 @@ pveum) case "$*" in
 		if [[ "$*" == *'--delete 1'* ]]; then for v in ${vms//,/ }; do grep -vx "$v" "$D/members-$p" >"$D/m.n" || true; mv "$D/m.n" "$D/members-$p"; done
 		else echo "$vms" >>"$D/members-$p"; fi ;;
 	'acl modify'*) echo "$3 $5 $7" >>"$D/acl" ;;
-	'acl list'*) o=; while read -r p u r; do o+=",{\"path\":\"$p\",\"ugid\":\"$u\",\"roleid\":\"$r\",\"type\":\"user\"}"; done <"$D/acl"; echo "[${o#,}]" ;;
+	'acl list'*) o=; while read -r p u r; do ty=user # real PVE: a group is type group with no "@", a token type token
+			[[ $u != @* ]] || { ty=group; u=${u#@}; }; [[ $u != *'!'* ]] || ty=token
+			o+=",{\"path\":\"$p\",\"ugid\":\"$u\",\"roleid\":\"$r\",\"type\":\"$ty\"}"; done <"$D/acl"; echo "[${o#,}]" ;;
 	'user permissions'*) printf '{"%s":{}}' "$5" ;;
 	'user token add'*) [[ ! -e $D/secret ]] || exit 1; h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 		s=${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20}; echo "$s" >"$D/secret"; echo "$s" >>"$T/secrets"
@@ -340,8 +342,9 @@ rm "$C/node1.toml" "$R/usr/local/bin/concordctl"; nothing
 ok "a hand enrolment: Pool.Audit topped up without rotating; its scratch range and the scratch marker guard --unenroll"
 
 # The top-up widens the role, so it is refused when anyone else holds the role:
-# another user, or a group.
-for other in "bob@$realm" "@ops"; do
+# another user, a group (stored here as @name, listed as type group), or
+# another user's token.
+for other in "bob@$realm" "@ops" "bob@$realm!x"; do
 	reset
 	bash "$REL/deploy.sh" --update-token --pool concord-update --storage local-lvm --storage local --template-storage local >"$T/hand.secret" 2>/dev/null || fail "hand token"
 	bash "$REL/concord-agent-install.sh" --binary "$REL/concord-agent" --listen 127.0.0.1:8017 >/dev/null || fail "hand agent"
@@ -357,7 +360,7 @@ for other in "bob@$realm" "@ops"; do
 	cmp -s "$T/db/acl" "$T/shared.acl" && cmp -s "$C/node1.toml" "$T/hand.toml" && cmp -s "$T/db/secret" "$T/hand.dbsecret" && cmp -s "$T/agenttok" "$T/hand.agenttok" || fail "changed something while refusing for $other"
 	[[ ! -e $R/var/lib/concord-enroll/state ]] || fail "recorded state while refusing for $other"
 done
-ok "the Pool.Audit top-up is refused, and nothing changes, when another user or a group holds the role"
+ok "the Pool.Audit top-up is refused, and nothing changes, when another user, a group or another user's token holds the role"
 
 # The hand config is only a file whose name is plain; a name with a space or a
 # newline is not taken as one (it would be shown and read back by root).
