@@ -14,6 +14,16 @@ use crate::tls::{find_pin_mismatch, pinned_client_config, Fingerprint};
 /// Longest slice of a non-JSON error body kept in an error message.
 const MAX_BODY_IN_ERROR: usize = 512;
 
+/// Idle connections kept per host. A poll makes a handful of calls, so more
+/// than this would only hold sockets pveproxy will close anyway.
+const POOL_MAX_IDLE_PER_HOST: usize = 4;
+
+/// How long an idle connection may be reused. pveproxy's per-connection read
+/// timeout is 5 s (`timeout` in `PVE::APIServer::AnyEvent`, re-armed after each
+/// response), after which it closes the socket; staying under it avoids
+/// sending a request into a connection the server is closing at that instant.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// A PVE API client for one host, authenticated by API token and pinned to one
 /// certificate.
 pub struct HttpPveClient {
@@ -108,6 +118,12 @@ pub(crate) fn pinned_client(
         // PVE hosts are addressed directly; an ambient proxy would see the
         // credential.
         .no_proxy()
+        // The pool lives inside this `Client`, which is built for one origin and
+        // one pin, so a connection can never be reused for another host or after
+        // a pin change (that takes a new client, hence a new pool and a fresh
+        // verified handshake).
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .build()
         .map_err(|e| {
             PveError::InvalidRequest(format!("HTTP client setup failed: {}", e.without_url()))
@@ -179,12 +195,26 @@ impl PveApi for HttpPveClient {
             Method::Post => self.client.post(&url).form(params),
             Method::Put => self.client.put(&url).form(params),
         };
-        let resp = builder
-            .header(AUTHORIZATION, self.auth.clone())
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(map_transport)?;
+        let decorate = |b: reqwest::RequestBuilder| {
+            b.header(AUTHORIZATION, self.auth.clone())
+                .header(ACCEPT, "application/json")
+        };
+        // A pooled connection can be closed by pveproxy between the pool's
+        // liveness check and our write, which surfaces as a transport error
+        // with nothing processed. Only a GET is safe to resend; a POST/PUT/
+        // DELETE may have been acted on, so those fail to the caller.
+        let retry = (method == Method::Get)
+            .then(|| builder.try_clone())
+            .flatten();
+        let mut sent = decorate(builder).send().await;
+        if let (Err(e), Some(retry)) = (&sent, retry) {
+            // Not a refused/timed-out connect, a timeout, or a pin failure:
+            // those are not stale-connection symptoms and must surface as is.
+            if !e.is_timeout() && !e.is_connect() && find_pin_mismatch(e).is_none() {
+                sent = decorate(retry).send().await;
+            }
+        }
+        let resp = sent.map_err(map_transport)?;
         let status = resp.status();
         // pveproxy sends some errors (401s, observed) with an empty body and the
         // text only in a custom reason phrase. hyper records the phrase only

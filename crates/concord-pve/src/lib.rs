@@ -52,6 +52,8 @@ pub use task::{wait_for_task, TaskOutcome, Upid, MIN_POLL_INTERVAL};
 pub use tls::{pinned_client_config, Fingerprint};
 
 #[cfg(test)]
+mod conn_tests;
+#[cfg(test)]
 mod fixture_tests;
 #[cfg(test)]
 mod tests;
