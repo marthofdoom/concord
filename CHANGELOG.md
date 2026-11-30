@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-11-30)
+
+Every OCI update now takes its own protected backup, `deploy.sh --enroll` sets
+a host up in one step, `oci adopt` checks exact pool membership, and the agent
+installer accepts a binary without the executable bit.
+
+### Upgrading from 0.2.1
+
+On a host you enrolled by hand (0.2.x `--update-token` and the agent
+installer), run `sudo bash ./deploy.sh --enroll` once, in the checked 0.2.2
+release directory. It adds `Pool.Audit` to the `ConcordUpdate` role, so that
+`oci adopt` can read the pool's members, and upgrades the agent. It rotates
+nothing: no token or secret is replaced. It does not edit your existing target
+config either, because it keeps a hand-made one as it is. Add to that file
+yourself:
+
+- `backup_storage = "S"`, one of the update token's `--storage` values that
+  holds backups (see **Action needed** below);
+- optionally `agent_url`, `agent_fingerprint` and `agent_token_file`, so that
+  update commands need no `--agent-*` options.
+
+A host enrolled by hand with no host agent installed stops with a request for
+`--rotate`; install the agent first, or rotate to have `--enroll` write the
+whole config. A host enrolled by `--enroll` (from this release) needs nothing.
 
 **OCI updates are enabled with one command.** Run `sudo bash ./deploy.sh
 --enroll` once on the host, in the checked release directory. It checks the
@@ -42,7 +65,6 @@ reference.
   `agent_token_file`), so update commands need no `--agent-*` options.
 - The agent installer accepts a downloaded binary without the executable bit:
   it checks the hash, then installs a 0755 copy. No more `chmod +x`.
-
 - **`oci update` takes its own backup.** Before it changes anything, the update
   runs `vzdump` of the guest (snapshot mode) to the target config's new
   `backup_storage`, or to `--backup-storage S`. It waits for the backup to
