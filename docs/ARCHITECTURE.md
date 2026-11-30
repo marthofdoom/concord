@@ -9,9 +9,11 @@ Concord runs on **every** host, not on one, at any estate size from a single
 machine upward. Each host carries an agent on the hypervisor and a small,
 low-resource Concord container beside its guests; the containers form a peer set
 that elects a leader, and the leader is the only instance permitted to act on
-the estate. Nothing runs off the PVE machines — there is no witness appliance
-and no external dependency, which is what makes the failover rules below
-arithmetic rather than configuration.
+the estate. Nothing it needs runs off the PVE machines, and the failover rules
+below are arithmetic rather than configuration. The one optional addition is an
+[island appliance](APPLIANCE.md): a small machine for services tied to its
+locally connected hardware, which also gives a two-host estate a third vote. It
+never leads, and without it everything below still holds.
 
 ```
         PVE host A                    PVE host B                    PVE host C
@@ -109,7 +111,8 @@ The danger is the one every HA system has: a host that has gone *quiet* is not
 necessarily a host that has *stopped*. Restarting a guest whose original is
 still running puts two kernels on one disk. With two machines and nothing off
 the hypervisors, there is no third vote to settle it — so Concord does not
-settle it by voting.
+settle it by voting. An [island appliance](APPLIANCE.md), where there is one,
+adds that vote; it changes who may act, not the fencing below.
 
 ### Self-fencing is what makes tier 2 safe
 
