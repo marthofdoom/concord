@@ -15,7 +15,7 @@ use concord_oci::{
     MountSource, Platform, Property, RecordStore, RegistryClient, ReqwestFetch, Resolved,
     UpdateStatus,
 };
-use concord_pve::{pinned_client_config, Fingerprint};
+use concord_pve::{pinned_client_config, ApiToken, Fingerprint, HttpPveClient, PveApi, Secret};
 use serde::Deserialize;
 use serde_json::Value;
 use url::{Host, Url};
@@ -157,6 +157,33 @@ pub enum OciCommand {
         #[command(flatten)]
         target: UpdateArgs,
     },
+    /// Records which image a guest runs now, so updates can compare against
+    /// it. PVE does not keep the digest a container was made from: without
+    /// `--digest` this records what REFERENCE resolves to today, shows it,
+    /// and writes only with `--yes`.
+    Adopt {
+        #[command(flatten)]
+        target: UpdateArgs,
+        /// Must match the node the target config or harness names.
+        #[arg(long)]
+        node: String,
+        reference: String,
+        /// The exact image the guest runs (`sha256:...`), if known.
+        #[arg(long)]
+        digest: Option<String>,
+        /// Record it (needed without --digest, and to replace a record).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Every adopted guest and whether its reference has a newer image.
+    /// Reads the record file and the registries; changes nothing.
+    Status {
+        /// The image record file (a stand-in until the state store exists).
+        #[arg(long)]
+        record: PathBuf,
+        #[arg(long, default_value = "linux/amd64")]
+        platform: String,
+    },
     /// Lists, and with `--yes` frees, the new root volumes that rollbacks
     /// left parked on the guest. Only volumes Concord created and listed;
     /// never one the guest had before an update.
@@ -171,10 +198,19 @@ pub enum OciCommand {
 
 #[derive(clap::Args, Debug)]
 pub struct UpdateArgs {
-    /// A harness config (TOML): the endpoint, its pin, token file, scratch
-    /// VMIDs, storages, pool and name prefix. Every write is confined to it.
+    /// The PVE host to update on (TOML, see docs/DEPLOY.md): API address,
+    /// its pin, the update token, node, scratch VMIDs, template storage and
+    /// pool. Writes reach PVE directly, limited by the token's grants.
+    #[arg(
+        long = "target",
+        conflicts_with = "harness",
+        required_unless_present = "harness"
+    )]
+    pub target_file: Option<PathBuf>,
+    /// A harness config (TOML) instead: every write is confined to its
+    /// scratch VMIDs, storages and pool. For tests on a scratch estate.
     #[arg(long)]
-    pub harness: PathBuf,
+    pub harness: Option<PathBuf>,
     /// The image record file (a stand-in until the state store exists).
     #[arg(long)]
     pub record: PathBuf,
@@ -214,6 +250,15 @@ pub fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() || is_bidi(c) { '?' } else { c })
         .collect()
+}
+
+/// [`sanitize`] for each line: the line breaks between them are ours.
+fn sanitize_lines<S: AsRef<str>>(lines: &[S]) -> String {
+    lines
+        .iter()
+        .map(|l| sanitize(l.as_ref()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn is_bidi(c: char) -> bool {
@@ -482,10 +527,128 @@ fn env_line(v: &str, show: bool) -> String {
     }
 }
 
-fn update_options(
-    a: &UpdateArgs,
-    h: &concord_harness::HarnessConfig,
-) -> Result<UpdateOptions, CtlError> {
+/// Where `oci update` and its siblings act when no harness confines them.
+/// The token secret lives in its own 0600 file; nothing here is secret.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct TargetConfig {
+    /// The node name the host reports.
+    pub node: String,
+    /// `host:port` of its API.
+    pub api: String,
+    /// SHA-256 of its certificate.
+    pub fingerprint: String,
+    /// `USER@REALM!TOKENID`.
+    pub token_id: String,
+    /// Holds only the token's secret; must be yours, mode 0600.
+    pub token_secret_file: PathBuf,
+    /// Scratch containers take a free VMID from this range.
+    pub scratch_vmid_first: u32,
+    pub scratch_vmid_last: u32,
+    /// Templates are pulled to this storage.
+    pub template_storage: String,
+    /// The pool the update token is granted on. Scratch containers are made
+    /// in it, and only guests in it can be updated.
+    pub pool: String,
+}
+
+fn ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+impl TargetConfig {
+    pub fn load(path: &Path) -> Result<Self, CtlError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| CtlError::Config(format!("cannot read {}: {e}", path.display())))?;
+        let t: TargetConfig = toml::from_str(&text)
+            .map_err(|e| CtlError::Config(sanitize(&format!("{}: {e}", path.display()))))?;
+        t.check()?;
+        Ok(t)
+    }
+
+    fn check(&self) -> Result<(), CtlError> {
+        let bad = |m: &str| Err(CtlError::Config(format!("target config: {m}")));
+        if !ident(&self.node) || !ident(&self.template_storage) || !ident(&self.pool) {
+            return bad("node, template_storage and pool must be plain names");
+        }
+        let (a, b) = (self.scratch_vmid_first, self.scratch_vmid_last);
+        if a < 100 || b < a || b - a >= 100 {
+            return bad("the scratch VMID range must be 100 or above, ascending, at most 100 wide");
+        }
+        if ApiToken::parse_full_id(&self.token_id).is_err() {
+            return bad("token_id must be USER@REALM!TOKENID");
+        }
+        if self.fingerprint.parse::<Fingerprint>().is_err() {
+            return bad("fingerprint is not a SHA-256 fingerprint");
+        }
+        match Url::parse(&format!("https://{}", self.api)) {
+            Ok(u) if u.path() == "/" && u.host_str().is_some() && u.query().is_none() => Ok(()),
+            _ => bad("api must be host:port"),
+        }
+    }
+
+    /// The token, read now from its 0600 file; never kept past the client.
+    fn token(&self) -> Result<ApiToken, CtlError> {
+        let text = concord_config::read_private(&self.token_secret_file)
+            .map_err(|e| CtlError::Config(e.to_string()))?;
+        let t = text.trim();
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic()) || t.contains('=') {
+            return Err(CtlError::Config(
+                "the token secret file must hold only the secret".into(),
+            ));
+        }
+        let (user, id) =
+            ApiToken::parse_full_id(&self.token_id).map_err(|e| CtlError::Config(e.to_string()))?;
+        Ok(ApiToken::new(user, id, Secret::new(t)))
+    }
+
+    async fn connect(&self) -> Result<HttpPveClient, CtlError> {
+        let cfg = |e: &dyn std::fmt::Display| CtlError::Config(sanitize(&e.to_string()));
+        let fp: Fingerprint = self.fingerprint.parse().map_err(|e| cfg(&e))?;
+        let url = Url::parse(&format!("https://{}", self.api)).map_err(|e| cfg(&e))?;
+        let client = HttpPveClient::new(url, self.token()?, fp, Duration::from_secs(30))
+            .map_err(|e| cfg(&e))?;
+        let nodes = client.nodes().await.map_err(|e| cfg(&e))?;
+        if !nodes.iter().any(|n| n.node == self.node) {
+            return Err(CtlError::Config(format!(
+                "the host at {} does not report a node named {}",
+                sanitize(&self.api),
+                sanitize(&self.node)
+            )));
+        }
+        Ok(client)
+    }
+}
+
+/// The host to act on and the options for it, from `--target` or `--harness`.
+async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions), CtlError> {
+    let cfg = |e: &dyn std::fmt::Display| CtlError::Config(sanitize(&e.to_string()));
+    if let Some(path) = &a.target_file {
+        let t = TargetConfig::load(path)?;
+        let scratch = t.scratch_vmid_first..=t.scratch_vmid_last;
+        if scratch.contains(&a.vmid) {
+            return Err(CtlError::Config(format!(
+                "guest {} is inside the scratch VMID range",
+                a.vmid
+            )));
+        }
+        let mut o = UpdateOptions::new(&t.node, a.vmid, a.journal_dir.clone(), a.record.clone());
+        o.template_storage = a
+            .template_storage
+            .clone()
+            .unwrap_or(t.template_storage.clone());
+        o.scratch_vmids = scratch;
+        o.scratch_pool = Some(t.pool.clone());
+        return Ok((Box::new(t.connect().await?), o));
+    }
+    let Some(path) = &a.harness else {
+        return Err(CtlError::Config("give --target or --harness".into()));
+    };
+    let h = concord_harness::HarnessConfig::load(path).map_err(|e| cfg(&e))?;
     let mut o = UpdateOptions::new(&h.endpoint, a.vmid, a.journal_dir.clone(), a.record.clone());
     o.template_storage = match &a.template_storage {
         Some(s) => s.clone(),
@@ -498,7 +661,39 @@ fn update_options(
     o.template_prefix = h.name_prefix.clone();
     o.scratch_vmids = h.vmid_first..=h.vmid_last;
     o.scratch_pool = Some(h.pool.clone());
-    Ok(o)
+    let api = concord_harness::connect(&h).await.map_err(|e| cfg(&e))?;
+    Ok((Box::new(api), o))
+}
+
+fn adoption_text(node: &str, vmid: u32, a: &update::Adoption, by_digest: bool) -> String {
+    let i = &a.image;
+    let mut l = vec![
+        format!(
+            "{node}/{vmid}: {}",
+            if a.recorded {
+                "recorded"
+            } else {
+                "would record"
+            }
+        ),
+        format!("  reference        {}", i.reference),
+        format!("  platform digest  {}", i.platform_digest),
+        format!("  config digest    {}", i.config_digest),
+    ];
+    if let Some(r) = &a.replaces {
+        l.push(format!(
+            "  replaces         {} ({})",
+            r.platform_digest, r.reference
+        ));
+    }
+    l.extend(a.warnings.iter().map(|w| format!("warning: {w}")));
+    if !a.recorded {
+        if !by_digest {
+            l.push("PVE does not keep the digest a container was created from: this is what the reference resolves to now. If the tag has moved since the guest was created, the record is wrong and the first update compares against the wrong image.".into());
+        }
+        l.push("Run again with --yes to record it.".into());
+    }
+    sanitize_lines(&l)
 }
 
 fn outcome_text(o: &Outcome) -> String {
@@ -528,7 +723,7 @@ fn outcome_text(o: &Outcome) -> String {
             )]
         }
     };
-    sanitize(&lines.join("\n"))
+    sanitize_lines(&lines)
 }
 
 async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
@@ -536,16 +731,13 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
     | OciCommand::Commit { target }
     | OciCommand::Rollback { target }
     | OciCommand::Recover { target }
-    | OciCommand::DiscardParked { target, .. }) = cmd
+    | OciCommand::DiscardParked { target, .. }
+    | OciCommand::Adopt { target, .. }) = cmd
     else {
         return Err(CtlError::Config("not an update command".into()));
     };
-    let h = concord_harness::HarnessConfig::load(&target.harness)
-        .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
-    let mut o = update_options(target, &h)?;
-    let api = concord_harness::connect(&h)
-        .await
-        .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+    let (api, mut o) = update_target(target).await?;
+    let api = api.as_ref();
     let fetch = ReqwestFetch::new().map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
     let resolver = RegistryClient::new(Box::new(fetch));
     let fail = |e: UpdateError| match e.not_supported() {
@@ -576,18 +768,51 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
             o.accept_image_defaults = *accept_image_defaults;
             o.faults.fail_verify = *force_rollback;
             if *dry_run {
-                let plan = update::preflight(&api, &resolver, &o).await.map_err(fail)?;
-                return Ok(sanitize(&plan.summary().join("\n")));
+                let plan = update::preflight(api, &resolver, &o).await.map_err(fail)?;
+                return Ok(sanitize_lines(&plan.summary()));
             }
-            update::run(&api, &resolver, &o).await
+            update::run(api, &resolver, &o).await
+        }
+        OciCommand::Adopt {
+            node,
+            reference,
+            digest,
+            yes,
+            ..
+        } => {
+            if *node != o.node {
+                return Err(CtlError::Config(format!(
+                    "--node {} is not the node the config names ({})",
+                    sanitize(node),
+                    sanitize(&o.node)
+                )));
+            }
+            let mut r: ImageRef = reference
+                .parse()
+                .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?;
+            if let Some(d) = digest {
+                let d: concord_oci::Digest = d
+                    .parse()
+                    .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?;
+                if r.digest.as_ref().is_some_and(|x| *x != d) {
+                    return Err(CtlError::Config(
+                        "the reference carries another digest than --digest".into(),
+                    ));
+                }
+                r.digest = Some(d);
+            }
+            let a = update::adopt(api, &resolver, &o, &r, *yes)
+                .await
+                .map_err(fail)?;
+            return Ok(adoption_text(&o.node, o.vmid, &a, r.digest.is_some()));
         }
         OciCommand::DiscardParked { yes, .. } => {
-            let notes = update::discard_parked(&api, &o, *yes).await.map_err(fail)?;
-            return Ok(sanitize(&notes.join("\n")));
+            let notes = update::discard_parked(api, &o, *yes).await.map_err(fail)?;
+            return Ok(sanitize_lines(&notes));
         }
-        OciCommand::Commit { .. } => update::commit(&api, &resolver, &o).await,
-        OciCommand::Rollback { .. } => update::rollback(&api, &resolver, &o).await,
-        _ => update::recover(&api, &resolver, &o).await,
+        OciCommand::Commit { .. } => update::commit(api, &resolver, &o).await,
+        OciCommand::Rollback { .. } => update::rollback(api, &resolver, &o).await,
+        _ => update::recover(api, &resolver, &o).await,
     }
     .map_err(fail)?;
     Ok(outcome_text(&out))
@@ -599,7 +824,20 @@ async fn oci(cmd: &OciCommand, json: bool) -> Result<String, CtlError> {
         | OciCommand::Commit { .. }
         | OciCommand::Rollback { .. }
         | OciCommand::Recover { .. }
-        | OciCommand::DiscardParked { .. } => update_cmd(cmd).await,
+        | OciCommand::DiscardParked { .. }
+        | OciCommand::Adopt { .. } => update_cmd(cmd).await,
+        OciCommand::Status { record, platform } => {
+            let store = RecordStore::open(record)
+                .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+            let platform: Platform = platform
+                .parse()
+                .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?;
+            let fetch =
+                ReqwestFetch::new().map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
+            let rows =
+                update::status_all(&store, &RegistryClient::new(Box::new(fetch)), &platform).await;
+            Ok(status_text(&rows, json))
+        }
         OciCommand::Resolve {
             reference,
             platform,
@@ -698,6 +936,47 @@ async fn oci(cmd: &OciCommand, json: bool) -> Result<String, CtlError> {
             })
         }
     }
+}
+
+fn status_text(rows: &[update::GuestStatus], json: bool) -> String {
+    let word = |s: &Result<UpdateStatus, String>| match s {
+        Ok(UpdateStatus::NotAdopted) => "not-adopted".to_string(),
+        Ok(UpdateStatus::UpToDate) => "up-to-date".to_string(),
+        Ok(UpdateStatus::Available { to, .. }) => format!("update-available {to}"),
+        Ok(UpdateStatus::DifferentReference) => "different-reference".to_string(),
+        Err(e) => format!("unknown: {e}"),
+    };
+    if json {
+        let v: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "node": r.node,
+                    "vmid": r.vmid,
+                    "reference": r.image.reference,
+                    "platform_digest": r.image.platform_digest.to_string(),
+                    "status": word(&r.status),
+                })
+            })
+            .collect();
+        return escape_json(&format!("{:#}", Value::Array(v)));
+    }
+    if rows.is_empty() {
+        return "no adopted guests".into();
+    }
+    table(
+        &["GUEST", "REFERENCE", "RECORDED", "STATUS"],
+        rows.iter()
+            .map(|r| {
+                vec![
+                    sanitize(&format!("{}/{}", r.node, r.vmid)),
+                    sanitize(&r.image.reference),
+                    r.image.platform_digest.to_string(),
+                    sanitize(&word(&r.status)),
+                ]
+            })
+            .collect(),
+    )
 }
 
 fn read_json(path: &Path) -> Result<Value, CtlError> {
@@ -1106,5 +1385,87 @@ mod tests {
     #[test]
     fn segments_are_encoded() {
         assert_eq!(encode_segment("a/b ../c"), "a%2Fb%20..%2Fc");
+    }
+
+    fn target_file(dir: &Path, extra: &str) -> PathBuf {
+        let secret = dir.join("secret");
+        std::fs::write(&secret, "00000000-0000-4000-8000-000000000000\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let p = dir.join("target.toml");
+        std::fs::write(
+            &p,
+            format!(
+                "node = \"node1\"\napi = \"192.0.2.10:8006\"\nfingerprint = \"00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\"\ntoken_id = \"user1@pve!token-1\"\ntoken_secret_file = \"{}\"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\ntemplate_storage = \"local\"\npool = \"concord-update\"\n{extra}",
+                secret.display()
+            ),
+        )
+        .unwrap();
+        p
+    }
+
+    #[test]
+    fn target_config_is_checked_and_its_secret_kept_private() {
+        let d = tempfile::tempdir().unwrap();
+        let p = target_file(d.path(), "");
+        let t = TargetConfig::load(&p).unwrap();
+        assert_eq!(t.node, "node1");
+        t.token().unwrap();
+        // A wider mode is refused, and so is a full id=secret line.
+        use std::os::unix::fs::PermissionsExt;
+        let secret = d.path().join("secret");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(t.token().is_err());
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&secret, "user1@pve!token-1=x").unwrap();
+        assert!(t.token().is_err());
+        assert!(TargetConfig::load(&target_file(d.path(), "extra = 1\n")).is_err());
+        for (from, to) in [
+            ("9189", "9179"),
+            ("9189", "9300"),
+            ("\"local\"", "\"../x\""),
+            ("192.0.2.10:8006", "192.0.2.10:8006/x"),
+            ("user1@pve!token-1", "user1"),
+        ] {
+            let p = target_file(d.path(), "");
+            let text = std::fs::read_to_string(&p).unwrap().replacen(from, to, 1);
+            std::fs::write(&p, text).unwrap();
+            assert!(TargetConfig::load(&p).is_err(), "{from} -> {to}");
+        }
+    }
+
+    #[test]
+    fn update_takes_exactly_one_of_target_and_harness() {
+        let base = [
+            "concordctl",
+            "oci",
+            "update",
+            "--record",
+            "r",
+            "--journal-dir",
+            "j",
+            "--vmid",
+            "120",
+        ];
+        let with = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
+        assert!(with(&["--target", "t.toml"]).is_ok());
+        assert!(with(&["--harness", "h.toml"]).is_ok());
+        assert!(with(&[]).is_err());
+        assert!(with(&["--target", "t.toml", "--harness", "h.toml"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn update_refuses_a_guest_in_the_scratch_range() {
+        let d = tempfile::tempdir().unwrap();
+        let a = UpdateArgs {
+            target_file: Some(target_file(d.path(), "")),
+            harness: None,
+            record: d.path().join("r.json"),
+            journal_dir: d.path().into(),
+            vmid: 9181,
+            template_storage: None,
+        };
+        let e = update_target(&a).await.err().unwrap();
+        assert!(e.to_string().contains("scratch VMID range"), "{e}");
     }
 }

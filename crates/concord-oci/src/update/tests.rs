@@ -37,6 +37,9 @@ struct State {
     guests: BTreeMap<u32, Guest>,
     gen: u64,
     volumes: BTreeSet<String>,
+    /// volid -> (ctime, size) as the content listing reports them.
+    stamps: BTreeMap<String, (u64, u64)>,
+    clock: u64,
     destroyed: Vec<String>,
     /// volid -> the image config PVE would write (entrypoint, env, lxc).
     templates: BTreeMap<String, Value>,
@@ -161,7 +164,12 @@ impl State {
                         self.volumes
                             .iter()
                             .filter(|v| v.starts_with(&format!("{st}:")) && owned_by(v, vmid))
-                            .map(|v| json!({ "volid": v, "content": "rootdir" }))
+                            .map(|v| match self.stamps.get(v) {
+                                Some((c, z)) => {
+                                    json!({ "volid": v, "content": "rootdir", "ctime": c, "size": z })
+                                }
+                                None => json!({ "volid": v, "content": "rootdir" }),
+                            })
                             .collect(),
                     )
                 }
@@ -201,6 +209,9 @@ impl State {
                 let (st, gib) = rootfs.split_once(':').unwrap();
                 let vol = format!("{st}:vm-{v}-disk-0");
                 self.volumes.insert(vol.clone());
+                self.clock += 1;
+                let bytes = gib.parse::<u64>().unwrap_or(1) << 30;
+                self.stamps.insert(vol.clone(), (self.clock, bytes));
                 let mut conf = Map::new();
                 conf.insert("arch".into(), json!("amd64"));
                 conf.insert("ostype".into(), json!("debian"));
@@ -339,6 +350,10 @@ impl State {
                     .unwrap();
                 self.volumes.remove(&old);
                 self.volumes.insert(new.clone());
+                // An LV keeps its creation time across lvrename.
+                if let Some(st) = self.stamps.remove(&old) {
+                    self.stamps.insert(new.clone(), st);
+                }
                 let tg = self.guests.get_mut(&target).unwrap();
                 tg.conf.insert(key, json!(new));
                 self.gen += 1;
@@ -571,6 +586,9 @@ fn world() -> World {
         },
     );
     st.volumes.extend([OLD_ROOT.to_string(), DATA.to_string()]);
+    st.stamps.insert(OLD_ROOT.into(), (1, 4 << 30));
+    st.stamps.insert(DATA.into(), (2, 1 << 30));
+    st.clock = 10;
     st.templates.insert("bk:vztmpl/old.tar".into(), Value::Null);
     st.pull_image = pve_image(&new);
     st.backups.push(json!({
@@ -645,7 +663,7 @@ async fn update_then_commit() {
     );
     assert_updated(&w, "unused0", OLD_ROOT);
     w.assert_safe(false);
-    assert!(w.s().destroyed.is_empty(), "{:?}", w.s().destroyed);
+    assert!(!w.s().destroyed.iter().any(|v| v == "tank:vm-181-disk-2"));
     let rec = RecordStore::open(&w.opts.record_path).unwrap();
     assert_eq!(
         rec.get(NODE, T).unwrap().platform_digest,
@@ -1133,6 +1151,7 @@ async fn parked_volumes_are_listed_and_freed_only_on_request() {
         image: "x".into(),
         since: 0,
         plan_volids: vec![DATA.into()],
+        stamp: None,
     });
     journal::write_parked(&path, &forged).unwrap();
 
@@ -1151,4 +1170,224 @@ async fn parked_volumes_are_listed_and_freed_only_on_request() {
     w.assert_safe(false);
     // The forged entry stays listed and untouched.
     assert_eq!(journal::read_parked(&path).unwrap().len(), 1);
+}
+
+/// Frees the volume `key` holds by hand, as `pct set --delete` would, then
+/// creates a new disk that PVE names the same, left at the same key.
+fn reuse_name_at(s: &mut State, key: &str) -> String {
+    let vol = s.guests[&T].conf[key].as_str().unwrap().to_string();
+    assert!(s.volumes.contains(&vol));
+    s.stamps.remove(&vol);
+    s.clock += 1000;
+    s.stamps.insert(vol.clone(), (s.clock, 1 << 30));
+    s.gen += 1;
+    vol
+}
+
+#[tokio::test]
+async fn crash_after_the_move_then_name_reused_frees_nothing() {
+    let mut w = world();
+    w.opts.faults.crash_after = Some(Step::Moved);
+    assert!(w.run().await.is_err());
+    let vol = reuse_name_at(&mut w.s(), "unused0");
+    w.opts.faults = Faults::default();
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    let n = notes.join("\n");
+    assert!(n.contains("a different volume under the same name"), "{n}");
+    assert!(n.contains("delete=unused0"), "{n}");
+    assert_eq!(w.t()["unused0"], json!(vol));
+    assert!(!w.s().destroyed.contains(&vol));
+    assert!(!w.s().guests.contains_key(&S));
+}
+
+#[tokio::test]
+async fn move_result_not_journaled_then_key_refilled_frees_nothing() {
+    let mut w = world();
+    w.opts.faults.crash_after = Some(Step::Moving);
+    assert!(w.run().await.is_err());
+    {
+        let mut s = w.s();
+        // The move ran in full and only the journal write after it was lost.
+        let line = s
+            .guests
+            .get_mut(&S)
+            .unwrap()
+            .conf
+            .remove(SCRATCH_MP)
+            .unwrap();
+        let old = volid_of(line.as_str().unwrap()).to_string();
+        let new = "tank:vm-181-disk-2".to_string();
+        s.volumes.remove(&old);
+        s.volumes.insert(new.clone());
+        let st = s.stamps.remove(&old).unwrap();
+        s.stamps.insert(new.clone(), st);
+        s.guests
+            .get_mut(&T)
+            .unwrap()
+            .conf
+            .insert("unused0".into(), json!(new));
+        s.gen += 1;
+        // Then the operator freed it and a later disk took its name and key.
+        reuse_name_at(&mut s, "unused0");
+    }
+    w.opts.faults = Faults::default();
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    let n = notes.join("\n");
+    assert!(n.contains("cannot prove"), "{n}");
+    assert_eq!(w.t()["unused0"], json!("tank:vm-181-disk-2"));
+    assert!(!w.s().destroyed.iter().any(|v| v == "tank:vm-181-disk-2"));
+    w.assert_safe(false);
+}
+
+#[tokio::test]
+async fn parked_volume_replaced_under_its_name_is_not_freed() {
+    let mut w = world();
+    w.opts.faults.fail_verify = true;
+    assert!(matches!(w.run().await, Err(UpdateError::RolledBack { .. })));
+    let vol = reuse_name_at(&mut w.s(), "unused0");
+    w.opts.faults = Faults::default();
+    let done = discard_parked(&w.fake, &w.opts, true).await.unwrap();
+    let n = done.join("\n");
+    assert!(n.contains("a different volume under the same name"), "{n}");
+    assert_eq!(w.t()["unused0"], json!(vol));
+    assert!(!w.s().destroyed.contains(&vol));
+    let path = parked_path(&w.opts.journal_dir, NODE, T);
+    assert_eq!(journal::read_parked(&path).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn parked_volume_without_a_readable_stamp_is_not_freed() {
+    let mut w = world();
+    w.opts.faults.fail_verify = true;
+    assert!(matches!(w.run().await, Err(UpdateError::RolledBack { .. })));
+    w.s().stamps.clear();
+    w.opts.faults = Faults::default();
+    let done = discard_parked(&w.fake, &w.opts, true).await.unwrap();
+    assert!(done.join("\n").contains("left alone"), "{done:?}");
+    let vol = w.t()["unused0"].as_str().unwrap().to_string();
+    assert!(!w.s().destroyed.contains(&vol));
+}
+
+#[tokio::test]
+async fn adopt_by_tag_shows_then_records_only_when_confirmed() {
+    let mut w = world();
+    w.opts.record_path = w._dir.path().join("fresh.json");
+    let r: ImageRef = "docker.io/library/nginx:1.26".parse().unwrap();
+    let a = adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
+    assert!(!a.recorded);
+    assert_eq!(a.image.platform_digest, w.old.platform_digest);
+    assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+    assert!(RecordStore::open(&w.opts.record_path)
+        .unwrap()
+        .get(NODE, T)
+        .is_none());
+
+    let a = adopt(&w.fake, &w.images, &w.opts, &r, true).await.unwrap();
+    assert!(a.recorded && a.replaces.is_none());
+    let store = RecordStore::open(&w.opts.record_path).unwrap();
+    assert_eq!(store.get(NODE, T), Some(&a.image));
+
+    // A second adoption replaces a record, so it asks again, digest or not.
+    let pinned: ImageRef = format!("docker.io/library/nginx:1.26@{}", w.new.platform_digest)
+        .parse()
+        .unwrap();
+    let again = adopt(&w.fake, &w.images, &w.opts, &pinned, false)
+        .await
+        .unwrap();
+    assert!(!again.recorded && again.replaces.is_some());
+    // The new image's entrypoint is the same; nothing to warn about.
+    assert_eq!(again.image.platform_digest, w.new.platform_digest);
+    assert!(w.s().calls.iter().all(|(m, _)| *m == Method::Get));
+}
+
+#[tokio::test]
+async fn adopt_by_digest_records_without_confirmation() {
+    let mut w = world();
+    w.opts.record_path = w._dir.path().join("fresh.json");
+    let r: ImageRef = format!("docker.io/library/nginx:1.26@{}", w.old.platform_digest)
+        .parse()
+        .unwrap();
+    let a = adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
+    assert!(a.recorded);
+    assert_eq!(a.image.reference, "docker.io/library/nginx:1.26");
+    assert_eq!(
+        RecordStore::open(&w.opts.record_path).unwrap().get(NODE, T),
+        Some(&a.image)
+    );
+}
+
+#[tokio::test]
+async fn adopt_refuses_or_warns_on_guests_it_cannot_place() {
+    let mut w = world();
+    w.opts.record_path = w._dir.path().join("fresh.json");
+    let r: ImageRef = "docker.io/library/nginx:1.26".parse().unwrap();
+    w.s()
+        .guests
+        .get_mut(&T)
+        .unwrap()
+        .conf
+        .insert("template".into(), json!(1));
+    assert!(matches!(
+        adopt(&w.fake, &w.images, &w.opts, &r, true).await,
+        Err(UpdateError::Refused(_))
+    ));
+    w.s().guests.get_mut(&T).unwrap().conf.remove("template");
+    w.opts.vmid = 999;
+    assert!(matches!(
+        adopt(&w.fake, &w.images, &w.opts, &r, true).await,
+        Err(UpdateError::Refused(_))
+    ));
+    w.opts.vmid = T;
+    {
+        let mut s = w.s();
+        let c = &mut s.guests.get_mut(&T).unwrap().conf;
+        c.remove("entrypoint");
+        c.remove("lxc");
+    }
+    let a = adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
+    assert!(
+        a.warnings[0].contains("no sign of an OCI image"),
+        "{:?}",
+        a.warnings
+    );
+    w.s()
+        .guests
+        .get_mut(&T)
+        .unwrap()
+        .conf
+        .insert("entrypoint".into(), json!("/other"));
+    let a = adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
+    assert!(
+        a.warnings[0].contains("entrypoint differs"),
+        "{:?}",
+        a.warnings
+    );
+    // Not while an update holds the journal.
+    let mut w = world();
+    w.opts.faults.crash_after = Some(Step::Planned);
+    assert!(w.run().await.is_err());
+    assert!(w.journal());
+    assert!(adopt(&w.fake, &w.images, &w.opts, &r, true).await.is_err());
+}
+
+#[tokio::test]
+async fn status_lists_every_adopted_guest() {
+    let w = world();
+    let mut store = RecordStore::open(&w.opts.record_path).unwrap();
+    let mut behind = DeployedImage::from_resolved(&w.old, "", 0);
+    behind.reference = "docker.io/library/nginx:1.27".into();
+    store.put("node2", 300, behind).unwrap();
+    let mut gone = DeployedImage::from_resolved(&w.old, "", 0);
+    gone.reference = "docker.io/library/nginx:9".into();
+    store.put("node2", 301, gone).unwrap();
+    let rows = status_all(&store, &w.images, &Platform::linux_amd64()).await;
+    let by = |v: u32| rows.iter().find(|r| r.vmid == v).unwrap().status.clone();
+    assert_eq!(by(T), Ok(UpdateStatus::UpToDate));
+    assert!(matches!(by(300), Ok(UpdateStatus::Available { .. })));
+    assert!(by(301).is_err());
+    assert_eq!(rows.len(), 3);
 }

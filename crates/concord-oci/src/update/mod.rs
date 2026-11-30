@@ -31,7 +31,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use concord_pve::{api_path, wait_for_task, Method, PveApi, PveError};
 use serde_json::Value;
 
-use journal::{lock_guest, new_journal_version, read_parked, write_parked, JournalFile};
+use journal::{
+    lock_guest, new_journal_version, read_parked, write_parked, JournalFile, VolumeStamp,
+};
 
 use crate::layout::{ConfigSource, EnvVisibility, Layout, MountSlot, MountSource};
 use crate::pull::{node_platform, pull_template_named, template_name, PullError, PullOptions};
@@ -154,6 +156,10 @@ pub enum UpdateError {
     RollbackFailed { cause: String, state: String },
     #[error("stopped deliberately after step {0:?}; the journal is kept")]
     Crashed(Step),
+    /// A removal Concord cannot prove is of its own volume; reported, and
+    /// the volume left alone.
+    #[error("not proven to be Concord's: {0}")]
+    Unproven(String),
     #[error("{0}")]
     State(String),
 }
@@ -290,6 +296,24 @@ fn owned_by(volid: &str, vmid: u32) -> bool {
     ["vm-", "subvol-"]
         .iter()
         .any(|p| leaf.starts_with(&format!("{p}{vmid}-")))
+}
+
+/// Why `now` does not prove the volume is the one stamped as `want`, if it
+/// does not. A volume Concord cannot prove it created is never removed.
+fn unproven(volid: &str, want: Option<&VolumeStamp>, now: Option<&VolumeStamp>) -> Option<String> {
+    match (want, now) {
+        (Some(w), Some(n)) if w == n => None,
+        (None, _) => Some(format!(
+            "no storage stamp was recorded for {volid} (its storage reports no creation time, or the listing failed)"
+        )),
+        (Some(_), None) => Some(format!(
+            "the storage no longer lists {volid} with a creation time"
+        )),
+        (Some(w), Some(n)) => Some(format!(
+            "{volid} now has ctime {} and size {:?}, not the recorded {} and {:?}: a different volume under the same name",
+            n.ctime, n.size, w.ctime, w.size
+        )),
+    }
 }
 
 /// Whether PVE can rename (reassign) this volume, from `volume_has_feature`
@@ -473,6 +497,27 @@ impl Pve<'_> {
         Ok(list
             .as_array()
             .is_some_and(|a| a.iter().any(|e| e["volid"].as_str() == Some(volid))))
+    }
+
+    /// The storage's stamp for `volid`, owned by `vmid`; None when the
+    /// listing fails, leaves it out or gives no ctime.
+    async fn stamp(&self, vmid: u32, volid: &str) -> Option<VolumeStamp> {
+        let (storage, _) = volid.split_once(':')?;
+        let listed = self
+            .get(
+                &["storage", storage, "content"],
+                &[("vmid", vmid.to_string())],
+            )
+            .await
+            .ok()?;
+        let e = listed
+            .as_array()?
+            .iter()
+            .find(|e| e["volid"].as_str() == Some(volid))?;
+        Some(VolumeStamp {
+            ctime: e["ctime"].as_u64()?,
+            size: e["size"].as_u64(),
+        })
     }
 }
 
@@ -796,6 +841,7 @@ pub async fn preflight(
             park_key,
             new_volid: None,
             new_rootfs: None,
+            new_stamp: None,
             step: Step::Planned,
             error: None,
         },
@@ -1008,7 +1054,8 @@ impl Ctx<'_> {
             )]));
         }
         self.save(Step::Moving)?;
-        self.p
+        let sent = self
+            .p
             .guest_post(
                 s,
                 &["move_volume"],
@@ -1020,19 +1067,38 @@ impl Ctx<'_> {
                     ("target-digest", text(&t_cfg, "digest").unwrap_or_default()),
                 ],
             )
-            .await?;
+            .await;
+        // Read back whether or not the answer came: when PVE moved the volume
+        // and only the answer was lost, this read, seconds after the move, is
+        // the proof undo needs. A crash before it leaves undo without one.
         let t_cfg = self.p.config(self.j.vmid).await?;
-        let new_volid = text(&t_cfg, &self.j.park_key)
+        let got = text(&t_cfg, &self.j.park_key)
             .map(|l| volid_of(&l).to_string())
-            .filter(|v| owned_by(v, self.j.vmid) && !self.protected(v))
-            .ok_or_else(|| state("after the move the guest does not hold the new volume"))?;
+            .filter(|v| owned_by(v, self.j.vmid) && !self.protected(v));
+        let done = match &sent {
+            Ok(()) => true,
+            Err(_) => {
+                let sc = self.p.config(s).await.ok();
+                t_cfg.get("lock").is_none()
+                    && sc.is_some_and(|c| c.get("lock").is_none() && c.get(SCRATCH_MP).is_none())
+            }
+        };
+        if let (Some(v), true) = (&got, done) {
+            self.j.new_stamp = self.p.stamp(self.j.vmid, v).await;
+            self.j.new_volid = Some(v.clone());
+            self.save(Step::Moving)?;
+        }
+        sent?;
+        let new_volid =
+            got.ok_or_else(|| state("after the move the guest does not hold the new volume"))?;
         let size = self
             .j
             .new_size
             .clone()
             .ok_or_else(|| state("the new volume has no size"))?;
         self.j.new_rootfs = Some(rootfs_line(&self.j.old_rootfs, &new_volid, &size));
-        self.j.new_volid = Some(new_volid);
+        // Nothing writes the volume until the swap, so the stamp stays valid
+        // for undo; a rollback stamps it again once the guest is off it.
         self.save(Step::Moved)?;
 
         self.delete_scratch().await?;
@@ -1095,14 +1161,23 @@ impl Ctx<'_> {
         if !self.p.template_present(&self.j.template_storage, v).await? {
             return Ok(None);
         }
-        self.p
+        // A leftover template is only a file. The update token is not given
+        // Datastore.Allocate (it would also let it delete any volume on the
+        // storage), so a refusal here is expected and only reported.
+        match self
+            .p
             .send(
                 Method::Delete,
                 &["storage", &self.j.template_storage, "content", v],
                 &[],
             )
-            .await?;
-        Ok(Some(format!("template {v} deleted")))
+            .await
+        {
+            Ok(()) => Ok(Some(format!("template {v} deleted"))),
+            Err(e) => Ok(Some(format!(
+                "template {v} left in place ({e}); remove it on the node with `pvesm free {v}`"
+            ))),
+        }
     }
 
     /// Reverts a swap PVE holds as pending; true if there was one.
@@ -1137,7 +1212,8 @@ impl Ctx<'_> {
 
     /// The only way an update removes a volume of the guest (commit's freeing
     /// of the old root aside): `key` must be unused, hold exactly `volid`,
-    /// and `volid` must be one the update itself created.
+    /// and `volid` must be one the update itself created, shown by the
+    /// storage stamp journaled right after the move.
     async fn drop_unused(&self, cfg: &Value, key: &str, volid: &str) -> Result<(), UpdateError> {
         let held = text(cfg, key).map(|l| volid_of(&l).to_string());
         if !key.starts_with("unused")
@@ -1148,6 +1224,10 @@ impl Ctx<'_> {
             return Err(state(format!(
                 "refusing to remove {key} ({held:?}): not a volume this update created"
             )));
+        }
+        let now = self.p.stamp(self.j.vmid, volid).await;
+        if let Some(why) = unproven(volid, self.j.new_stamp.as_ref(), now.as_ref()) {
+            return Err(UpdateError::Unproven(why));
         }
         let digest = text(cfg, "digest").unwrap_or_default();
         self.p
@@ -1254,20 +1334,31 @@ impl Ctx<'_> {
             };
             let key = self.j.park_key.clone();
             let held = text(&cfg, &key).map(|l| volid_of(&l).to_string());
-            let moved = match (&self.j.new_volid, scratch_holds_mp) {
-                // Read back from the guest's config right after the move.
-                (Some(n), _) => Some(n.clone()),
-                (None, Some(false)) => held.clone(),
-                // The scratch still holds it, or is gone and cannot tell.
-                (None, _) => None,
+            // Only a volid read back from the guest right after the move, with
+            // its storage stamp, is proof. A scratch without mp200 shows a
+            // move happened, not that what the key holds now came from it.
+            let probably = self.j.new_volid.is_none() && scratch_holds_mp == Some(false);
+            let manual = |v: &str, why: String| {
+                format!(
+                    "{key} holds {v}, which Concord cannot prove this update created ({why}); left alone. If it is the new volume, free it with PUT /nodes/{}/lxc/{}/config delete={key}",
+                    self.j.node, self.j.vmid
+                )
             };
-            match (&held, moved) {
-                (Some(v), Some(m)) if *v == m && !self.protected(v) => {
-                    self.drop_unused(&cfg, &key, v).await?;
-                    notes.push(format!("new volume {v} removed from {key}"));
+            match (&held, &self.j.new_volid) {
+                (Some(v), Some(m)) if v == m && !self.protected(v) => {
+                    match self.drop_unused(&cfg, &key, v).await {
+                        Ok(()) => notes.push(format!("new volume {v} removed from {key}")),
+                        Err(UpdateError::Unproven(why)) => notes.push(manual(v, why)),
+                        Err(e) => return Err(e),
+                    }
                 }
-                (Some(v), _) if !self.protected(v) => notes.push(format!(
-                    "{key} holds {v}, which Concord cannot show it created; left alone"
+                (Some(v), _) if !self.protected(v) => notes.push(manual(
+                    v,
+                    if probably {
+                        "the move ran but its result was not journaled".into()
+                    } else {
+                        "it is not the volume the move gave".into()
+                    },
                 )),
                 _ => {}
             }
@@ -1540,6 +1631,9 @@ impl Ctx<'_> {
                     .iter()
                     .map(|(_, l)| volid_of(l).to_string())
                     .collect(),
+                // Stamped now, with the guest back on its old root: on dir
+                // storage the soak's writes moved the file's ctime.
+                stamp: self.p.stamp(self.j.vmid, n).await,
             });
             write_parked(&path, &list)?;
         }
@@ -1781,7 +1875,14 @@ pub async fn discard_parked(
                 && k.starts_with("unused")
                 && text(&cfg, k).as_deref() == Some(e.volid.as_str()) =>
             {
-                if confirm {
+                let now = p.stamp(o.vmid, &e.volid).await;
+                if let Some(why) = unproven(&e.volid, e.stamp.as_ref(), now.as_ref()) {
+                    notes.push(format!(
+                        "{} ({k}) left alone: {why}. If it is the parked volume, free it with PUT /nodes/{}/lxc/{}/config delete={k}",
+                        e.volid, o.node, o.vmid
+                    ));
+                    keep.push(e);
+                } else if confirm {
                     let digest = text(&cfg, "digest").unwrap_or_default();
                     p.put(o.vmid, &[("delete", k.clone()), ("digest", digest)])
                         .await?;
@@ -1805,4 +1906,130 @@ pub async fn discard_parked(
         notes.push("run again with --yes to free them".into());
     }
     Ok(notes)
+}
+
+/// What `adopt` records, or would record without confirmation.
+#[derive(Clone, Debug)]
+pub struct Adoption {
+    pub image: DeployedImage,
+    /// Doubts about the guest or the image, shown before anything is written.
+    pub warnings: Vec<String>,
+    /// The record this replaces, if the guest had one.
+    pub replaces: Option<DeployedImage>,
+    pub recorded: bool,
+}
+
+/// Records which image a guest runs now, so updates have something to
+/// compare against. PVE does not keep the digest a container was created
+/// from, so without one given this records what the reference resolves to
+/// today and needs `confirm`: if the tag moved since the guest was created,
+/// the record is wrong and the first update compares against the wrong image.
+pub async fn adopt(
+    api: &dyn PveApi,
+    resolver: &dyn ImageResolver,
+    o: &UpdateOptions,
+    reference: &ImageRef,
+    confirm: bool,
+) -> Result<Adoption, UpdateError> {
+    let jpath = o.journal_path();
+    let _lock = lock_guest(&jpath)?;
+    if jpath.exists() {
+        return Err(state(
+            "an update of this guest is in progress; finish it first",
+        ));
+    }
+    let p = pve(api, o);
+    let cfg = match p.config(o.vmid).await {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(UpdateError::Refused(vec![format!(
+                "guest {} is not a container on node {} ({e})",
+                o.vmid, o.node
+            )]))
+        }
+    };
+    if text(&cfg, "template").as_deref() == Some("1") {
+        return Err(UpdateError::Refused(vec!["the guest is a template".into()]));
+    }
+    let mut warnings = Vec::new();
+    // PVE writes entrypoint (application images) or lxc.init.* lines (a
+    // User or WorkingDir) for a container made from an OCI image; a system
+    // image with neither leaves nothing to tell it by.
+    let has_ep = text(&cfg, "entrypoint").is_some();
+    let has_init = !lxc_lines(&cfg, &["lxc.init.uid", "lxc.init.gid", "lxc.init.cwd"]).is_empty();
+    if !has_ep && !has_init {
+        warnings.push(
+            "the config shows no sign of an OCI image (no entrypoint, no lxc.init lines); adopt it only if it was created from this image".into(),
+        );
+    }
+    let platform = node_platform(api, &o.node).await?;
+    let resolved = resolver
+        .resolve(reference, &platform)
+        .await
+        .map_err(PullError::from)?;
+    if has_ep && merge::render_entrypoint(&resolved.config) != text(&cfg, "entrypoint") {
+        warnings.push(
+            "the guest's entrypoint differs from what this image gives; it may run another image, or the entrypoint was changed by hand".into(),
+        );
+    }
+    let mut store = RecordStore::open(&o.record_path)?;
+    let replaces = store.get(&o.node, o.vmid).cloned();
+    let image = DeployedImage::from_resolved(&resolved, "", now_secs());
+    // A digest names exactly one image; a tag only says what it means now.
+    let needs_confirm = reference.digest.is_none() || replaces.is_some();
+    if needs_confirm && !confirm {
+        return Ok(Adoption {
+            image,
+            warnings,
+            replaces,
+            recorded: false,
+        });
+    }
+    store.put(&o.node, o.vmid, image.clone())?;
+    let back = RecordStore::open(&o.record_path)?;
+    if back.get(&o.node, o.vmid) != Some(&image) {
+        return Err(state("the record did not read back as written"));
+    }
+    Ok(Adoption {
+        image,
+        warnings,
+        replaces,
+        recorded: true,
+    })
+}
+
+/// One recorded guest and whether its reference has moved on.
+#[derive(Clone, Debug)]
+pub struct GuestStatus {
+    pub node: String,
+    pub vmid: u32,
+    pub image: DeployedImage,
+    /// The registry's answer, or why there is none.
+    pub status: Result<UpdateStatus, String>,
+}
+
+/// Every adopted guest, compared with what its reference resolves to now.
+/// Reads the record and the registry only.
+pub async fn status_all(
+    store: &RecordStore,
+    resolver: &dyn ImageResolver,
+    platform: &crate::reference::Platform,
+) -> Vec<GuestStatus> {
+    let mut out = Vec::new();
+    for (node, vmid, image) in store.entries() {
+        let status = match image.reference.parse::<ImageRef>() {
+            Err(e) => Err(e.to_string()),
+            Ok(r) => match resolver.resolve(&r, platform).await {
+                Ok(res) => Ok(update_available(Some(image), &res)),
+                Err(e) => Err(e.to_string()),
+            },
+        };
+        out.push(GuestStatus {
+            node,
+            vmid,
+            image: image.clone(),
+            status,
+        });
+    }
+    out
 }

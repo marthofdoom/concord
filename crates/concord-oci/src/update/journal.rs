@@ -90,6 +90,11 @@ pub struct Journal {
     pub park_key: String,
     pub new_volid: Option<String>,
     pub new_rootfs: Option<String>,
+    /// What the storage reported for `new_volid` right after the move. A
+    /// removal needs the volume to still match it: the name alone could be
+    /// one PVE reused for a disk created later.
+    #[serde(default)]
+    pub new_stamp: Option<VolumeStamp>,
     pub step: Step,
     /// What went wrong last, in words.
     pub error: Option<String>,
@@ -261,6 +266,21 @@ pub struct Parked {
     /// The volumes the guest had when that update was planned; never freed
     /// as parked, whatever the list says.
     pub plan_volids: Vec<String>,
+    /// What the storage reported for the volume when it was parked; see
+    /// [`VolumeStamp`]. Missing means it cannot be freed by Concord.
+    #[serde(default)]
+    pub stamp: Option<VolumeStamp>,
+}
+
+/// The storage's own record of a volume (content listing `ctime` and
+/// `size`). PVE picks free names, so a hand-deleted volume's name comes back
+/// on the next disk it creates; that disk has a later ctime. Dir and btrfs
+/// report the file's ctime and LVM the LV's creation time; ZFS and RBD
+/// report none, and their volumes are then never removed by Concord.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeStamp {
+    pub ctime: u64,
+    pub size: Option<u64>,
 }
 
 pub fn parked_path(dir: &Path, node: &str, vmid: u32) -> PathBuf {

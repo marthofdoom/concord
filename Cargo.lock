@@ -429,6 +429,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "url",
  "zeroize",
 ]
