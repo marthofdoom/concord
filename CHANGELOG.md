@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Host agent: a configuration bind on bcachefs, under a directory with
+  bcachefs options (compression and the like), could not be restored: the
+  restored copy reported the inherited options as `bcachefs_effective.*`
+  xattrs, which the snapshot did not have, and the rollback stopped with "the
+  restored copy of mpN does not match the snapshot". The same xattrs made `cp`
+  fail to snapshot such a bind into a store on another filesystem. The agent
+  now copies xattrs itself, leaves out the synthesized `bcachefs_effective.*`
+  when copying and comparing (including in manifests stored by 0.2.x), and
+  removes what a restored entry inherits that the snapshot lacks, such as a
+  parent's default ACL. A mismatch now names the first entry that differs.
+- An update stuck at `rollback-failed` resumes with `concordctl oci recover`
+  (or `oci rollback`) once the agent is upgraded; a guest started again in
+  the meantime is shut down for the restore, as before.
+
 ## 0.2.2 (2026-11-30)
 
 Every OCI update now takes its own protected backup, `deploy.sh --enroll` sets

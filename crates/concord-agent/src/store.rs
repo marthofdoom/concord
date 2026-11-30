@@ -630,15 +630,15 @@ impl Store {
             let copy = self.snap_dir(vmid, id).join(format!("mp{index}"));
             let want = self.stored_manifest(vmid, id, index)?;
             fsops::copy_tree(&self.cp, &copy, &tmp).map_err(Internal)?;
-            match fsops::manifest(&tmp) {
-                Ok(got) if got == want => {}
-                other => {
-                    let _ = fs::remove_dir_all(&tmp);
-                    return Err(Internal(format!(
-                        "the restored copy of mp{index} does not match the snapshot ({})",
-                        other.err().unwrap_or_else(|| "content differs".into())
-                    )));
-                }
+            let differs = match fsops::manifest(&tmp) {
+                Ok(got) => want.difference(&got),
+                Err(e) => Some(e),
+            };
+            if let Some(why) = differs {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(Internal(format!(
+                    "the restored copy of mp{index} does not match the snapshot ({why})"
+                )));
             }
             fsops::exchange(&tmp, &src)
                 .map_err(|e| Internal(format!("exchanging {}: {e}", src.display())))?;

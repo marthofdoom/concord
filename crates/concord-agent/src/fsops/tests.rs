@@ -854,3 +854,220 @@ fn delete_sees_a_replaced_copy_reached_with_a_slash() {
     s.delete(181, "upd-1").unwrap();
     assert!(!kept.exists());
 }
+
+fn entry(path: &str, xattrs: &[(&str, &str)]) -> Entry {
+    Entry {
+        path: hex(path.as_bytes()),
+        kind: 'f',
+        mode: 0o640,
+        uid: 0,
+        gid: 0,
+        size: 2,
+        mtime: Some((1, 0)),
+        target: None,
+        rdev: None,
+        xattrs: xattrs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        sha256: Some("00".into()),
+        link: None,
+    }
+}
+
+fn one(xattrs: &[(&str, &str)]) -> Manifest {
+    Manifest {
+        entries: vec![entry("a.conf", xattrs)],
+    }
+}
+
+/// bcachefs reports `bcachefs_effective.*` on whatever was created under a
+/// directory with options, so a copy made there gains them and one made
+/// elsewhere loses them; stored xattrs, its own `bcachefs.*` included,
+/// still have to match.
+#[test]
+fn synthesized_xattrs_never_count_and_stored_ones_always_do() {
+    let snap = one(&[("user.k", "11")]);
+    let gained = one(&[
+        ("bcachefs_effective.background_compression", "aa"),
+        ("bcachefs_effective.compression", "bb"),
+        ("user.k", "11"),
+    ]);
+    assert_eq!(snap.difference(&gained), None);
+    assert_eq!(gained.difference(&snap), None, "lost the other way");
+    for wrong in [
+        one(&[("user.k", "12")]),
+        one(&[]),
+        one(&[("user.k", "11"), ("user.other", "11")]),
+        one(&[("bcachefs.compression", "bb"), ("user.k", "11")]),
+        one(&[("bcachefs_effective.compression", "bb"), ("user.k", "12")]),
+    ] {
+        let d = snap.difference(&wrong);
+        assert!(
+            d.as_deref().is_some_and(|d| d.contains("became")),
+            "{wrong:?}: {d:?}"
+        );
+    }
+    let mut more = gained.clone();
+    more.entries.push(entry("b.conf", &[]));
+    assert_eq!(
+        snap.difference(&more).as_deref(),
+        Some("1 entries became 2")
+    );
+}
+
+/// Rewrites the stored manifest of mp0 as `edit` says.
+fn edit_stored(store: &Path, edit: impl Fn(&mut Entry)) {
+    let p = store.join("snapshots/181/upd-1/mp0.manifest.json");
+    let mut m: Manifest = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    m.entries.iter_mut().for_each(edit);
+    fs::write(&p, serde_json::to_vec(&m).unwrap()).unwrap();
+}
+
+/// A 0.2.x snapshot taken on bcachefs into a bcachefs store recorded the
+/// synthesized names: restoring it anywhere must still verify, and a real
+/// xattr difference must still be refused.
+#[test]
+fn a_stored_manifest_with_synthesized_xattrs_still_restores() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, bind, _, req) = one_bind(&base);
+    let s = store_with(&host, &base.join("store"));
+    s.snapshot(181, &req).unwrap();
+    let before = manifest(&bind).unwrap();
+    fs::write(bind.join("a.conf"), "v2").unwrap();
+    edit_stored(&base.join("store"), |e| {
+        e.xattrs
+            .push(("bcachefs_effective.compression".into(), "ab".into()));
+        e.xattrs.sort();
+    });
+    s.restore(181, "upd-1").unwrap();
+    assert_eq!(manifest(&bind).unwrap(), before);
+
+    fs::write(bind.join("a.conf"), "v3").unwrap();
+    edit_stored(&base.join("store"), |e| {
+        e.xattrs.push(("user.lost".into(), "ab".into()));
+        e.xattrs.sort();
+    });
+    let e = s.restore(181, "upd-1").unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Internal(m) if m.contains("does not match") && m.contains("user.lost")),
+        "{e:?}"
+    );
+    assert_eq!(fs::read_to_string(bind.join("a.conf")).unwrap(), "v3");
+    let tmp = sibling(&bind, "restore", "upd-1").unwrap();
+    assert!(!tmp.exists(), "the refused copy is not left behind");
+}
+
+/// A POSIX default ACL on `dir`: inherited by whatever is created in it.
+fn default_acl(dir: &Path) -> bool {
+    // Version 2; USER_OBJ rwx, USER 65534 rwx, GROUP_OBJ rwx, MASK rwx,
+    // OTHER r-x; each tag, perm, id little-endian.
+    let mut v = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1u16, 7u16, u32::MAX),
+        (2, 7, 65534),
+        (4, 7, u32::MAX),
+        (0x10, 7, u32::MAX),
+        (0x20, 5, u32::MAX),
+    ] {
+        v.extend(tag.to_le_bytes());
+        v.extend(perm.to_le_bytes());
+        v.extend(id.to_le_bytes());
+    }
+    let c = cstr(dir).unwrap();
+    let n = CString::new("system.posix_acl_default").unwrap();
+    // SAFETY: valid path, name and value buffers.
+    unsafe { libc::setxattr(c.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) == 0 }
+}
+
+/// A restore is built beside the bind, so it inherits the parent's default
+/// ACL; `cp --preserve=mode` does not remove it, the copy must.
+#[test]
+fn a_copy_does_not_keep_what_its_new_parent_passes_down() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("conf");
+    let xattr = odd_tree(&src);
+    let parent = t.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    if !default_acl(&parent) {
+        eprintln!("no POSIX ACLs on this filesystem; skipped");
+        return;
+    }
+    let dst = parent.join("copy");
+    let m = copy_verified(Path::new(CP), &src, &dst).unwrap();
+    assert!(m.entries.iter().all(|e| e
+        .xattrs
+        .iter()
+        .all(|(n, _)| !n.starts_with("system.posix_acl"))));
+    let a = m.entries.iter().find(|e| e.path == hex(b"a.conf")).unwrap();
+    assert_eq!(a.xattrs.len(), usize::from(xattr), "{a:?}");
+}
+
+/// On a real bcachefs directory named by CONCORD_BCACHEFS_DIR (with inode
+/// options set on it or above it, so new entries report
+/// `bcachefs_effective.*`): a bind there is snapshotted into a store on
+/// another filesystem and restored, and a tree with an explicit
+/// `bcachefs.*` option is refused by that store rather than copied without
+/// it. Skipped without the variable.
+#[test]
+fn a_bind_on_bcachefs_snapshots_and_restores_through_another_filesystem() {
+    let Some(dir) = std::env::var_os("CONCORD_BCACHEFS_DIR") else {
+        eprintln!("CONCORD_BCACHEFS_DIR not set; skipped");
+        return;
+    };
+    let on = tempfile::tempdir_in(dir).unwrap();
+    let on = fs::canonicalize(on.path()).unwrap();
+    let off = tempfile::tempdir().unwrap();
+    let off = fs::canonicalize(off.path()).unwrap();
+    let (host, bind, _, req) = one_bind(&on);
+    let raw = |p: &Path| {
+        let c = cstr(p).unwrap();
+        xattr_names(&c).unwrap()
+    };
+    assert!(
+        raw(&bind.join("a.conf"))
+            .iter()
+            .any(|n| n.starts_with(b"bcachefs_effective.")),
+        "CONCORD_BCACHEFS_DIR has no inode options to inherit"
+    );
+    let c = cstr(&bind.join("a.conf")).unwrap();
+    let (n, v) = (CString::new("user.concord").unwrap(), b"kept");
+    // SAFETY: valid name and value buffers.
+    assert_eq!(
+        unsafe { libc::setxattr(c.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) },
+        0
+    );
+    let s = store_with(&host, &off.join("store"));
+    s.snapshot(181, &req).unwrap();
+    let before = manifest(&bind).unwrap();
+    fs::write(bind.join("a.conf"), "v2").unwrap();
+    s.restore(181, "upd-1").unwrap();
+    assert_eq!(manifest(&bind).unwrap(), before);
+    assert!(raw(&bind.join("a.conf"))
+        .iter()
+        .any(|n| n.starts_with(b"bcachefs_effective.")));
+    s.delete(181, "upd-1").unwrap();
+
+    // An option set on the entry itself is its own state: kept on bcachefs,
+    // and a store without the namespace refuses the copy.
+    let c = cstr(&bind.join("sub")).unwrap();
+    let (n, v) = (CString::new("bcachefs.compression").unwrap(), b"none");
+    // SAFETY: valid name and value buffers.
+    assert_eq!(
+        unsafe { libc::setxattr(c.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    let m = copy_verified(Path::new(CP), &bind, &on.join("copy")).unwrap();
+    assert!(m
+        .entries
+        .iter()
+        .any(|e| e.xattrs.iter().any(|(n, _)| n == "bcachefs.compression")));
+    let e = s.snapshot(181, &req).unwrap_err();
+    assert!(
+        matches!(&e, AgentError::Internal(m) if m.contains("bcachefs.compression cannot be kept")),
+        "{e:?}"
+    );
+}

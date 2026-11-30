@@ -107,14 +107,23 @@ because host paths cannot be read through the API. Its shape:
   store, a tree with another filesystem mounted inside, a running guest (asked of
   `pct status`, before and after the copy), and a store without room for a full
   copy plus a margin (1 GiB by default).
-- The copy is GNU `cp -dR --preserve=mode,ownership,timestamps,links,xattr
+- The copy is GNU `cp -dR --preserve=mode,ownership,timestamps,links
   --sparse=auto --reflink=auto`: on every PVE host, it keeps hardlinks, holes,
-  symlinks as symlinks, POSIX ACLs and xattrs, and reflinks where it can. The
-  attributes are named, not `-a`, because `--preserve=all` does not fail when an
-  xattr is lost. Then both trees are walked into a manifest (type, mode
-  including setuid/sticky, owner, size, file mtime, link target, device number,
-  every xattr, hardlink groups, SHA-256 of every file) and must be equal; the
-  manifest is stored with the copy.
+  symlinks as symlinks, POSIX ACLs, and reflinks where it can. The attributes
+  are named, not `-a`, because `--preserve=all` does not fail when one is lost.
+  The agent then sets every other stored xattr itself, and removes any the new
+  entry inherited that the source lacks (a parent's default ACL). Xattrs a
+  filesystem synthesizes rather than stores are not copied or compared: today
+  that is bcachefs's `bcachefs_effective.*`, the options an inode inherits,
+  which bcachefs lists on whatever is created under a directory with options
+  and which `cp --preserve=xattr` failed to set on any other filesystem.
+  bcachefs's `bcachefs.*` (options set on that inode itself) are compared: only
+  an explicit set adds them, never creation, so a tree that has them can be
+  copied only to a bcachefs store. Then both trees are walked into a manifest
+  (type, mode including setuid/sticky, owner, size, file mtime, link target,
+  device number, every stored xattr, hardlink groups, SHA-256 of every file)
+  and must be equal; the manifest is stored with the copy, and synthesized
+  names in a manifest stored by 0.2.x are ignored when it is compared.
 - A restore copies the snapshot to a sibling of the bind on its own filesystem,
   checks it against the stored manifest, and swaps it in with one
   `renameat2(RENAME_EXCHANGE)`, so the bind path never stops existing. What it

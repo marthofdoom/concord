@@ -1,15 +1,18 @@
 //! The file work: which host paths may be touched, copying a tree with all
 //! its metadata, proving the copy, and putting one back.
 //!
-//! The copy is GNU `cp -dR --preserve=mode,ownership,timestamps,links,xattr`
+//! The copy is GNU `cp -dR --preserve=mode,ownership,timestamps,links`
 //! (coreutils 9 on PVE 9). Every PVE host has it, it copies hardlinks as
 //! hardlinks within the tree, keeps holes (`--sparse=auto`), copies symlinks
-//! as symlinks without following them, carries POSIX ACLs with `mode` and
-//! other xattrs with `xattr`, and reflinks where the filesystem can. The
-//! attributes are named rather than `-a`'s `--preserve=all`, because `all`
-//! does not fail when an xattr cannot be kept. Whatever `cp` does is then
-//! checked independently: both trees are walked into a manifest and must be
-//! equal, so a silent loss is a refusal, not a corrupt restore point.
+//! as symlinks without following them, carries POSIX ACLs with `mode`, and
+//! reflinks where the filesystem can. The attributes are named rather than
+//! `-a`'s `--preserve=all`, because `all` does not fail when one cannot be
+//! kept. The other xattrs are copied by the agent itself, because `cp
+//! --preserve=xattr` also copies ones a filesystem only reports (see
+//! `synthesized`), and fails on a target that has no such namespace. What
+//! the copy did is then checked independently: both trees are walked into a
+//! manifest and must be equal, so a silent loss is a refusal, not a corrupt
+//! restore point.
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
@@ -142,6 +145,32 @@ impl Manifest {
             .sum()
     }
 
+    /// How `copy` differs from this tree, synthesized xattrs aside on
+    /// either side: a manifest stored by 0.2.x may still list them, and
+    /// must still verify. `None` when it is a faithful copy.
+    pub fn difference(&self, copy: &Manifest) -> Option<String> {
+        fn stored(e: &Entry) -> Entry {
+            let mut e = e.clone();
+            e.xattrs.retain(|(n, _)| !synthesized(n.as_bytes()));
+            e
+        }
+        let diff = self
+            .entries
+            .iter()
+            .zip(&copy.entries)
+            .map(|(a, b)| (stored(a), stored(b)))
+            .find(|(a, b)| a != b);
+        match diff {
+            Some((a, b)) => Some(format!("{a:?} became {b:?}")),
+            None if self.entries.len() != copy.entries.len() => Some(format!(
+                "{} entries became {}",
+                self.entries.len(),
+                copy.entries.len()
+            )),
+            None => None,
+        }
+    }
+
     pub fn digest(&self) -> String {
         let json = serde_json::to_vec(self).unwrap_or_default();
         hex(&Sha256::digest(json))
@@ -152,9 +181,53 @@ fn cstr(p: &Path) -> io::Result<CString> {
     CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::other("NUL in path"))
 }
 
-/// Every xattr of `p`, not following a symlink, in name order.
-fn xattrs(p: &Path) -> io::Result<Vec<(String, String)>> {
-    let c = cstr(p)?;
+/// Xattr names a filesystem reports for an entry without storing them on
+/// it, so no copy can carry them and a restored tree may gain or lose them
+/// by where it is created. They are left out of copies and manifests.
+//
+// bcachefs (checked against its 1.39.7 source, fs/xattr.c and fs/inode.c):
+// `bcachefs_effective.<opt>` is listed for every inode option whose value is
+// non-zero, and a new inode copies every option value from its parent
+// (`bch2_inode_init_late`), so anything created under a directory with
+// options gains them; setting one is a no-op ("xattrs in the
+// bcachefs_effective namespace are inherited"). `bcachefs.<opt>` is listed
+// only when the option's bit in `bi_fields_set` is on, which only an
+// explicit set turns on (the xattr, casefold or project-id calls); creation
+// and rename (`bch2_reinherit_attrs`) copy values, never that bit. So
+// `bcachefs.` is per-inode state a copy must keep, and it stays compared: a
+// tree that has it can only be copied to bcachefs, and anywhere else the
+// copy fails loudly. 1.39.7 has no `bcachefs_reflink.` handler.
+//
+// Inherited but stored, so still compared: POSIX ACLs from a parent's
+// default ACL are real permissions, and `copy_xattrs` removes those the
+// source lacks. `security.selinux`, applied on create where SELinux runs,
+// is a real label too; PVE hosts do not set it.
+fn synthesized(name: &[u8]) -> bool {
+    name.starts_with(b"bcachefs_effective.")
+}
+
+/// Names the xattr pass of `copy_tree` leaves alone: what libattr's shipped
+/// `/etc/xattr.conf` lists, which `cp --preserve=xattr` skipped too. The
+/// ACLs among them travel with `--preserve=mode`; the rest are never copied,
+/// so a tree that has them fails its manifest check, as it did before.
+fn left_to_cp(name: &[u8]) -> bool {
+    const EXACT: &[&[u8]] = &[
+        b"system.nfs4_acl",
+        b"system.nfs4acl",
+        b"system.posix_acl_access",
+        b"system.posix_acl_default",
+        b"trusted.SGI_ACL_DEFAULT",
+        b"trusted.SGI_ACL_FILE",
+        b"trusted.SGI_CAP_FILE",
+        b"trusted.SGI_MAC_FILE",
+        b"security.evm",
+    ];
+    const PREFIX: &[&[u8]] = &[b"trusted.SGI_DMI_", b"xfsroot.", b"user.Beagle.", b"afs."];
+    EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
+}
+
+/// The xattr names of `c`, not following a symlink, unsorted.
+fn xattr_names(c: &CString) -> io::Result<Vec<Vec<u8>>> {
     // SAFETY: a NULL buffer of size 0 asks only for the needed length.
     let n = unsafe { libc::llistxattr(c.as_ptr(), std::ptr::null_mut(), 0) };
     if n < 0 {
@@ -173,29 +246,104 @@ fn xattrs(p: &Path) -> io::Result<Vec<(String, String)>> {
         }
         names.truncate(m as usize);
     }
+    Ok(names
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+fn xattr_value(c: &CString, name: &[u8]) -> io::Result<Vec<u8>> {
+    let cn = CString::new(name).map_err(|_| io::Error::other("bad xattr name"))?;
+    // SAFETY: as above, length query first.
+    let len = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), std::ptr::null_mut(), 0) };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut v = vec![0u8; len as usize];
+    // SAFETY: the buffer holds `v.len()` bytes.
+    let got = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    v.truncate(got as usize);
+    Ok(v)
+}
+
+/// Every stored xattr of `p`, not following a symlink, in name order.
+fn xattrs(p: &Path) -> io::Result<Vec<(String, String)>> {
+    let c = cstr(p)?;
     let mut out = Vec::new();
-    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let cn = CString::new(name).map_err(|_| io::Error::other("bad xattr name"))?;
-        // SAFETY: as above, length query first.
-        let len = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), std::ptr::null_mut(), 0) };
-        if len < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut v = vec![0u8; len as usize];
-        // SAFETY: the buffer holds `v.len()` bytes.
-        let got =
-            unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
-        if got < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        v.truncate(got as usize);
+    for name in xattr_names(&c)?.into_iter().filter(|n| !synthesized(n)) {
+        let v = xattr_value(&c, &name)?;
         out.push((
-            String::from_utf8_lossy(name).into_owned(),
+            String::from_utf8_lossy(&name).into_owned(),
             hex(&Sha256::digest(&v)),
         ));
     }
     out.sort();
     Ok(out)
+}
+
+/// Gives every entry of `dst` the stored xattrs of the same entry of `src`:
+/// it sets those `cp` does not, and removes any the new entry got that the
+/// source lacks. Anything it cannot set or remove is an error, since the
+/// copy would not be faithful.
+//
+// The removal is for inheritance: an entry created under a directory with
+// a default ACL gets that ACL, and `cp --preserve=mode` does not take it
+// away when the source has none.
+fn copy_xattrs(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let (from, to) = (src.join(&rel), dst.join(&rel));
+        let err = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
+        let cf = cstr(&from).map_err(|e| err(&from, e))?;
+        let ct = cstr(&to).map_err(|e| err(&to, e))?;
+        let want = xattr_names(&cf).map_err(|e| err(&from, e))?;
+        let have = xattr_names(&ct).map_err(|e| err(&to, e))?;
+        for name in have.iter().filter(|n| !synthesized(n) && !want.contains(n)) {
+            let cn = xattr_cname(&to, name)?;
+            // SAFETY: valid NUL-terminated path and name.
+            if unsafe { libc::lremovexattr(ct.as_ptr(), cn.as_ptr()) } != 0 {
+                return Err(xattr_err(&to, name, "removed"));
+            }
+        }
+        for name in want.iter().filter(|n| !synthesized(n) && !left_to_cp(n)) {
+            let v = xattr_value(&cf, name).map_err(|e| err(&from, e))?;
+            let cn = xattr_cname(&from, name)?;
+            // SAFETY: valid NUL-terminated path and name, and a value buffer
+            // of `v.len()` bytes.
+            let r =
+                unsafe { libc::lsetxattr(ct.as_ptr(), cn.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+            if r != 0 {
+                return Err(xattr_err(&to, name, "kept"));
+            }
+        }
+        if fs::symlink_metadata(&from)
+            .map_err(|e| err(&from, e))?
+            .is_dir()
+        {
+            for d in fs::read_dir(&from).map_err(|e| err(&from, e))? {
+                stack.push(rel.join(d.map_err(|e| err(&from, e))?.file_name()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn xattr_cname(p: &Path, name: &[u8]) -> Result<CString, String> {
+    CString::new(name).map_err(|_| format!("{}: bad xattr name", p.display()))
+}
+
+/// Called right after the failed call, so errno is still its.
+fn xattr_err(p: &Path, name: &[u8], what: &str) -> String {
+    let e = io::Error::last_os_error();
+    format!(
+        "{}: xattr {} cannot be {what}: {e}",
+        p.display(),
+        String::from_utf8_lossy(name)
+    )
 }
 
 fn file_sha256(p: &Path) -> io::Result<String> {
@@ -314,20 +462,7 @@ pub fn copy_verified(cp: &Path, src: &Path, dst: &Path) -> Result<Manifest, Stri
     let before = manifest(src)?;
     copy_tree(cp, src, dst)?;
     let after = manifest(dst)?;
-    if before != after {
-        let diff = before
-            .entries
-            .iter()
-            .zip(after.entries.iter())
-            .find(|(a, b)| a != b)
-            .map(|(a, b)| format!("{a:?} became {b:?}"))
-            .unwrap_or_else(|| {
-                format!(
-                    "{} entries became {}",
-                    before.entries.len(),
-                    after.entries.len()
-                )
-            });
+    if let Some(diff) = before.difference(&after) {
         return Err(format!(
             "the copy of {} does not match it: {diff}",
             src.display()
@@ -343,7 +478,7 @@ pub fn copy_tree(cp: &Path, src: &Path, dst: &Path) -> Result<(), String> {
     let out = Command::new(cp)
         .args([
             "-dR",
-            "--preserve=mode,ownership,timestamps,links,xattr",
+            "--preserve=mode,ownership,timestamps,links",
             "--sparse=auto",
             "--reflink=auto",
             "--no-target-directory",
@@ -360,7 +495,7 @@ pub fn copy_tree(cp: &Path, src: &Path, dst: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(())
+    copy_xattrs(src, dst)
 }
 
 /// Swaps two directory entries in one step (`renameat2(RENAME_EXCHANGE)`),
