@@ -147,6 +147,21 @@ pub(crate) async fn node_platform(api: &dyn PveApi, node: &str) -> Result<Platfo
     })
 }
 
+/// The platform the caller configured, else the node's own from its status.
+/// Configuring it spares the update token Sys.Audit on the node, which would
+/// also open the node's report, every user's task logs and its network, disk
+/// and apt state, all for one field.
+pub(crate) async fn platform_or_node(
+    api: &dyn PveApi,
+    node: &str,
+    configured: Option<&Platform>,
+) -> Result<Platform, PullError> {
+    match configured {
+        Some(p) => Ok(p.clone()),
+        None => node_platform(api, node).await,
+    }
+}
+
 /// Resolves the node's own platform, pulls, re-resolves and checks the
 /// template exists. The caller gets a template that is verified to hold the
 /// digest in `resolved`, or an error and no new template.
@@ -181,10 +196,28 @@ pub async fn pull_template_named(
     name: &str,
     opts: PullOptions,
 ) -> Result<PulledTemplate, PullError> {
+    pull_template_named_for(api, resolver, node, storage, image, None, name, opts).await
+}
+
+/// [`pull_template_named`] for a configured platform (None reads the node's).
+/// skopeo still pulls the node's own platform, so a wrong configured one
+/// resolves a digest the template does not hold; the guest's `arch` check in
+/// the update preflight is what catches that.
+#[allow(clippy::too_many_arguments)]
+pub async fn pull_template_named_for(
+    api: &dyn PveApi,
+    resolver: &dyn ImageResolver,
+    node: &str,
+    storage: &str,
+    image: &ImageRef,
+    platform: Option<&Platform>,
+    name: &str,
+    opts: PullOptions,
+) -> Result<PulledTemplate, PullError> {
     if image.pve_reference().is_none() || image.digest.is_some() {
         return Err(PullError::DigestReference);
     }
-    let platform = node_platform(api, node).await?;
+    let platform = platform_or_node(api, node, platform).await?;
     let before = resolver.resolve(image, &platform).await?;
     pull_resolved(
         api,

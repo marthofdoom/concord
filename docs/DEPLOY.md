@@ -238,14 +238,22 @@ nothing else.
 This creates the user `concord-update` (realm `pve`) and four roles, and grants them on
 the pool (created if absent), on each `--storage` (the guests' root volumes and
 their backups), on `--template-storage` (where images are pulled), and on the
-node. It grants nothing on `/` or `/vms`, and it refuses if the user ends up
-with any privilege on either. Each privilege, and the API call that needs it,
+node (`Sys.AccessNetwork` only, which `oci-registry-pull` needs; not
+`Sys.Audit`, so the target config states the node's platform). It grants
+nothing on `/` or `/vms`, and it refuses if the user ends up with any
+privilege on either. It refuses a `ConcordUpdate*` role that already exists,
+because PVE roles carry no mark to tell whose they are. Each privilege, and the API call that needs it,
 is listed at the top of the update-token section of `deploy.sh`. The secret is
 printed once, alone, on stdout. Nothing of it goes into the Concord container.
 `--dry-run` shows the commands, and a run that fails removes what it created.
-`--remove-update-token` deletes the user, its token and grants, the roles if
-no one else holds them, and the pool if this script created it and it is
-empty.
+If the secret cannot be written, the token is removed again and the run
+fails. `--remove-update-token` deletes the user, its token and grants, the
+roles if no one else holds them (only while that user exists, so the roles are
+this script's), and the pool if this script created it and it is empty.
+
+The pool and storage grants carry what an update needs and more: `VM.Allocate`
+on the pool can also destroy the pool's guests, and `VM.Backup` with
+`Datastore.AllocateSpace` can delete their backups on each `--storage`.
 
 Only guests in the pool can be updated. Add them one by one:
 `pveum pool modify concord-update --vms 120`.
@@ -266,6 +274,7 @@ its own file (yours, mode 0600):
     scratch_vmid_last = 9189
     template_storage = "local"
     pool = "concord-update"
+    platform = "linux/amd64"      # the node's own: linux/amd64 or linux/arm64
 
 **3. Adopt, then update.** PVE does not keep the digest a container was
 created from, so Concord has to be told which image a guest runs:

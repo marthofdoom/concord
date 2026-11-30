@@ -222,8 +222,9 @@ acl_state() {
 # also let the token delete any volume there. The update reports the template
 # it leaves, for `pvesm free`.
 # On /nodes/{node}:
-#   Sys.Audit          GET /nodes/{n}/status (the node's architecture)
 #   Sys.AccessNetwork  oci-registry-pull fetches from a registry
+# Not Sys.Audit: the target config states the node's platform instead, as
+# Sys.Audit there also opens the node report and every user's task logs.
 UPD_USER=concord-update
 UPD_USERID=$UPD_USER@$PVE_REALM
 UPD_TOKEN=update
@@ -234,7 +235,7 @@ UPD_STORE_PRIVS=Datastore.AllocateSpace,Datastore.Audit
 UPD_TMPL_ROLE=ConcordUpdateTemplate
 UPD_TMPL_PRIVS=Datastore.AllocateTemplate,Datastore.Audit
 UPD_NODE_ROLE=ConcordUpdateNode
-UPD_NODE_PRIVS=Sys.AccessNetwork,Sys.Audit
+UPD_NODE_PRIVS=Sys.AccessNetwork
 UPD_ROLES="$UPD_ROLE:$UPD_PRIVS $UPD_STORE_ROLE:$UPD_STORE_PRIVS $UPD_TMPL_ROLE:$UPD_TMPL_PRIVS $UPD_NODE_ROLE:$UPD_NODE_PRIVS"
 UPD_MARK_RE='concord-deploy update run=[0-9a-f]{16}'
 
@@ -329,11 +330,16 @@ if [[ $mode == update_token ]]; then
 		r=${rp%%:*} p=${rp#*:}
 		have=$(role_privs "$r") || die "cannot list roles with pveum"
 		want=$(tr , '\n' <<<"$p" | sort | paste -sd,)
+		# PVE roles carry no comment to mark them with, so a role is never
+		# adopted: one that exists while no update user does is not provably
+		# this script's, and --remove-update-token must not delete it later.
 		if [[ $have == absent ]]; then
 			run pveum role add "$r" --privs "$p" </dev/null || die "could not create role $r"
 			((dry)) || upd_created_roles+=("$r")
 		elif [[ $have != "$want" ]]; then
 			die "role $r exists with other privileges ($have); not changing it"
+		else
+			die "role $r exists already and this script did not make it; not adopting it (pveum role delete $r if it is a leftover)"
 		fi
 	done
 	case $(pool_state "$pool") in
@@ -368,11 +374,13 @@ if [[ $mode == update_token ]]; then
 	secret=$(printf '%s' "$j" | json 'print $d->{value} // ""' 2>/dev/null) || die "cannot read pveum's answer"
 	unset j
 	[[ $secret =~ ^$UUID_RE$ ]] || die "pveum returned no usable token"
+	# Written before upd_done, so a failed write undoes the run: a token
+	# whose secret nobody received is removed, not left behind.
+	printf '%s\n' "$secret" >&3 || die "could not write the secret to stdout; the token is removed again"
+	unset secret
 	upd_done=1
 	say "token $UPD_USERID!$UPD_TOKEN made; its secret is on stdout, once. Grants: /pool/$pool, /storage/{${storages[*]}} and /storage/$tmpl_storage, /nodes/$node"
 	say "put the guests to update in pool $pool: pveum pool modify $pool --vms VMID"
-	printf '%s\n' "$secret" >&3
-	unset secret
 	exit 0
 fi
 
@@ -391,9 +399,12 @@ if [[ $mode == remove_update_token ]]; then
 			else run pveum pool delete "$p" </dev/null || echo "could not remove pool $p" >&2; fi
 		done ;;
 	esac
+	# Creation never adopts a role, so while the marked user exists its roles
+	# are this script's; without that user, a role of the name is not.
 	for rp in $UPD_ROLES; do
 		r=${rp%%:*}
 		[[ $(role_privs "$r") != absent ]] || continue
+		if [[ $state != ours ]]; then say "role $r exists but not with Concord's update user; kept"; continue; fi
 		used=$(role_used_elsewhere "$r") || die "cannot list permissions with pveum"
 		if [[ $used == yes ]]; then say "role $r is granted to someone else; kept"
 		else run pveum role delete "$r" </dev/null || echo "could not remove role $r" >&2; fi

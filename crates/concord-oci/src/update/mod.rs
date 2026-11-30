@@ -36,9 +36,11 @@ use journal::{
 };
 
 use crate::layout::{ConfigSource, EnvVisibility, Layout, MountSlot, MountSource};
-use crate::pull::{node_platform, pull_template_named, template_name, PullError, PullOptions};
+use crate::pull::{
+    platform_or_node, pull_template_named_for, template_name, PullError, PullOptions,
+};
 use crate::record::{update_available, DeployedImage, RecordError, RecordStore, UpdateStatus};
-use crate::reference::ImageRef;
+use crate::reference::{ImageRef, Platform};
 use crate::registry::{ImageResolver, Resolved};
 
 const OPERATION: &str = "oci update";
@@ -105,6 +107,9 @@ pub struct UpdateOptions {
     /// Gap between the two uptime reads that show the guest stays up.
     pub settle: Duration,
     pub faults: Faults,
+    /// The node's OCI platform. None reads it from the node's status, which
+    /// needs Sys.Audit there; the update token has no such right.
+    pub platform: Option<Platform>,
 }
 
 impl UpdateOptions {
@@ -126,6 +131,7 @@ impl UpdateOptions {
             task_timeout: Duration::from_secs(30 * 60),
             settle: Duration::from_secs(3),
             faults: Faults::default(),
+            platform: None,
         }
     }
 
@@ -300,8 +306,25 @@ fn owned_by(volid: &str, vmid: u32) -> bool {
 
 /// Why `now` does not prove the volume is the one stamped as `want`, if it
 /// does not. A volume Concord cannot prove it created is never removed.
+/// Why the guest cannot run on the configured platform, if it cannot. skopeo
+/// pulls the node's own platform whatever is configured, so a wrong setting
+/// would record a digest the template does not hold. PVE's `arch` defaults
+/// to amd64 and uses the OCI names for amd64 and arm64.
+fn arch_mismatch(cfg: &Value, configured: Option<&Platform>) -> Option<String> {
+    let p = configured?;
+    let arch = text(cfg, "arch").unwrap_or_else(|| "amd64".into());
+    (arch != p.architecture).then(|| {
+        format!(
+            "the guest's arch is {arch} but the target config names the platform {p}; fix the config"
+        )
+    })
+}
+
 fn unproven(volid: &str, want: Option<&VolumeStamp>, now: Option<&VolumeStamp>) -> Option<String> {
     match (want, now) {
+        // Residual: a hand delete and PVE re-creating the same name at the
+        // same size within the same second of ctime match here. Stamps have
+        // one-second resolution on every storage that reports one.
         (Some(w), Some(n)) if w == n => None,
         (None, _) => Some(format!(
             "no storage stamp was recorded for {volid} (its storage reports no creation time, or the listing failed)"
@@ -568,6 +591,7 @@ pub async fn preflight(
     let record = records.get(&o.node, o.vmid).cloned();
 
     let cfg = p.config(o.vmid).await?;
+    why.extend(arch_mismatch(&cfg, o.platform.as_ref()));
     let pending = p.pending(o.vmid).await?;
     let env = env_visibility(&p, o.vmid).await?;
     let layout = match Layout::parse(ConfigSource {
@@ -708,7 +732,7 @@ pub async fn preflight(
                 Some(r) => Some(r.clone()),
                 None => rec.reference.parse().ok(),
             };
-            let platform = node_platform(api, &o.node).await?;
+            let platform = platform_or_node(api, &o.node, o.platform.as_ref()).await?;
             match follow {
                 None => why.push("the recorded reference does not parse".into()),
                 Some(image) => {
@@ -929,12 +953,13 @@ impl Ctx<'_> {
             .and_then(|n| n.strip_suffix(".tar"))
             .unwrap_or_default()
             .to_string();
-        let pulled = pull_template_named(
+        let pulled = pull_template_named_for(
             self.api,
             self.resolver,
             &self.j.node,
             &self.j.template_storage,
             &image,
+            self.o.platform.as_ref(),
             &name,
             self.pull_opts(),
         )
@@ -995,7 +1020,7 @@ impl Ctx<'_> {
         }
         let s_ep = text(&s_cfg, "entrypoint");
         let s_env = text(&s_cfg, "env");
-        let platform = node_platform(self.api, &self.j.node).await?;
+        let platform = platform_or_node(self.api, &self.j.node, self.o.platform.as_ref()).await?;
         let mut new_ref = image.clone();
         new_ref.digest = Some(self.j.new_image.platform_digest.clone());
         let new_cfg = self
@@ -1951,6 +1976,9 @@ pub async fn adopt(
     if text(&cfg, "template").as_deref() == Some("1") {
         return Err(UpdateError::Refused(vec!["the guest is a template".into()]));
     }
+    if let Some(why) = arch_mismatch(&cfg, o.platform.as_ref()) {
+        return Err(UpdateError::Refused(vec![why]));
+    }
     let mut warnings = Vec::new();
     // PVE writes entrypoint (application images) or lxc.init.* lines (a
     // User or WorkingDir) for a container made from an OCI image; a system
@@ -1962,7 +1990,7 @@ pub async fn adopt(
             "the config shows no sign of an OCI image (no entrypoint, no lxc.init lines); adopt it only if it was created from this image".into(),
         );
     }
-    let platform = node_platform(api, &o.node).await?;
+    let platform = platform_or_node(api, &o.node, o.platform.as_ref()).await?;
     let resolved = resolver
         .resolve(reference, &platform)
         .await
@@ -1976,7 +2004,8 @@ pub async fn adopt(
     let replaces = store.get(&o.node, o.vmid).cloned();
     let image = DeployedImage::from_resolved(&resolved, "", now_secs());
     // A digest names exactly one image; a tag only says what it means now.
-    let needs_confirm = reference.digest.is_none() || replaces.is_some();
+    // A warning means the guest may not run this image at all, digest or not.
+    let needs_confirm = reference.digest.is_none() || replaces.is_some() || !warnings.is_empty();
     if needs_confirm && !confirm {
         return Ok(Adoption {
             image,
