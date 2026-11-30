@@ -235,6 +235,7 @@ impl Scope {
                         "compress",
                         "remove",
                         "notes-template",
+                        "protected",
                     ],
                 )?;
                 let vmid = get(params, "vmid").ok_or(Refusal::MissingParam("vmid"))?;
@@ -265,6 +266,9 @@ impl Scope {
                 if get(params, "remove") != Some("0") {
                     return Err(bad("remove", "must be 0"));
                 }
+                if !matches!(get(params, "protected"), None | Some("0" | "1")) {
+                    return Err(bad("protected", "must be 0 or 1"));
+                }
                 if get(params, "notes-template").is_some_and(|n| n.contains(['\n', '\\'])) {
                     return Err(bad(
                         "notes-template",
@@ -284,17 +288,25 @@ impl Scope {
                 let template = name
                     .and_then(|n| n.strip_prefix("vztmpl/"))
                     .is_some_and(|n| !n.contains('/') && self.harness_name(n));
-                // A backup of a scratch guest: vzdump-lxc-<vmid>-<time>.<ext>.
-                let backup = name
-                    .and_then(|n| n.strip_prefix("backup/vzdump-"))
-                    .filter(|n| !n.contains('/') && !n.contains(".."))
-                    .and_then(|n| n.strip_prefix("lxc-").or_else(|| n.strip_prefix("qemu-")))
-                    .and_then(|n| n.split_once('-'))
-                    .is_some_and(|(id, _)| {
-                        parse_vmid(id).is_some_and(|id| self.vmids.contains(&id))
+                if template || self.harness_backup(sid, volid) {
+                    Ok(())
+                } else {
+                    Err(Refusal::NotHarnessTemplate((*volid).to_string()))
+                }
+            }
+            // Protecting or unprotecting a scratch guest's backup; notes and
+            // anything else stay untouched.
+            (Method::Put, ["storage", sid, "content", volid]) => {
+                let sid = plain(sid)?;
+                self.storage("storage", sid)?;
+                only(params, &["protected"])?;
+                if !matches!(get(params, "protected"), Some("0" | "1")) {
+                    return Err(Refusal::BadParam {
+                        param: "protected".into(),
+                        why: "must be 0 or 1",
                     });
-                let ok = template || backup;
-                if ok {
+                }
+                if self.harness_backup(sid, volid) {
                     Ok(())
                 } else {
                     Err(Refusal::NotHarnessTemplate((*volid).to_string()))
@@ -302,6 +314,18 @@ impl Scope {
             }
             _ => Err(unknown()),
         }
+    }
+
+    /// A backup of a scratch guest on `sid`: vzdump-lxc-<vmid>-<time>.<ext>.
+    fn harness_backup(&self, sid: &str, volid: &str) -> bool {
+        volid
+            .split_once(':')
+            .filter(|(vs, _)| *vs == sid)
+            .and_then(|(_, n)| n.strip_prefix("backup/vzdump-"))
+            .filter(|n| !n.contains('/') && !n.contains(".."))
+            .and_then(|n| n.strip_prefix("lxc-").or_else(|| n.strip_prefix("qemu-")))
+            .and_then(|n| n.split_once('-'))
+            .is_some_and(|(id, _)| parse_vmid(id).is_some_and(|id| self.vmids.contains(&id)))
     }
 
     fn harness_name(&self, n: &str) -> bool {

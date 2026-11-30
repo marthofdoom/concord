@@ -26,9 +26,11 @@ mod merge;
 mod tests;
 
 pub use agent::{AgentCallError, BindAgent, HttpAgent};
-pub use backup::{retention_limit, BackupJournal, BACKUP_MODE};
+pub use backup::{BackupJournal, BACKUP_MODE};
 pub use binds::{BindJournal, BindPoint};
-pub use journal::{journal_path, parked_path, Journal, JournalError, Parked, Step};
+pub use journal::{
+    journal_path, parked_path, protected_path, Journal, JournalError, Parked, ProtectedBackup, Step,
+};
 
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -265,7 +267,7 @@ impl Plan {
                 b.storage
             )),
             Some(b) => out.push(format!(
-                "would back up to {} first (vzdump, {BACKUP_MODE} mode, older backups not pruned); nothing changes before it is done",
+                "would back up to {} first (vzdump, {BACKUP_MODE} mode, protected until the next update's backup, older backups not pruned); nothing changes before it is done",
                 b.storage
             )),
             None => {}
@@ -1631,7 +1633,12 @@ impl Ctx<'_> {
         }
         self.save(Step::Verified)?;
         self.put_record(&self.j.new_image.clone())?;
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = self
+            .j
+            .backup
+            .iter()
+            .flat_map(BackupJournal::notes)
+            .collect();
         if let Ok(Some(n)) = self.delete_template().await {
             notes.push(n);
         }
@@ -1670,7 +1677,7 @@ impl Ctx<'_> {
         self.save(Step::RollingBack)?;
         match self.rollback_steps().await {
             Ok(mut notes) => {
-                notes.extend(self.j.backup.as_ref().and_then(BackupJournal::kept_note));
+                notes.extend(self.j.backup.iter().flat_map(BackupJournal::notes));
                 self.record_parked().await?;
                 self.put_record(&self.j.old_image.clone())?;
                 if let Ok(Some(n)) = self.delete_template().await {

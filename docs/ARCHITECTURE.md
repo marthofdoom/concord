@@ -433,8 +433,15 @@ with nothing changed. It runs in snapshot mode, so the guest keeps running (PVE
 falls back to a brief suspend where the storage cannot snapshot). The parked
 root volume is the exact point the update returns to; the backup covers the loss
 of that volume or its storage. It never prunes the owner's other backups, and it
-is the owner's from then on: rollback, recovery and commit never delete it, and
-only the storage's own retention prunes it later. An operator who would rather
+is the owner's from then on: rollback, recovery and commit never delete it. It
+is taken protected, so the storage's retention cannot prune it while it is the
+guest's latest restore point, and so a guest already at its retention limit can
+still be backed up without pruning anything. Concord keeps one such protection
+per guest: once the next update's backup is found, the previous one is
+unprotected and falls back under retention. Concord unprotects only backups its
+own record says it protected, never one the owner protected; and it refuses,
+naming them, when the owner's protections alone fill the storage's cap on
+protected backups per guest. An operator who would rather
 rely on their own schedule can let a backup newer than a given age stand in for
 it; without one that recent, the update still takes its own.
 

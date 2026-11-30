@@ -1,5 +1,7 @@
-//! The update's own backup: taken first, with pruning off, verified on its
-//! storage, journaled, and never deleted by rollback, recover or commit.
+//! The update's own backup: taken first, protected and with pruning off,
+//! verified on its storage, journaled, and never deleted by rollback, recover
+//! or commit. The next update's backup unprotects it; nothing else is ever
+//! unprotected.
 
 use concord_pve::{api_path, MockPve};
 
@@ -24,6 +26,40 @@ fn backup_volids(w: &World) -> Vec<String> {
 
 const OLDER: &str = "bk:backup/vzdump-lxc-181-x.tar.zst";
 
+fn is_protected(w: &World, volid: &str) -> bool {
+    w.s()
+        .backups
+        .iter()
+        .any(|b| b["volid"] == json!(volid) && b["protected"] == json!(1))
+}
+
+/// Concord's list of the backups it protected for the guest.
+fn on_list(w: &World) -> Vec<String> {
+    journal::read_protected(&protected_path(&w.opts.journal_dir, NODE, T))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.volid)
+        .collect()
+}
+
+/// As the fake records it, decoded.
+fn content_path(volid: &str) -> String {
+    format!("/nodes/{NODE}/storage/bk/content/{volid}")
+}
+
+/// A context on the guest's journal as it is on disk, for single steps.
+fn ctx(w: &World) -> Ctx<'_> {
+    let j = serde_json::from_slice(&std::fs::read(w.opts.journal_path()).unwrap()).unwrap();
+    Ctx {
+        p: pve(&w.fake, &w.opts),
+        api: &w.fake,
+        resolver: &w.images,
+        o: &w.opts,
+        file: None,
+        j,
+    }
+}
+
 #[tokio::test]
 async fn the_backup_comes_first_prunes_nothing_and_outlives_commit() {
     let w = world();
@@ -47,6 +83,7 @@ async fn the_backup_comes_first_prunes_nothing_and_outlives_commit() {
             ("storage", "bk"),
             ("mode", "snapshot"),
             ("remove", "0"),
+            ("protected", "1"),
         ] {
             assert!(p.contains(&want), "{want:?} not in {p:?}");
         }
@@ -58,7 +95,10 @@ async fn the_backup_comes_first_prunes_nothing_and_outlives_commit() {
     let b = j.backup.unwrap();
     assert_eq!(b.volid.as_deref(), Some(made.as_str()));
     assert_eq!(b.before, [OLDER]);
+    assert!(b.protected);
     assert!(b.upid.unwrap().contains(":vzdump:"));
+    assert_eq!(on_list(&w), std::slice::from_ref(&made));
+    assert!(is_protected(&w, &made));
 
     let c = commit(&w.fake, &w.images, &w.opts).await.unwrap();
     assert_eq!(
@@ -68,8 +108,13 @@ async fn the_backup_comes_first_prunes_nothing_and_outlives_commit() {
             backup: Some(made.clone()),
         }
     );
-    assert_eq!(backup_volids(&w), [OLDER.to_string(), made]);
-    assert!(!writes(&w).iter().any(|c| c.contains("/backup/")));
+    assert_eq!(backup_volids(&w), [OLDER.to_string(), made.clone()]);
+    assert!(!writes(&w)
+        .iter()
+        .any(|c| c.starts_with("DELETE") && c.contains("backup")));
+    // Commit leaves it protected and on the list for the next update.
+    assert!(is_protected(&w, &made));
+    assert_eq!(on_list(&w), [made]);
 }
 
 #[tokio::test]
@@ -128,33 +173,307 @@ async fn a_failed_backup_stops_the_update_with_nothing_changed() {
 }
 
 #[tokio::test]
-async fn a_storage_at_its_retention_limit_is_refused_before_anything() {
+async fn a_guest_at_its_retention_limit_is_still_backed_up() {
     let w = world();
-    w.s().prune = fixture(VZ_DEFAULTS_LIMIT)["prune-backups"]
-        .as_str()
-        .unwrap()
-        .into();
-    assert_eq!(w.s().prune, "keep-daily=3");
-    // Two of the guest's own plus a protected one and another type's: two count.
+    w.s().prune = "keep-daily=3".into();
+    // At the limit: three of the guest's own unprotected container backups;
+    // a protected one and another type's do not count.
     {
         let mut s = w.s();
-        s.backups.push(json!({"volid": "bk:backup/vzdump-lxc-181-y.tar.zst", "vmid": T, "ctime": 5, "subtype": "lxc"}));
-        s.backups.push(json!({"volid": "bk:backup/vzdump-lxc-181-p.tar.zst", "vmid": T, "ctime": 6, "protected": 1}));
-        s.backups.push(json!({"volid": "bk:backup/vzdump-qemu-181-q.vma.zst", "vmid": T, "ctime": 7, "subtype": "qemu"}));
+        for (v, extra) in [
+            ("y", json!({"subtype": "lxc"})),
+            ("z", json!({})),
+            ("p", json!({"protected": 1})),
+            ("q", json!({"subtype": "qemu"})),
+        ] {
+            let mut e = json!({"volid": format!("bk:backup/vzdump-lxc-181-{v}.tar.zst"), "vmid": T, "ctime": 5});
+            e.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            s.backups.push(e);
+        }
     }
-    preflight(&w.fake, &w.images, &w.opts).await.unwrap();
+    // Unprotected, remove=0 would now fail as PVE does ("max backup limit").
+    let at_limit = {
+        let mut c = w.s();
+        let q = [("vmid", "181"), ("storage", "bk"), ("remove", "0")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        c.route(Method::Post, "/nodes/pve-test/vzdump", &q)
+            .map(|_| c.vzdump_result.unwrap().0)
+    };
+    assert_eq!(at_limit.unwrap(), VZ_STATUS_LIMIT);
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    assert!(is_protected(&w, &backup.unwrap()));
+}
+
+#[tokio::test]
+async fn the_next_update_unprotects_the_previous_one_and_never_the_users() {
+    let w = world();
+    const USERS: &str = "bk:backup/vzdump-lxc-181-mine.tar.zst";
     w.s()
         .backups
-        .push(json!({"volid": "bk:backup/vzdump-lxc-181-z.tar.zst", "vmid": T, "ctime": 8}));
+        .push(json!({"volid": USERS, "vmid": T, "ctime": 3, "protected": 1, "subtype": "lxc"}));
+    let Outcome::Verified { backup: first, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let first = first.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    assert!(is_protected(&w, &first));
+    let out = w.run().await.unwrap();
+    let Outcome::Verified { backup, notes, .. } = &out else {
+        panic!("{out:?}")
+    };
+    let second = backup.clone().unwrap();
+    assert!(
+        !is_protected(&w, &first),
+        "the earlier update's backup is still protected"
+    );
+    assert!(is_protected(&w, &second));
+    assert!(is_protected(&w, USERS), "the user's protection was touched");
+    assert_eq!(on_list(&w), std::slice::from_ref(&second));
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&first) && n.contains("unprotected")),
+        "{notes:?}"
+    );
+    // Exactly one unprotect, of the earlier update's backup, after the new
+    // backup was taken.
+    let puts: Vec<(String, BTreeMap<String, String>)> = w
+        .s()
+        .writes
+        .iter()
+        .filter(|(m, p, _)| *m == Method::Put && p.contains("/content/"))
+        .map(|(_, p, a)| (p.clone(), a.clone()))
+        .collect();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_eq!(puts[0].0, content_path(&first));
+    assert_eq!(puts[0].1["protected"], "0");
+    let order = writes(&w);
+    let put = order
+        .iter()
+        .position(|c| c.starts_with("PUT") && c.contains("/content/"));
+    let dump = order.iter().rposition(|c| c.ends_with("/vzdump"));
+    assert!(put > dump, "{order:?}");
+    // A backup on the list that someone deleted, or unprotected, is dropped
+    // from it without a write.
+    w.s().backups.retain(|b| b["volid"] != json!(second));
+    let c = ctx(&w);
+    let n = c.release(&second).await.unwrap();
+    assert!(n.contains("no longer on its storage"), "{n}");
+    assert!(on_list(&w).is_empty());
+    // And one that is not on the list is refused outright.
+    let e = c.release(USERS).await.unwrap_err();
+    assert!(e.to_string().contains("not on Concord's list"), "{e}");
+    assert!(is_protected(&w, USERS));
+}
+
+#[tokio::test]
+async fn the_protected_cap_refuses_only_for_the_users_protections() {
+    const U1: &str = "bk:backup/vzdump-lxc-181-u1.tar.zst";
+    const U2: &str = "bk:backup/vzdump-lxc-181-u2.tar.zst";
+    let w = world();
+    w.s().max_protected = Some(2);
+    for v in [U1, U2] {
+        w.s()
+            .backups
+            .push(json!({"volid": v, "vmid": T, "ctime": 3, "protected": 1}));
+    }
+    let Err(UpdateError::Refused(why)) = preflight(&w.fake, &w.images, &w.opts).await else {
+        panic!()
+    };
+    let r = why
+        .iter()
+        .find(|r| r.contains("max-protected-backups=2"))
+        .expect("no cap refusal");
+    assert!(
+        r.contains(U1) && r.contains(U2) && r.contains("did not protect"),
+        "{r}"
+    );
+    assert!(writes(&w).is_empty());
+
+    // One of the user's and one of Concord's: room is made from Concord's,
+    // just before the backup, and the update goes ahead.
+    w.s().backups.retain(|b| b["volid"] != json!(U2));
+    w.s().max_protected = None;
+    let Outcome::Verified { backup: first, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let first = first.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.s().max_protected = Some(2);
+    let plan = preflight(&w.fake, &w.images, &w.opts).await.unwrap();
+    assert_eq!(
+        plan.journal.backup.as_ref().unwrap().release_first,
+        std::slice::from_ref(&first)
+    );
+    assert!(plan
+        .summary()
+        .iter()
+        .any(|l| l.contains(&first) && l.contains("unprotected just before")));
+    let n = w.s().writes.len();
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let new: Vec<String> = writes(&w)[n..].to_vec();
+    assert!(
+        new[0].starts_with("PUT") && new[1].ends_with("/vzdump"),
+        "{new:?}"
+    );
+    assert!(!is_protected(&w, &first));
+    assert!(is_protected(&w, U1));
+    assert!(is_protected(&w, &backup.clone().unwrap()));
+    assert_eq!(on_list(&w), [backup.unwrap()]);
+
+    // max-protected-backups=0 allows none at all.
+    let w = world();
+    w.s().max_protected = Some(0);
     let Err(UpdateError::Refused(why)) = preflight(&w.fake, &w.images, &w.opts).await else {
         panic!()
     };
     assert!(
-        why.iter()
-            .any(|r| r.contains("keeps at most 3 backups") && r.contains("has 3")),
+        why.iter().any(|r| r.contains("allows no protected backup")),
         "{why:?}"
     );
-    assert!(writes(&w).is_empty());
+}
+
+#[tokio::test]
+async fn without_a_setting_the_cap_is_pves_default_for_the_token() {
+    let w = world();
+    for i in 0..5 {
+        w.s().backups.push(json!({"volid": format!("bk:backup/vzdump-lxc-181-u{i}.tar.zst"), "vmid": T, "ctime": 3, "protected": 1}));
+    }
+    let Err(UpdateError::Refused(why)) = preflight(&w.fake, &w.images, &w.opts).await else {
+        panic!()
+    };
+    assert!(
+        why.iter().any(|r| r.contains("PVE's default of 5")),
+        "{why:?}"
+    );
+    // With Datastore.Allocate there, PVE sets no cap.
+    w.s().allocate = true;
+    preflight(&w.fake, &w.images, &w.opts).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_timed_out_backup_is_stopped_and_what_it_wrote_is_kept() {
+    let mut w = world();
+    w.opts.backup_timeout = Duration::from_millis(300);
+    w.s().vzdump_hangs = true;
+    let e = w.run().await.unwrap_err();
+    let UpdateError::Undone { cause, undo } = &e else {
+        panic!("{e}")
+    };
+    assert!(
+        cause.contains("did not finish within 0 s") && cause.contains("its task was stopped"),
+        "{cause}"
+    );
+    let order = writes(&w);
+    assert_eq!(order[0], "POST /nodes/pve-test/vzdump");
+    assert!(
+        order[1].starts_with("DELETE /nodes/pve-test/tasks/UPID") && order[1].contains("vzdump"),
+        "{order:?}"
+    );
+    assert_eq!(order.len(), 2, "{order:?}");
+    // The stopped task still wrote its archive, as PVE's did: kept, and on
+    // the list so the next update unprotects it.
+    let made = backup_volids(&w)[1].clone();
+    assert!(is_protected(&w, &made));
+    assert_eq!(on_list(&w), std::slice::from_ref(&made));
+    assert!(
+        undo.iter()
+            .any(|n| n.contains(&made) && n.contains("protected")),
+        "{undo:?}"
+    );
+    w.assert_untouched();
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn a_backup_that_may_still_run_keeps_the_journal_until_it_ends() {
+    // The task ignores the stop: undo cannot tell what it will leave.
+    let mut w = world();
+    w.opts.backup_timeout = Duration::from_millis(300);
+    w.s().vzdump_hangs = true;
+    w.s().stop_ignored = true;
+    let e = w.run().await.unwrap_err();
+    assert!(
+        matches!(&e, UpdateError::UndoFailed { undo_error, .. } if undo_error.contains("may still be running")),
+        "{e}"
+    );
+    assert!(w.journal());
+    let e = recover(&w.fake, &w.images, &w.opts).await.unwrap_err();
+    assert!(e.to_string().contains("may still be running"), "{e}");
+    // It ends and leaves its archive: recover finishes and keeps it.
+    {
+        let mut s = w.s();
+        s.vzdump_hangs = false;
+        let b = s.hung_backup.take().unwrap();
+        s.backups.push(b);
+    }
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    let made = backup_volids(&w)[1].clone();
+    assert!(notes.iter().any(|n| n.contains(&made)), "{notes:?}");
+    assert_eq!(on_list(&w), [made]);
+    assert!(!w.journal());
+    w.assert_untouched();
+}
+
+#[tokio::test]
+async fn recover_without_the_task_id_looks_for_a_running_vzdump() {
+    // A crash after the journal said "backing up" but before the task's id
+    // was written: recover goes by the token's running vzdump tasks.
+    let mut w = world();
+    w.opts.faults.crash_after = Some(Step::BackingUp);
+    assert!(matches!(
+        w.run().await,
+        Err(UpdateError::Crashed(Step::BackingUp))
+    ));
+    w.opts.faults = Faults::default();
+    w.s().vzdump_active = true;
+    let e = recover(&w.fake, &w.images, &w.opts).await.unwrap_err();
+    assert!(
+        e.to_string().contains("may still be running") && e.to_string().contains(":vzdump:"),
+        "{e}"
+    );
+    assert!(w.journal());
+    // It ended and wrote a protected archive with the update's notes; a
+    // backup someone else took meanwhile is left alone and off the list.
+    const ITS: &str = "bk:backup/vzdump-lxc-181-its.tar.zst";
+    const OTHER: &str = "bk:backup/vzdump-lxc-181-job.tar.zst";
+    {
+        let mut s = w.s();
+        s.vzdump_active = false;
+        s.backups
+            .push(json!({"volid": ITS, "vmid": T, "ctime": 9, "protected": 1,
+            "notes": "Concord: taken before updating web to docker.io/library/nginx:1.27"}));
+        s.backups
+            .push(json!({"volid": OTHER, "vmid": T, "ctime": 9, "notes": "nightly"}));
+    }
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(ITS) && n.contains("protected")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(OTHER) && n.contains("left alone")),
+        "{notes:?}"
+    );
+    assert_eq!(on_list(&w), [ITS]);
+    assert!(writes(&w).is_empty(), "{:?}", writes(&w));
+    w.assert_untouched();
 }
 
 #[tokio::test]
@@ -211,22 +530,6 @@ async fn the_dry_run_says_where_it_would_back_up() {
     };
     assert!(why.iter().any(|r| r.contains("not visible")), "{why:?}");
     assert!(writes(&w).is_empty());
-}
-
-#[test]
-fn retention_limits_count_as_vzdump_does() {
-    assert_eq!(retention_limit("keep-all=1"), None);
-    assert_eq!(retention_limit("keep-all=0,keep-last=2"), Some(2));
-    assert_eq!(retention_limit("keep-daily=5"), Some(5));
-    assert_eq!(
-        retention_limit("keep-last=3,keep-weekly=2,keep-monthly=1"),
-        Some(6)
-    );
-    assert_eq!(retention_limit(""), None);
-    assert_eq!(
-        retention_limit(fixture(VZ_DEFAULTS)["prune-backups"].as_str().unwrap()),
-        Some(5)
-    );
 }
 
 /// The backup step alone, replaying what PVE answered to a real run.
@@ -325,4 +628,192 @@ async fn a_backup_that_does_not_show_up_is_a_failure() {
     let mut c = ctx_on(&mock, &w, &o).await;
     let e = c.take_backup().await.unwrap_err();
     assert!(e.to_string().contains("lists no new backup"), "{e}");
+}
+
+#[tokio::test]
+async fn captured_protected_run_at_the_retention_limit() {
+    // PVE refused the unprotected vzdump at keep-last=1 and took the
+    // protected one: the limit is skipped and the archive marked.
+    let log: Vec<String> = fixture(VZ_PROT_LOG)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["t"].as_str().unwrap().to_string())
+        .collect();
+    assert!(log[0].contains("--protected 1") && log[0].contains("--remove 0"));
+    assert!(log.iter().any(|l| l == "INFO: marking backup as protected"));
+    assert_eq!(fixture(STORAGE_INDEX)[0]["prune-backups"], "keep-last=1");
+
+    let w = world();
+    let mut o = opts_for_mock(&w);
+    o.journal_dir = w.opts.journal_dir.join("mock");
+    std::fs::create_dir(&o.journal_dir).unwrap();
+    let content = api_path(&["nodes", "node1", "storage", "bk1", "content"]).unwrap();
+    let upid = fixture(VZ_PROT_POST).as_str().unwrap().to_string();
+    let status = api_path(&["nodes", "node1", "tasks", &upid, "status"]).unwrap();
+    let before = json!([fixture(VZ_CONTENT_PROT)[0].clone()]);
+    let mock = MockPve::new()
+        .on(Method::Get, &content, before)
+        .on(Method::Get, &content, fixture(VZ_CONTENT_PROT))
+        .on(Method::Post, "/nodes/node1/vzdump", fixture(VZ_PROT_POST))
+        .on(Method::Get, &status, fixture(VZ_PROT_STATUS_RUNNING))
+        .on(Method::Get, &status, fixture(VZ_PROT_STATUS_DONE));
+    let mut c = ctx_on(&mock, &w, &o).await;
+    c.j.vmid = 9185;
+    c.j.backup.as_mut().unwrap().protected = true;
+    c.take_backup().await.unwrap();
+    let made = "bk1:backup/vzdump-lxc-9185-2026_11_30-19_36_24.tar.zst";
+    assert_eq!(c.backup_volid().as_deref(), Some(made));
+    let list: Vec<String> = journal::read_protected(&protected_path(&o.journal_dir, "node1", 9185))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.volid)
+        .collect();
+    assert_eq!(list, [made]);
+    let post = mock
+        .calls()
+        .into_iter()
+        .find(|c| c.method == Method::Post)
+        .unwrap();
+    let p: BTreeMap<String, String> = post.params.into_iter().collect();
+    assert_eq!((p["protected"].as_str(), p["remove"].as_str()), ("1", "0"));
+    assert!(p["notes-template"].starts_with("Concord: taken before updating {{guestname}}"));
+    // The notes PVE rendered are what recover recognises.
+    assert!(fixture(VZ_CONTENT_PROT)[1]["notes"]
+        .as_str()
+        .unwrap()
+        .starts_with("Concord: taken before updating app1"));
+}
+
+#[tokio::test]
+async fn captured_unprotect_is_verified_and_only_for_listed_backups() {
+    let w = world();
+    let mut o = opts_for_mock(&w);
+    o.journal_dir = w.opts.journal_dir.join("mock");
+    std::fs::create_dir(&o.journal_dir).unwrap();
+    let made = "bk1:backup/vzdump-lxc-9185-2026_11_30-19_36_24.tar.zst";
+    let other = "bk1:backup/vzdump-lxc-9185-2026_11_30-19_36_23.tar.zst";
+    let content = api_path(&["nodes", "node1", "storage", "bk1", "content"]).unwrap();
+    let put = api_path(&["nodes", "node1", "storage", "bk1", "content", made]).unwrap();
+    let mock = MockPve::new()
+        .on(Method::Get, &content, fixture(VZ_CONTENT_PROT))
+        .on(Method::Get, &content, fixture(VZ_CONTENT_UNPROT))
+        .on(Method::Put, &put, fixture(CONTENT_PUT_PROTECTED));
+    let mut c = ctx_on(&mock, &w, &o).await;
+    c.j.vmid = 9185;
+    c.remember(made).unwrap();
+    let e = c.release(other).await.unwrap_err();
+    assert!(e.to_string().contains("not on Concord's list"), "{e}");
+    assert!(mock.calls().is_empty());
+    let n = c.release(made).await.unwrap();
+    assert!(n.contains("is unprotected"), "{n}");
+    let calls = mock.calls();
+    let put_call = calls.iter().find(|c| c.method == Method::Put).unwrap();
+    assert_eq!(put_call.path, put);
+    assert_eq!(
+        put_call.params,
+        [("protected".to_string(), "0".to_string())]
+    );
+    assert!(
+        journal::read_protected(&protected_path(&o.journal_dir, "node1", 9185))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn captured_cap_failure_and_cap_sources() {
+    let w = world();
+    let o = opts_for_mock(&w);
+    let content = api_path(&["nodes", "node1", "storage", "bk1", "content"]).unwrap();
+    let upid = fixture(VZ_POST).as_str().unwrap().to_string();
+    let status = api_path(&["nodes", "node1", "tasks", &upid, "status"]).unwrap();
+    let log = api_path(&["nodes", "node1", "tasks", &upid, "log"]).unwrap();
+    let mock = MockPve::new()
+        .on(Method::Get, &content, fixture(VZ_CONTENT_PROT))
+        .on(Method::Post, "/nodes/node1/vzdump", fixture(VZ_POST))
+        .on(Method::Get, &status, fixture(VZ_CAP_STATUS))
+        .on(Method::Get, &log, fixture(VZ_CAP_LOG));
+    let mut c = ctx_on(&mock, &w, &o).await;
+    c.j.backup.as_mut().unwrap().protected = true;
+    let e = c.take_backup().await.unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("number of protected backups per guest is limited to 1"),
+        "{e}"
+    );
+
+    // The storage's own setting, as the index lists it to AllocateSpace.
+    let perms = api_path(&["access", "permissions"]).unwrap();
+    let mock = MockPve::new().on(Method::Get, "/storage", fixture(STORAGE_INDEX_CAP));
+    let p = pve(&mock, &o);
+    let (cap, whence) = crate::update::backup::protected_cap(&p, "bk1")
+        .await
+        .unwrap();
+    assert_eq!(
+        (cap, whence.as_str()),
+        (Some(1), "max-protected-backups=1 on \"bk1\"")
+    );
+    // Unset: unlimited with Datastore.Allocate, 5 without.
+    let mock = MockPve::new()
+        .on(Method::Get, "/storage", fixture(STORAGE_INDEX))
+        .on(Method::Get, &perms, fixture(PERMS_STORAGE_ALLOCATE));
+    let p = pve(&mock, &o);
+    assert_eq!(
+        crate::update::backup::protected_cap(&p, "bk1")
+            .await
+            .unwrap()
+            .0,
+        None
+    );
+    let mut no_alloc = fixture(PERMS_STORAGE_ALLOCATE);
+    no_alloc["/storage/bk1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Datastore.Allocate");
+    let mock = MockPve::new()
+        .on(Method::Get, "/storage", fixture(STORAGE_INDEX))
+        .on(Method::Get, &perms, no_alloc);
+    let p = pve(&mock, &o);
+    assert_eq!(
+        crate::update::backup::protected_cap(&p, "bk1")
+            .await
+            .unwrap()
+            .0,
+        Some(5)
+    );
+}
+
+#[tokio::test]
+async fn captured_running_task_list_names_the_backup() {
+    let w = world();
+    let mut o = opts_for_mock(&w);
+    o.vmid = 9185;
+    let tasks = api_path(&["nodes", "node1", "tasks"]).unwrap();
+    let mock = MockPve::new().on(Method::Get, &tasks, fixture(TASKS_ACTIVE));
+    let mut c = ctx_on(&mock, &w, &o).await;
+    c.j.vmid = 9185;
+    c.j.step = Step::BackingUp;
+    c.j.backup.as_mut().unwrap().protected = true;
+    let e = c.settle_backup().await.unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("UPID:node1:002F8EC1:0376A89B:6B0DD050:vzdump:9185:user1@pve!token-1:"),
+        "{e}"
+    );
+    let call = &mock.calls()[0];
+    let q: BTreeMap<String, String> = call.params.iter().cloned().collect();
+    assert_eq!(q["typefilter"], "vzdump");
+    assert_eq!(q["vmid"], "9185");
+    assert_eq!(q["source"], "active");
+    // The stopped task in the capture still ended OK and wrote its archive.
+    assert_eq!(fixture(VZ_STOP_STATUS_RUNNING)["status"], "running");
+    assert_eq!(fixture(TASK_DELETE), Value::Null);
+    assert_eq!(fixture(VZ_STOP_STATUS_AFTER)["exitstatus"], "OK");
+    assert!(fixture(VZ_STOP_LOG)
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["t"] == "INFO: marking backup as protected"));
+    assert_eq!(fixture(TASKS_NONE), json!([]));
 }

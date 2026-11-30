@@ -212,7 +212,8 @@ acl_state() {
 #   VM.Config.Network  the scratch container's hostname
 #   VM.PowerMgmt       status/start, /stop, /reboot
 #   VM.Backup          POST /nodes/{n}/vzdump of the guest (each update backs it
-#                      up first); listing its backups
+#                      up first, protected=1); listing its backups; with
+#                      AllocateSpace, PUT .../content/{volid} protected=0
 # On each --storage (root volumes and backups; the target config's
 # backup_storage must be one of them):
 #   Datastore.AllocateSpace  the scratch rootfs; vzdump's archive (API2/VZDump.pm);

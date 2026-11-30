@@ -13,10 +13,27 @@
 - The update's backup never prunes older backups. It is sent with `remove=0`,
   because a manual vzdump otherwise applies the storage's `prune-backups`
   retention. `prune-backups=keep-all=1` would need `Datastore.Allocate`, which
-  the update token does not hold. If the storage has a retention limit and the
-  guest is already at it, PVE would refuse the backup, so the preflight refuses
-  first and explains why. Rollback, recover and commit never delete the
-  backup, and only the storage's own retention prunes it.
+  the update token does not hold. Rollback, recover and commit never delete the
+  backup.
+- **The update's backup is protected** (`protected=1`). With `remove=0` alone,
+  PVE refuses a backup of a guest that is already at the storage's retention
+  limit, which every guest on a storage with retention and a regular job is.
+  A protected backup skips that limit and is never pruned. When the next
+  update's backup has been taken, Concord unprotects the previous one, so the
+  retention applies to it again. It unprotects only backups on its own list
+  (`protected-NODE-VMID.json` in the journal directory), never one you
+  protected. The update token needs no new privilege.
+- PVE caps protected backups per guest (`max-protected-backups`, 5 for the
+  update token unless the storage sets it). The preflight refuses, naming the
+  backups and the setting, only when your own protected backups fill the cap.
+  If Concord's own protected backup fills it, that backup is unprotected just
+  before the new one is taken.
+- `oci recover` after an interruption during the backup: while a vzdump of the
+  guest still runs (found by its task, or among the token's running vzdump
+  tasks when the task id was never written), it keeps the journal and says so.
+  Once the vzdump has ended, the protected backup it left is added to Concord's
+  list. A backup task stopped at the timeout can still finish its archive, and
+  that archive is handled the same way.
 - `--reuse-backup-hours N` skips the new backup when the guest already has one
   newer than N hours. Otherwise the update takes one anyway and does not refuse.
   `--backup-max-age-hours` is kept as a deprecated, hidden alias with that
@@ -29,7 +46,8 @@
 - The update journal records the backup (new `backup` field and steps
   `backing-up` and `backed-up`). Journals written by 0.2.x still load.
 - Test harness: a confined `vzdump` must pass `remove=0` and may carry a
-  `notes-template`.
+  `notes-template` and `protected`. It may also set `protected` (only that) on
+  a scratch guest's backup.
 
 ## 0.2.1
 

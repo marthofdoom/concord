@@ -134,23 +134,47 @@ async fn flow(
     let marker = inside(&["cat", "/data/marker"])?;
     let sum_old = inside(&["md5sum", "/usr/sbin/nginx"])?;
     eprintln!("created {T} from {OLD}; marker {marker}");
-    send(
-        h,
-        node,
-        Method::Post,
-        &["vzdump"],
-        &[
+    // Two older backups: one the user protects, one left to retention.
+    let dump = |protected: &str| {
+        vec![
             ("vmid", T.to_string()),
-            ("storage", st.into()),
-            ("mode", "stop".into()),
-            ("compress", "zstd".into()),
-            ("remove", "0".into()),
-        ],
-    )
-    .await?;
+            ("storage", st.to_string()),
+            ("mode", "stop".to_string()),
+            ("compress", "zstd".to_string()),
+            ("remove", "0".to_string()),
+            ("protected", protected.to_string()),
+        ]
+    };
+    send(h, node, Method::Post, &["vzdump"], &dump("1")).await?;
+    send(h, node, Method::Post, &["vzdump"], &dump("0")).await?;
     let older = backups(h, node, st).await?;
-    ensure(older.len() == 1, "an older backup exists")?;
-    eprintln!("older backup: {}", older[0]);
+    ensure(older.len() == 2, "two older backups exist")?;
+    let users = older[0].clone();
+    eprintln!("older backups: {older:?}; {users} protected by the user");
+    ensure(
+        protected(h, node, st).await? == [users.clone()],
+        "the user's backup is protected",
+    )?;
+    // With a retention limit the guest is already at (keep-last=1 on the
+    // run that proves this), an unprotected remove=0 backup is refused.
+    let prune = h
+        .request(Method::Get, "/storage", &[])
+        .await
+        .map_err(|e| e.to_string())?
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["storage"] == st)
+        .and_then(|s| s["prune-backups"].as_str().map(str::to_string));
+    eprintln!("retention of {st}: {prune:?}");
+    if prune.as_deref() == Some("keep-last=1") {
+        let e = send(h, node, Method::Post, &["vzdump"], &dump("0")).await;
+        eprintln!("unprotected at the limit: {e:?}");
+        ensure(
+            e.is_err() && backups(h, node, st).await? == older,
+            "at its retention limit, PVE refuses an unprotected backup",
+        )?;
+    }
 
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).map_err(|e| e.to_string())?;
     let old: ImageRef = OLD.parse().map_err(|_| "ref")?;
@@ -242,10 +266,14 @@ async fn flow(
     // The refused run still took its backup first, and kept it.
     let after = backups(h, node, st).await?;
     ensure(
-        after.len() == 2,
+        after.len() == older.len() + 1,
         "the refused run's backup was taken and kept",
     )?;
     ours.extend(after.into_iter().filter(|v| !older.contains(v)));
+    ensure(
+        protected(h, node, st).await? == [users.clone(), ours[0].clone()],
+        "the refused run's backup is protected, beside the user's",
+    )?;
 
     let out = update::run(h, reg, &o).await.map_err(|e| e.to_string())?;
     eprintln!("update: {out:?}");
@@ -257,6 +285,10 @@ async fn flow(
         ours.push(b.clone());
     }
     keeps(h, node, st, &older, &ours, 2).await?;
+    ensure(
+        protected(h, node, st).await? == [users.clone(), ours[1].clone()],
+        "the update's backup is protected and the earlier update's is not; the user's still is",
+    )?;
     ensure(
         inside(&["cat", "/data/marker"])? == marker,
         "marker survived the update",
@@ -284,6 +316,10 @@ async fn flow(
     ours = new_since(h, node, st, &older).await?;
     keeps(h, node, st, &older, &ours, 3).await?;
     ensure(
+        protected(h, node, st).await? == [users.clone(), ours[2].clone()],
+        "after the forced rollback only its backup and the user's are protected",
+    )?;
+    ensure(
         matches!(e, Some(UpdateError::RolledBack { .. })),
         "forced failure rolled back",
     )?;
@@ -308,6 +344,10 @@ async fn flow(
     eprintln!("commit: {out:?}");
     ours = new_since(h, node, st, &older).await?;
     keeps(h, node, st, &older, &ours, 4).await?;
+    ensure(
+        protected(h, node, st).await? == [users.clone(), ours[3].clone()],
+        "after commit only the last update's backup and the user's are protected",
+    )?;
     // What the storage's own retention would do now: nothing Concord did
     // pruned, whatever it marks.
     let marks = send(
@@ -351,6 +391,27 @@ async fn flow(
     Ok(())
 }
 
+/// The guest's protected backups on `st`, oldest first.
+async fn protected(h: &dyn PveApi, node: &str, st: &str) -> Result<Vec<String>, String> {
+    let list = send(
+        h,
+        node,
+        Method::Get,
+        &["storage", st, "content"],
+        &[("content", "backup".into()), ("vmid", T.to_string())],
+    )
+    .await?;
+    let mut v: Vec<(u64, String)> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["protected"].as_u64() == Some(1))
+        .filter_map(|e| Some((e["ctime"].as_u64()?, e["volid"].as_str()?.to_string())))
+        .collect();
+    v.sort();
+    Ok(v.into_iter().map(|(_, v)| v).collect())
+}
+
 /// The guest's backups on `st`, oldest first.
 async fn backups(h: &dyn PveApi, node: &str, st: &str) -> Result<Vec<String>, String> {
     let list = send(
@@ -384,7 +445,7 @@ async fn new_since(
         .collect())
 }
 
-/// The older backup and every backup the updates took are all still there.
+/// The older backups and every backup the updates took are all still there.
 async fn keeps(
     h: &dyn PveApi,
     node: &str,
@@ -397,7 +458,7 @@ async fn keeps(
     eprintln!("backups now: {now:?}");
     ensure(
         older.iter().chain(ours).all(|v| now.contains(v)) && ours.len() == want,
-        &format!("the older backup and the {want} taken by updates are kept"),
+        &format!("the older backups and the {want} taken by updates are kept"),
     )
 }
 
@@ -416,6 +477,17 @@ async fn cleanup(h: &dyn PveApi, cfg: &HarnessConfig, template: &str) {
             || volid == template
             || volid.contains(&format!("vztmpl/{}nginx", cfg.name_prefix));
         if ours {
+            if e["protected"].as_u64() == Some(1) {
+                let r = send(
+                    h,
+                    node,
+                    Method::Put,
+                    &["storage", st, "content", volid],
+                    &[("protected", "0".into())],
+                )
+                .await;
+                eprintln!("cleanup: unprotect {volid}: {r:?}");
+            }
             let r = send(
                 h,
                 node,

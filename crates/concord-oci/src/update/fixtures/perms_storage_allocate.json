@@ -1,0 +1,8 @@
+{
+ "/storage/bk1": {
+  "Datastore.Allocate": 1,
+  "Datastore.AllocateSpace": 1,
+  "Datastore.AllocateTemplate": 1,
+  "Datastore.Audit": 1
+ }
+}

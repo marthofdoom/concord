@@ -632,6 +632,7 @@ fn oci_update_writes_are_confined() {
             ("compress", "zstd"),
             ("remove", "0"),
             ("notes-template", "before {{guestname}}"),
+            ("protected", "1"),
         ]),
     )
     .unwrap();
@@ -650,6 +651,12 @@ fn oci_update_writes_are_confined() {
             ("vmid", "9181"),
             ("storage", "scratch"),
             ("notes-template", "a\nb"),
+        ]),
+        p(&[
+            ("vmid", "9181"),
+            ("storage", "scratch"),
+            ("remove", "0"),
+            ("protected", "yes"),
         ]),
         p(&[("all", "1"), ("storage", "scratch")]),
         p(&[]),
@@ -680,7 +687,26 @@ fn oci_update_writes_are_confined() {
             check_owned(Method::Delete, &content(bad), &[]).is_err(),
             "{bad}"
         );
+        assert!(
+            check_owned(Method::Put, &content(bad), &p(&[("protected", "0")])).is_err(),
+            "{bad}"
+        );
     }
+    // Only a scratch guest's backup, and only its protection.
+    let ours = content("scratch:backup/vzdump-lxc-9181-2026_11_29-10_00_00.tar.zst");
+    for v in ["0", "1"] {
+        check_owned(Method::Put, &ours, &p(&[("protected", v)])).unwrap();
+    }
+    for bad in [
+        p(&[("protected", "2")]),
+        p(&[("notes", "x")]),
+        p(&[("protected", "0"), ("notes", "x")]),
+        p(&[]),
+    ] {
+        assert!(check_owned(Method::Put, &ours, &bad).is_err(), "{bad:?}");
+    }
+    let tmpl = content("scratch:vztmpl/concord-it-x.tar");
+    assert!(check_owned(Method::Put, &tmpl, &p(&[("protected", "0")])).is_err());
 }
 
 fn check_owned(m: Method, path: &str, v: &[(&'static str, String)]) -> Result<(), Refusal> {

@@ -45,10 +45,24 @@ struct State {
     templates: BTreeMap<String, Value>,
     pull_image: Value,
     backups: Vec<Value>,
-    /// The backup storage's `prune-backups`, as `vzdump/defaults` reports it.
+    /// The backup storage's `prune-backups`.
     prune: String,
     /// Make the next vzdump task fail as PVE does at its retention limit.
     vzdump_fails: bool,
+    /// The status and log fixtures of the last vzdump task.
+    vzdump_result: Option<(&'static str, &'static str)>,
+    /// vzdump runs until its task is stopped; it then still writes its
+    /// archive, as PVE's did when the capture stopped one.
+    vzdump_hangs: bool,
+    hung_backup: Option<Value>,
+    /// Stopping the hung task does nothing.
+    stop_ignored: bool,
+    /// A vzdump of the guest shows in the token's active task list.
+    vzdump_active: bool,
+    /// The token holds Datastore.Allocate on the backup storage.
+    allocate: bool,
+    /// The backup storage's `max-protected-backups`.
+    max_protected: Option<i64>,
     /// Every write with its parameters, for checking what vzdump was sent.
     writes: Vec<(Method, String, BTreeMap<String, String>)>,
     calls: Vec<(Method, String)>,
@@ -151,34 +165,115 @@ impl State {
                     Ok(json!(v.to_string()))
                 }
             }
+            (Get, ["access", "permissions"]) if arg("path").starts_with("/storage/") => {
+                let mut privs = fixture(PERMS_STORAGE_ALLOCATE)["/storage/bk1"].clone();
+                if !self.allocate {
+                    privs.as_object_mut().unwrap().remove("Datastore.Allocate");
+                }
+                Ok(json!({ arg("path"): privs }))
+            }
             (Get, ["access", "permissions"]) => {
                 Ok(json!({ arg("path"): {"VM.Config.Options": 1} }))
             }
+            (Get, ["storage"]) => {
+                let mut bk = fixture(STORAGE_INDEX_CAP)[0].clone();
+                bk["storage"] = json!("bk");
+                let o = bk.as_object_mut().unwrap();
+                match self.max_protected {
+                    Some(n) => o.insert("max-protected-backups".into(), json!(n)),
+                    None => o.remove("max-protected-backups"),
+                };
+                Ok(json!([{"storage": "tank", "type": "lvmthin"}, bk]))
+            }
+            (Get, ["nodes", _, "tasks"]) => Ok(if self.vzdump_active {
+                fixture(TASKS_ACTIVE)
+            } else {
+                fixture(TASKS_NONE)
+            }),
+            (Delete, ["nodes", _, "tasks", u]) if u.contains(":vzdump:") => {
+                if self.stop_ignored {
+                    return Ok(fixture(TASK_DELETE));
+                }
+                if let Some(b) = self.hung_backup.take() {
+                    self.backups.push(b);
+                }
+                self.vzdump_hangs = false;
+                self.vzdump_result = Some((VZ_STOP_STATUS_AFTER, VZ_STOP_LOG));
+                Ok(fixture(TASK_DELETE))
+            }
+            (Put, ["nodes", _, "storage", _, "content", volid]) => {
+                let b = self
+                    .backups
+                    .iter_mut()
+                    .find(|b| b["volid"] == *volid)
+                    .ok_or_else(|| http(500, "no such volume"))?;
+                let o = b.as_object_mut().unwrap();
+                if arg("protected") == "1" {
+                    o.insert("protected".into(), json!(1));
+                } else {
+                    o.remove("protected");
+                }
+                Ok(fixture(CONTENT_PUT_PROTECTED))
+            }
             (Get, ["nodes", _, "status"]) => Ok(json!({"current-kernel": {"machine": "x86_64"}})),
             (Get, ["nodes", _, "tasks", u, "status"]) if u.contains(":vzdump:") => {
-                Ok(if self.vzdump_fails {
-                    fixture(VZ_STATUS_LIMIT)
+                Ok(if self.vzdump_hangs {
+                    fixture(VZ_STOP_STATUS_RUNNING)
                 } else {
-                    fixture(VZ_STATUS_DONE)
+                    fixture(self.vzdump_result.map_or(VZ_STATUS_DONE, |r| r.0))
                 })
             }
-            (Get, ["nodes", _, "tasks", _, "log"]) => Ok(fixture(VZ_LOG_LIMIT)),
+            (Get, ["nodes", _, "tasks", _, "log"]) => {
+                Ok(fixture(self.vzdump_result.map_or(VZ_LOG_LIMIT, |r| r.1)))
+            }
             (Get, ["nodes", _, "tasks", _, "status"]) => {
                 Ok(json!({"status": "stopped", "exitstatus": "OK"}))
             }
-            (Get, ["nodes", _, "vzdump", "defaults"]) => {
-                let mut d = fixture(VZ_DEFAULTS);
-                d["storage"] = json!(arg("storage"));
-                d["prune-backups"] = json!(self.prune);
-                Ok(d)
-            }
             (Post, ["nodes", _, "vzdump"]) => {
                 assert_eq!(arg("remove"), "0", "a backup that may prune");
-                if !self.vzdump_fails {
+                let vmid: u32 = arg("vmid").parse().unwrap();
+                let protected = arg("protected") == "1";
+                let own: Vec<&Value> = self
+                    .backups
+                    .iter()
+                    .filter(|b| {
+                        b["vmid"] == json!(vmid)
+                            && b["volid"]
+                                .as_str()
+                                .is_some_and(|v| v.starts_with(&format!("{}:", arg("storage"))))
+                            && b["subtype"].as_str().is_none_or(|t| t == "lxc")
+                    })
+                    .collect();
+                let held = own.iter().filter(|b| b["protected"] == json!(1)).count() as i64;
+                // VZDump.pm: protected=1 checks the protected cap and skips
+                // the retention limit; otherwise remove=0 hits that limit.
+                let limit: i64 = self
+                    .prune
+                    .split(',')
+                    .filter_map(|o| o.split_once('='))
+                    .filter(|(k, _)| k.starts_with("keep-") && *k != "keep-all")
+                    .map(|(_, v)| v.parse::<i64>().unwrap())
+                    .sum();
+                let cap = self
+                    .max_protected
+                    .unwrap_or(if self.allocate { -1 } else { 5 });
+                self.vzdump_result = if self.vzdump_fails {
+                    Some((VZ_STATUS_LIMIT, VZ_LOG_LIMIT))
+                } else if protected && cap > -1 && held >= cap {
+                    Some((VZ_CAP_STATUS, VZ_CAP_LOG))
+                } else if !protected
+                    && !self.prune.contains("keep-all=1")
+                    && limit > 0
+                    && own.len() as i64 - held >= limit
+                {
+                    Some((VZ_STATUS_LIMIT, VZ_LOG_LIMIT))
+                } else {
+                    Some((VZ_PROT_STATUS_DONE, VZ_PROT_LOG))
+                };
+                if self.vzdump_result.unwrap().0 == VZ_PROT_STATUS_DONE {
                     // Shaped like the entry PVE listed after the captured run.
-                    let mut e = fixture(VZ_CONTENT_AFTER)[2].clone();
+                    let mut e = fixture(VZ_CONTENT_PROT)[1].clone();
                     self.clock += 1;
-                    let vmid: u32 = arg("vmid").parse().unwrap();
                     e["vmid"] = json!(vmid);
                     e["ctime"] = json!(now_secs());
                     e["volid"] = json!(format!(
@@ -186,7 +281,15 @@ impl State {
                         arg("storage"),
                         self.clock
                     ));
-                    self.backups.push(e);
+                    e["notes"] = json!(arg("notes-template").replace("{{guestname}}", "web"));
+                    if !protected {
+                        e.as_object_mut().unwrap().remove("protected");
+                    }
+                    if self.vzdump_hangs {
+                        self.hung_backup = Some(e);
+                    } else {
+                        self.backups.push(e);
+                    }
                 }
                 Ok(fixture(VZ_POST))
             }
@@ -471,7 +574,6 @@ impl PveApi for Fake {
 
 // Responses captured from PVE 9.2.28 (a vzdump of a scratch container through
 // the API), with node, storage, user and guest name replaced.
-const VZ_DEFAULTS: &str = include_str!("fixtures/vzdump_defaults.json");
 const VZ_POST: &str = include_str!("fixtures/vzdump_post.json");
 const VZ_POST_LIMIT: &str = include_str!("fixtures/vzdump_post_limit.json");
 const VZ_STATUS_RUNNING: &str = include_str!("fixtures/vzdump_status_running.json");
@@ -480,7 +582,28 @@ const VZ_STATUS_LIMIT: &str = include_str!("fixtures/vzdump_status_limit.json");
 const VZ_LOG_LIMIT: &str = include_str!("fixtures/vzdump_log_limit.json");
 const VZ_CONTENT_BEFORE: &str = include_str!("fixtures/vzdump_content_before.json");
 const VZ_CONTENT_AFTER: &str = include_str!("fixtures/vzdump_content_after.json");
-const VZ_DEFAULTS_LIMIT: &str = include_str!("fixtures/vzdump_defaults_limit.json");
+// Captured from PVE 9.2.28 the same way: a protected vzdump at a retention
+// limit of one, the protected cap at one, unprotecting, the storage index and
+// permissions, and a vzdump stopped through DELETE tasks/{upid} (which still
+// wrote its archive: the signal interrupted only the guest's shutdown).
+const VZ_PROT_POST: &str = include_str!("fixtures/vzdump_prot_post.json");
+const VZ_PROT_STATUS_RUNNING: &str = include_str!("fixtures/vzdump_prot_status_running.json");
+const VZ_PROT_STATUS_DONE: &str = include_str!("fixtures/vzdump_prot_status_done.json");
+const VZ_PROT_LOG: &str = include_str!("fixtures/vzdump_prot_log.json");
+const VZ_CONTENT_PROT: &str = include_str!("fixtures/vzdump_content_prot.json");
+const VZ_CONTENT_UNPROT: &str = include_str!("fixtures/vzdump_content_unprot.json");
+const VZ_CAP_STATUS: &str = include_str!("fixtures/vzdump_cap_status.json");
+const VZ_CAP_LOG: &str = include_str!("fixtures/vzdump_cap_log.json");
+const CONTENT_PUT_PROTECTED: &str = include_str!("fixtures/content_put_protected.json");
+const STORAGE_INDEX: &str = include_str!("fixtures/storage_index.json");
+const STORAGE_INDEX_CAP: &str = include_str!("fixtures/storage_index_cap.json");
+const PERMS_STORAGE_ALLOCATE: &str = include_str!("fixtures/perms_storage_allocate.json");
+const TASKS_ACTIVE: &str = include_str!("fixtures/tasks_active_vzdump.json");
+const TASKS_NONE: &str = include_str!("fixtures/tasks_active_none.json");
+const TASK_DELETE: &str = include_str!("fixtures/task_delete.json");
+const VZ_STOP_STATUS_RUNNING: &str = include_str!("fixtures/vzdump_stop_status_running.json");
+const VZ_STOP_STATUS_AFTER: &str = include_str!("fixtures/vzdump_stop_status_after.json");
+const VZ_STOP_LOG: &str = include_str!("fixtures/vzdump_stop_log.json");
 
 fn fixture(s: &str) -> Value {
     serde_json::from_str(s).unwrap()
