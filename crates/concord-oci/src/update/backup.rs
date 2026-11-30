@@ -20,7 +20,24 @@
 //! are unprotected (`PUT .../content/{volid} protected=0`, VM.Backup and
 //! AllocateSpace via Storage.pm check_volume_access), and retention applies
 //! to them again. Only backups on Concord's own list are ever unprotected; one
-//! the user protected is never touched.
+//! the user protected is never touched. The list records what the storage
+//! listed for each (ctime, size, notes naming the guest), and a backup that no
+//! longer matches stays protected: its name reused, its notes edited, or its
+//! VMID now a guest's with another hostname. A guest that reuses both the
+//! VMID and the hostname looks like the old one; nothing PVE lists for a
+//! container tells them apart.
+//!
+//! When Concord's own backups fill the cap, room is made just before vzdump,
+//! so for that run the guest has no protected Concord backup. Each one is
+//! journaled once it is found still protected and matching, just before it
+//! is unprotected; if no new backup comes of the run, undo (and recover after
+//! a crash) protects them again and puts them back on the list, so the guest
+//! is never left with fewer than before. One found already unprotected, or no
+//! longer matching, is never journaled: undo protects again only what
+//! Concord itself unprotected, not a backup the owner unprotected. The one
+//! exception is a crash between the journal write and the unprotect: if the
+//! owner unprotects it before recover, recover protects it again, since
+//! Concord cannot tell its own unprotect from theirs. That errs on the safe side.
 //!
 //! The backup is the user's from the moment it exists: rollback, recover and
 //! commit never delete it.
@@ -31,7 +48,9 @@ use concord_pve::{api_path, wait_for_task, Method, TaskOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::journal::{protected_path, read_protected, write_protected, ProtectedBackup};
+use super::journal::{
+    protected_path, read_protected, write_protected, BackupStamp, ProtectedBackup,
+};
 use super::{now_secs, state, Ctx, Pve, Step, UpdateError, UpdateOptions};
 
 /// vzdump's snapshot mode: the guest keeps running. A storage that cannot
@@ -78,6 +97,13 @@ pub struct BackupJournal {
     /// the guest stays within the storage's protected-backup cap.
     #[serde(default)]
     pub release_first: Vec<String>,
+    /// The list entries of `release_first` that Concord unprotects,
+    /// journaled just before each unprotect. Undo protects them again
+    /// unless the run left a new backup. Emptied in the same journal write
+    /// that records the new backup, and one by one as undo protects them
+    /// again, so a non-empty list always means "not settled yet".
+    #[serde(default)]
+    pub unprotected_first: Vec<ProtectedBackup>,
     /// What became of the earlier updates' protected backups, in words.
     #[serde(default)]
     pub released: Vec<String>,
@@ -109,12 +135,31 @@ impl BackupJournal {
 /// One of the guest's backups as the storage lists it.
 struct Listed {
     volid: String,
-    ctime: u64,
+    ctime: Option<u64>,
+    size: Option<u64>,
     protected: bool,
     /// A container backup, or one of no stated type: what vzdump counts
     /// against the guest's caps.
     own_type: bool,
     notes: String,
+}
+
+/// What became of a backup Concord tried to unprotect.
+#[derive(Debug)]
+pub(super) enum Released {
+    Unprotected(String),
+    /// Not protected any more (or gone): it is off the list.
+    Gone(String),
+    /// It no longer matches its entry, so it stays protected and listed.
+    Kept(String),
+}
+
+impl Released {
+    pub(super) fn note(self) -> String {
+        match self {
+            Released::Unprotected(n) | Released::Gone(n) | Released::Kept(n) => n,
+        }
+    }
 }
 
 fn truthy(v: &Value) -> bool {
@@ -137,13 +182,90 @@ async fn listed(p: &Pve<'_>, storage: &str, vmid: u32) -> Result<Vec<Listed>, St
         .filter_map(|e| {
             Some(Listed {
                 volid: e["volid"].as_str()?.to_string(),
-                ctime: e["ctime"].as_u64().unwrap_or(0),
+                ctime: e["ctime"].as_u64(),
+                size: e["size"].as_u64(),
                 protected: truthy(&e["protected"]),
                 own_type: e["subtype"].as_str().is_none_or(|s| s == "lxc"),
                 notes: e["notes"].as_str().unwrap_or_default().to_string(),
             })
         })
         .collect())
+}
+
+/// The name vzdump puts in `{{guestname}}` for a container (VZDump/LXC.pm:
+/// its hostname, or `CT<vmid>` when it has none).
+pub(super) fn guest_name(cfg: &Value, vmid: u32) -> String {
+    cfg["hostname"]
+        .as_str()
+        .filter(|h| !h.is_empty())
+        .map_or_else(|| format!("CT{vmid}"), str::to_string)
+}
+
+/// The notes an update's backup of `guest` following `reference` carries.
+fn notes_for(guest: &str, reference: &str) -> String {
+    format!(
+        "{NOTES_PREFIX} {guest} to {}",
+        reference.replace(['\n', '\\'], " ")
+    )
+}
+
+/// Why the listed backup `b` may not be the one `e` put on Concord's list,
+/// for the guest now named `guest`; None when everything still matches.
+fn mismatch(e: &ProtectedBackup, b: &Listed, guest: &str) -> Option<String> {
+    let want = notes_for(guest, &e.reference);
+    if b.notes != want {
+        return Some(format!(
+            "its notes read {:?}, not {want:?} (edited, or the VMID is another guest's now)",
+            b.notes
+        ));
+    }
+    match &e.stamp {
+        Some(st) if st.notes != b.notes => Some(format!(
+            "its notes changed from {:?} to {:?}",
+            st.notes, b.notes
+        )),
+        Some(st) if (st.ctime, st.size) != (b.ctime, b.size) => Some(format!(
+            "the storage lists ctime {:?} and size {:?}, not the {:?} and {:?} Concord recorded",
+            b.ctime, b.size, st.ctime, st.size
+        )),
+        Some(_) => None,
+        // A list from before the stamp: the backup must at least be older
+        // than its place on the list.
+        None if b.ctime.is_none_or(|c| c > e.since) => Some(format!(
+            "its ctime {:?} is not before it went on Concord's list ({})",
+            b.ctime, e.since
+        )),
+        None => None,
+    }
+}
+
+/// Backups of this VMID that Concord protected for a guest on another node
+/// and that this storage lists: the same guest moved here, or another host's
+/// guest with the same VMID on a shared storage. Which, Concord cannot tell,
+/// so they are reported and left protected.
+fn elsewhere(o: &UpdateOptions, l: &[Listed], notes: &mut Vec<String>) {
+    let suffix = format!("-{}.json", o.vmid);
+    let Ok(dir) = std::fs::read_dir(&o.journal_dir) else {
+        return;
+    };
+    for f in dir.flatten() {
+        let name = f.file_name();
+        let Some(node) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("protected-")?.strip_suffix(&suffix))
+            .filter(|n| *n != o.node)
+        else {
+            continue;
+        };
+        for e in read_protected(&f.path()).unwrap_or_default() {
+            if l.iter().any(|b| b.volid == e.volid) {
+                notes.push(format!(
+                    "{} was protected by an update of guest {} on node {node}; Concord leaves it protected here. If this is that guest, moved, unprotect it by hand once it is not needed",
+                    e.volid, o.vmid
+                ));
+            }
+        }
+    }
 }
 
 fn takes_backups(s: &Value) -> bool {
@@ -205,11 +327,13 @@ pub(super) async fn protected_cap(p: &Pve<'_>, sid: &str) -> Result<(Option<u64>
 }
 
 /// Where the update's backup comes from, or the reasons it cannot be had.
-/// `storages` is the node's storage list. Changes nothing.
+/// `storages` is the node's storage list; `guest` the name vzdump gives the
+/// guest. Changes nothing.
 pub(super) async fn plan(
     p: &Pve<'_>,
     o: &UpdateOptions,
     storages: &Value,
+    guest: &str,
     why: &mut Vec<String>,
     notes: &mut Vec<String>,
 ) -> Option<BackupJournal> {
@@ -220,8 +344,9 @@ pub(super) async fn plan(
                 continue;
             };
             for b in listed(p, sid, o.vmid).await.unwrap_or_default() {
-                if newest.as_ref().is_none_or(|(n, _, _)| b.ctime > *n) {
-                    newest = Some((b.ctime, b.volid, sid.to_string()));
+                let t = b.ctime.unwrap_or(0);
+                if newest.as_ref().is_none_or(|(n, _, _)| t > *n) {
+                    newest = Some((t, b.volid, sid.to_string()));
                 }
             }
         }
@@ -271,7 +396,11 @@ pub(super) async fn plan(
             Vec::new()
         }
     };
-    match (protected_cap(p, sid).await, listed(p, sid, o.vmid).await) {
+    let listing = listed(p, sid, o.vmid).await;
+    if let Ok(l) = &listing {
+        elsewhere(o, l, notes);
+    }
+    match (protected_cap(p, sid).await, listing) {
         (Err(e), _) | (_, Err(e)) => why.push(format!(
             "the protected backups of the guest on {sid:?} cannot be counted ({e})"
         )),
@@ -280,9 +409,12 @@ pub(super) async fn plan(
             // vzdump counts the guest's protected backups of its own type.
             let mut held: Vec<&Listed> = l.iter().filter(|b| b.protected && b.own_type).collect();
             held.sort_by_key(|b| b.ctime);
-            let (mine, theirs): (Vec<&Listed>, Vec<&Listed>) = held
-                .iter()
-                .partition(|b| ours.iter().any(|r| r.volid == b.volid));
+            // Only a backup that still matches its list entry is Concord's
+            // to unprotect; any other counts as the user's.
+            let (mine, theirs): (Vec<&Listed>, Vec<&Listed>) = held.iter().partition(|b| {
+                ours.iter()
+                    .any(|r| r.volid == b.volid && mismatch(r, b, guest).is_none())
+            });
             let have = held.len() as u64;
             if cap == 0 {
                 why.push(format!(
@@ -329,16 +461,26 @@ impl Ctx<'_> {
         protected_path(&self.o.journal_dir, &self.j.node, self.j.vmid)
     }
 
-    /// Puts `volid` on Concord's list of the backups it protected.
-    pub(super) fn remember(&self, volid: &str) -> Result<(), UpdateError> {
+    /// The list entry for a backup of this update, as the storage lists it.
+    fn entry(&self, b: &Listed) -> ProtectedBackup {
+        ProtectedBackup {
+            volid: b.volid.clone(),
+            reference: self.j.reference.clone(),
+            since: now_secs(),
+            stamp: Some(BackupStamp {
+                ctime: b.ctime,
+                size: b.size,
+                notes: b.notes.clone(),
+            }),
+        }
+    }
+
+    /// Puts a backup on Concord's list of the backups it protected.
+    pub(super) fn remember(&self, e: ProtectedBackup) -> Result<(), UpdateError> {
         let path = self.protected_list();
         let mut list = read_protected(&path)?;
-        if !list.iter().any(|e| e.volid == volid) {
-            list.push(ProtectedBackup {
-                volid: volid.to_string(),
-                reference: self.j.reference.clone(),
-                since: now_secs(),
-            });
+        if !list.iter().any(|x| x.volid == e.volid) {
+            list.push(e);
             write_protected(&path, &list)?;
         }
         Ok(())
@@ -352,48 +494,152 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Unprotects a backup an earlier update protected, so the storage's
-    /// retention applies to it again. Refuses one that is not on Concord's
-    /// list: a backup the user protected is never touched.
-    pub(super) async fn release(&self, volid: &str) -> Result<String, UpdateError> {
-        if !read_protected(&self.protected_list())?
-            .iter()
-            .any(|e| e.volid == volid)
-        {
+    /// Whether a backup on Concord's list may be unprotected: Ok with its
+    /// entry and storage when it is still protected and matches the entry;
+    /// otherwise what became of it. Refuses one that is not on the list: a
+    /// backup the user protected is never touched. Changes nothing.
+    async fn release_check(
+        &self,
+        volid: &str,
+    ) -> Result<Result<(ProtectedBackup, String), Released>, UpdateError> {
+        let Some(entry) = read_protected(&self.protected_list())?
+            .into_iter()
+            .find(|e| e.volid == volid)
+        else {
             return Err(state(format!(
                 "{volid} is not on Concord's list of protected backups; leaving it alone"
             )));
-        }
+        };
         let vmid = self.j.vmid;
         let storage = volid.split_once(':').map_or(volid, |(s, _)| s);
-        let find = |l: Vec<Listed>| l.into_iter().find(|b| b.volid == volid);
-        let now = find(listed(&self.p, storage, vmid).await.map_err(state)?);
-        let note = match now {
-            None => format!("{volid}, protected by an earlier update, is no longer on its storage"),
-            Some(b) if !b.protected => {
-                format!("{volid}, protected by an earlier update, was already unprotected")
-            }
-            Some(_) => {
-                self.p
-                    .send(
-                        Method::Put,
-                        &["storage", storage, "content", volid],
-                        &[("protected", "0".into())],
-                    )
-                    .await?;
-                let after = find(listed(&self.p, storage, vmid).await.map_err(state)?);
-                if after.is_some_and(|b| b.protected) {
-                    return Err(state(format!(
-                        "{volid} is still protected after unprotecting it"
-                    )));
+        let now = listed(&self.p, storage, vmid)
+            .await
+            .map_err(state)?
+            .into_iter()
+            .find(|b| b.volid == volid);
+        Ok(match now {
+            None => Err(Released::Gone(format!(
+                "{volid}, protected by an earlier update, is no longer on its storage"
+            ))),
+            Some(b) if !b.protected => Err(Released::Gone(format!(
+                "{volid}, protected by an earlier update, was already unprotected"
+            ))),
+            Some(b) => {
+                let guest = guest_name(&self.p.config(vmid).await?, vmid);
+                match mismatch(&entry, &b, &guest) {
+                    Some(why) => Err(Released::Kept(format!(
+                        "{volid} is on Concord's list but no longer matches what Concord recorded: {why}. It stays protected; unprotect it by hand if it is not needed"
+                    ))),
+                    None => Ok((entry, storage.to_string())),
                 }
-                format!(
-                    "{volid}, protected by an earlier update, is unprotected; the storage's retention applies to it again"
-                )
             }
-        };
+        })
+    }
+
+    /// Sends the unprotect for a backup `release_check` passed.
+    async fn send_unprotect(&self, volid: &str, storage: &str) -> Result<(), UpdateError> {
+        self.p
+            .send(
+                Method::Put,
+                &["storage", storage, "content", volid],
+                &[("protected", "0".into())],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// After the unprotect: the storage must list it unprotected; then it
+    /// is off Concord's list.
+    async fn confirm_unprotected(
+        &self,
+        volid: &str,
+        storage: &str,
+    ) -> Result<Released, UpdateError> {
+        let after = listed(&self.p, storage, self.j.vmid)
+            .await
+            .map_err(state)?
+            .into_iter()
+            .find(|b| b.volid == volid);
+        if after.is_some_and(|b| b.protected) {
+            return Err(state(format!(
+                "{volid} is still protected after unprotecting it"
+            )));
+        }
         self.forget(volid)?;
-        Ok(note)
+        Ok(Released::Unprotected(format!(
+            "{volid}, protected by an earlier update, is unprotected; the storage's retention applies to it again"
+        )))
+    }
+
+    /// Unprotects a backup an earlier update protected, so the storage's
+    /// retention applies to it again. Refuses one that is not on Concord's
+    /// list: a backup the user protected is never touched. One that no
+    /// longer matches its entry is kept protected and on the list; one gone
+    /// or already unprotected comes off the list.
+    pub(super) async fn release(&self, volid: &str) -> Result<Released, UpdateError> {
+        match self.release_check(volid).await? {
+            Ok((_, storage)) => {
+                self.send_unprotect(volid, &storage).await?;
+                self.confirm_unprotected(volid, &storage).await
+            }
+            Err(r @ Released::Kept(_)) => Ok(r),
+            Err(r) => {
+                self.forget(volid)?;
+                Ok(r)
+            }
+        }
+    }
+
+    /// Protects again a backup unprotected to make room for a backup that
+    /// did not come, and puts its entry back on the list. Errors keep the
+    /// journal, so recover tries again.
+    async fn reprotect(&self, e: &ProtectedBackup) -> Result<String, UpdateError> {
+        let vmid = self.j.vmid;
+        let volid = e.volid.as_str();
+        let storage = volid.split_once(':').map_or(volid, |(s, _)| s);
+        let find = |l: Vec<Listed>| l.into_iter().find(|b| b.volid == volid);
+        let Some(b) = find(listed(&self.p, storage, vmid).await.map_err(state)?) else {
+            return Ok(format!(
+                "{volid}, unprotected to make room for this update's backup, is no longer on its storage"
+            ));
+        };
+        if let Some(st) = e.stamp.as_ref() {
+            if (st.ctime, st.size) != (b.ctime, b.size) {
+                return Ok(format!(
+                    "{volid} was unprotected to make room for this update's backup, but the storage now lists another backup under that name; it is left as it is"
+                ));
+            }
+        }
+        let was = b.protected;
+        if !was {
+            let fail = |why: String| {
+                state(format!(
+                    "{volid} was unprotected to make room for this update's backup, which did not come, and protecting it again failed ({why}). Protect it by hand (or free room under the storage's max-protected-backups) and run recover again"
+                ))
+            };
+            self.p
+                .send(
+                    Method::Put,
+                    &["storage", storage, "content", volid],
+                    &[("protected", "1".into())],
+                )
+                .await
+                .map_err(|x| fail(x.to_string()))?;
+            let after = find(listed(&self.p, storage, vmid).await.map_err(state)?);
+            if !after.is_some_and(|b| b.protected) {
+                return Err(fail("the storage does not list it as protected".into()));
+            }
+        }
+        self.remember(e.clone())?;
+        Ok(if was {
+            format!(
+                "{volid}, which room-making tried to unprotect for this update's backup, which did not come, is protected and on Concord's list"
+            )
+        } else {
+            format!(
+                "{volid}, unprotected to make room for this update's backup, which did not come, is protected again and back on Concord's list"
+            )
+        })
     }
 
     /// The first ERROR line of a task's log, for the failure message.
@@ -429,17 +675,56 @@ impl Ctx<'_> {
             .collect();
         self.bk().before = before.clone();
         self.save(Step::BackingUp)?;
+        let room = |e: String| {
+            state(format!(
+                "making room under the protected-backup cap failed: {e}"
+            ))
+        };
         for v in &b.release_first {
-            let note = self.release(v).await.map_err(|e| {
-                state(format!(
-                    "making room under the protected-backup cap failed: {e}"
-                ))
-            })?;
+            let note = match self
+                .release_check(v)
+                .await
+                .map_err(|e| room(e.to_string()))?
+            {
+                // Preflight counted it as Concord's; without it there is no
+                // room, and vzdump would only fail at the cap.
+                Err(Released::Kept(n)) => return Err(room(n)),
+                // Gone or unprotected by someone else: Concord did not
+                // unprotect it, so undo must not protect it again. It is
+                // never journaled.
+                Err(r) => {
+                    self.forget(v)?;
+                    r.note()
+                }
+                Ok((e, storage)) => {
+                    // Journaled before the unprotect: whatever happens
+                    // next, undo knows what to protect again.
+                    if !self.bk().unprotected_first.iter().any(|x| &x.volid == v) {
+                        self.bk().unprotected_first.push(e);
+                    }
+                    if let Some(f) = &self.file {
+                        f.write(&self.j)?;
+                    }
+                    self.send_unprotect(v, &storage)
+                        .await
+                        .map_err(|e| room(e.to_string()))?;
+                    if self.o.faults.crash_after_unprotect {
+                        return Err(UpdateError::Crashed(Step::BackingUp));
+                    }
+                    self.confirm_unprotected(v, &storage)
+                        .await
+                        .map_err(|e| room(e.to_string()))?
+                        .note()
+                }
+            };
             self.progress(&note);
             self.bk().released.push(note);
             if let Some(f) = &self.file {
                 f.write(&self.j)?;
             }
+        }
+        if self.o.faults.crash_before_backup {
+            return Err(UpdateError::Crashed(Step::BackingUp));
         }
         self.progress(&format!(
             "backing up guest {vmid} to {storage} (vzdump, {BACKUP_MODE} mode, protected; older backups are not pruned)"
@@ -512,15 +797,14 @@ impl Ctx<'_> {
                 }
             }
         }
-        let new: Vec<String> = listed(&self.p, &storage, vmid)
+        let new: Vec<Listed> = listed(&self.p, &storage, vmid)
             .await
             .map_err(state)?
             .into_iter()
-            .map(|b| b.volid)
-            .filter(|v| !before.contains(v))
+            .filter(|b| !before.contains(&b.volid))
             .collect();
-        let volid = match new.as_slice() {
-            [v] => v.clone(),
+        let found = match new.as_slice() {
+            [v] => v,
             [] => {
                 return Err(state(format!(
                     "vzdump reported success but {storage} lists no new backup of guest {vmid}"
@@ -530,16 +814,27 @@ impl Ctx<'_> {
                 return Err(state(format!(
                     "{storage} lists {} new backups of guest {vmid} ({}); which is this update's cannot be told",
                     more.len(),
-                    more.join(", ")
+                    more.iter().map(|b| b.volid.as_str()).collect::<Vec<_>>().join(", ")
                 )))
             }
         };
+        let volid = found.volid.clone();
+        // The previous backup is released only for one that is protected.
+        if b.protected && !found.protected {
+            return Err(state(format!(
+                "vzdump was asked to protect {volid} but {storage} lists it unprotected; it is yours, and Concord releases nothing for it"
+            )));
+        }
         // On the list before the journal says done, so a crash in between
         // cannot leave a protected backup Concord forgets.
         if b.protected {
-            self.remember(&volid)?;
+            self.remember(self.entry(found))?;
         }
+        // The backups unprotected to make room are released for good: the
+        // new one stands in for them. Cleared in the write that records it,
+        // so no crash leaves a journal that has both.
         self.bk().volid = Some(volid.clone());
+        self.bk().unprotected_first.clear();
         self.save(Step::BackedUp)?;
         self.progress(&format!(
             "backup done in {} s: {volid}",
@@ -562,7 +857,7 @@ impl Ctx<'_> {
             .collect();
         for v in earlier {
             let note = match self.release(&v).await {
-                Ok(n) => n,
+                Ok(r) => r.note(),
                 Err(e) => format!(
                     "{v}, protected by an earlier update, could not be unprotected ({e}); the next update tries again"
                 ),
@@ -590,16 +885,12 @@ impl Ctx<'_> {
         }
         let vmid = self.j.vmid;
         // Without the task's id (a crash right after sending vzdump), the
-        // token's own running vzdump tasks for the guest stand in for it.
-        let running: Vec<String> = match &b.upid {
-            Some(u) => {
-                let st = self.p.get(&["tasks", u, "status"], &[]).await?;
-                if st["status"].as_str() == Some("running") {
-                    vec![u.clone()]
-                } else {
-                    Vec::new()
-                }
-            }
+        // token's own vzdump tasks for the guest that PVE has not archived
+        // stand in for it. That list also holds tasks that ended moments
+        // ago (Tasks.pm gives them their exit status), so each one's own
+        // status says whether it still runs.
+        let candidates: Vec<String> = match &b.upid {
+            Some(u) => vec![u.clone()],
             None => self
                 .p
                 .get(
@@ -614,9 +905,20 @@ impl Ctx<'_> {
                 .as_array()
                 .into_iter()
                 .flatten()
+                .filter(|t| {
+                    t["type"].as_str() == Some("vzdump")
+                        && t["id"].as_str() == Some(vmid.to_string().as_str())
+                })
                 .filter_map(|t| t["upid"].as_str().map(str::to_string))
                 .collect(),
         };
+        let mut running = Vec::new();
+        for u in candidates {
+            let st = self.p.get(&["tasks", &u, "status"], &[]).await?;
+            if st["status"].as_str() == Some("running") {
+                running.push(u);
+            }
+        }
         if !running.is_empty() {
             return Err(state(format!(
                 "the update's backup of guest {vmid} may still be running (task {}); nothing else was changed. Run recover again once it has ended, or stop the task first",
@@ -640,8 +942,9 @@ impl Ctx<'_> {
         let mut notes = Vec::new();
         match mine.as_slice() {
             [one] => {
-                self.remember(&one.volid)?;
+                self.remember(self.entry(one))?;
                 self.bk().volid = Some(one.volid.clone());
+                self.bk().unprotected_first.clear();
                 if let Some(f) = &self.file {
                     f.write(&self.j)?;
                 }
@@ -661,6 +964,16 @@ impl Ctx<'_> {
                 "backup {} appeared meanwhile; it is not this update's and is left alone",
                 l.volid
             ));
+        }
+        // No new backup stands in for the ones unprotected to make room.
+        if self.backup_volid().is_none() {
+            for e in b.unprotected_first {
+                notes.push(self.reprotect(&e).await?);
+                self.bk().unprotected_first.retain(|x| x.volid != e.volid);
+                if let Some(f) = &self.file {
+                    f.write(&self.j)?;
+                }
+            }
         }
         Ok(notes)
     }

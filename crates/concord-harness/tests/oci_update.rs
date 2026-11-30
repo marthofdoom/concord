@@ -3,7 +3,10 @@
 //! `<vmid> -- <cmd..>`, runs `cmd` inside that guest and prints its output
 //! (for instance an ssh to the node running `sudo pct exec`). It is used only
 //! to read a marker file and a checksum; every change goes through the
-//! harness token.
+//! harness token. With `CONCORD_IT_ROOT` (a command that runs its arguments as
+//! root on the node) and `max-protected-backups=2` on the storage, it also
+//! locks the guest just after room was made under the cap, so that update's
+//! vzdump fails.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -75,6 +78,21 @@ fn inside(cmd: &[&str]) -> Result<String, String> {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Runs `cmd` as root on the node through `CONCORD_IT_ROOT`, if it is set.
+fn root(cmd: &[&str]) -> Option<Result<String, String>> {
+    let exec = std::env::var("CONCORD_IT_ROOT").ok()?;
+    let mut parts = exec.split_whitespace();
+    let out = std::process::Command::new(parts.next()?)
+        .args(parts)
+        .args(cmd)
+        .output();
+    Some(match out {
+        Err(e) => Err(e.to_string()),
+        Ok(o) if !o.status.success() => Err(String::from_utf8_lossy(&o.stderr).into_owned()),
+        Ok(o) => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+    })
 }
 
 fn ensure(ok: bool, what: &str) -> Result<(), String> {
@@ -166,7 +184,16 @@ async fn flow(
         .flatten()
         .find(|s| s["storage"] == st)
         .and_then(|s| s["prune-backups"].as_str().map(str::to_string));
-    eprintln!("retention of {st}: {prune:?}");
+    let cap = h
+        .request(Method::Get, "/storage", &[])
+        .await
+        .map_err(|e| e.to_string())?
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["storage"] == st)
+        .and_then(|s| s["max-protected-backups"].as_u64());
+    eprintln!("retention of {st}: {prune:?}; max-protected-backups {cap:?}");
     if prune.as_deref() == Some("keep-last=1") {
         let e = send(h, node, Method::Post, &["vzdump"], &dump("0")).await;
         eprintln!("unprotected at the limit: {e:?}");
@@ -199,8 +226,17 @@ async fn flow(
     o.scratch_vmids = cfg.vmid_first..=cfg.vmid_last;
     o.scratch_pool = Some(cfg.pool.clone());
     o.backup_storage = Some(st.into());
-    o.progress = Some(update::Progress(std::sync::Arc::new(|m: &str| {
-        eprintln!("progress: {m}")
+    // Armed for the failing backup at the cap: once room is made, the guest
+    // is locked, which the preflight would have refused, so vzdump fails.
+    let lock_after_room = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = lock_after_room.clone();
+    let vmid = T.to_string();
+    o.progress = Some(update::Progress(std::sync::Arc::new(move |m: &str| {
+        eprintln!("progress: {m}");
+        if m.contains("is unprotected") && armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let r = root(&["pct", "set", &vmid, "--lock", "backup"]);
+            eprintln!("locked {vmid} after room was made: {r:?}");
+        }
     })));
     o.poll_interval = Duration::from_millis(500);
 
@@ -388,6 +424,68 @@ async fn flow(
         inside(&["cat", "/data/marker"])? == marker,
         "marker survived discarding the parked volumes",
     )?;
+
+    // At a cap of two, the user's backup and the last update's fill it, so
+    // the next update unprotects the latter to make room. Its vzdump then
+    // fails (the guest is locked); undo must protect it again.
+    if cap != Some(2) {
+        return Ok(());
+    }
+    if std::env::var_os("CONCORD_IT_ROOT").is_none() {
+        eprintln!("skipped the failing backup at the cap: CONCORD_IT_ROOT is not set");
+        return Ok(());
+    }
+    let last = ours[3].clone();
+    o.reference = Some(OLD.parse().map_err(|_| "ref")?);
+    let plan = update::preflight(h, reg, &o)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!("dry run at the cap:\n  {}", plan.summary().join("\n  "));
+    lock_after_room.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = update::run(h, reg, &o).await.err();
+    let unlocked = root(&["pct", "unlock", &v]);
+    eprintln!("failing backup at the cap: {e:?}; unlock: {unlocked:?}");
+    ensure(
+        plan.summary()
+            .iter()
+            .any(|l| l.contains(&last) && l.contains("unprotected just before")),
+        "the dry run makes room by unprotecting the last update's backup",
+    )?;
+    ensure(
+        matches!(&e, Some(UpdateError::Undone { undo, .. })
+            if undo.iter().any(|u| u.contains(&last) && u.contains("protected again"))),
+        "the failed backup is undone and the last update's backup protected again",
+    )?;
+    ensure(
+        protected(h, node, st).await? == [users.clone(), last.clone()],
+        "the user's and the last update's backups are protected, as before the run",
+    )?;
+    ensure(
+        new_since(h, node, st, &older).await? == ours,
+        "the failed run left no backup",
+    )?;
+    ensure(
+        inside(&["md5sum", "/usr/sbin/nginx"])? == sum_new,
+        "the guest still runs the new image",
+    )?;
+    // Back on the list: the next update unprotects it again.
+    o.reference = Some(OLD.parse().map_err(|_| "ref")?);
+    let out = update::run(h, reg, &o).await.map_err(|e| e.to_string())?;
+    eprintln!("update at the cap: {out:?}");
+    let Outcome::Verified {
+        backup: Some(b), ..
+    } = &out
+    else {
+        return Err("FAILED: update at the cap verified".into());
+    };
+    ensure(
+        protected(h, node, st).await? == [users.clone(), b.clone()],
+        "the next update at the cap unprotected the last one and protected its own",
+    )?;
+    let out = update::rollback(h, reg, &o)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!("rollback: {out:?}");
     Ok(())
 }
 
@@ -498,6 +596,9 @@ async fn cleanup(h: &dyn PveApi, cfg: &HarnessConfig, template: &str) {
             .await;
             eprintln!("cleanup: {volid}: {r:?}");
         }
+    }
+    if let Some(r) = root(&["pct", "unlock", &v]) {
+        eprintln!("cleanup: unlock {T}: {r:?}");
     }
     let _ = send(h, node, Method::Post, &["lxc", &v, "status", "stop"], &[]).await;
     let r = send(

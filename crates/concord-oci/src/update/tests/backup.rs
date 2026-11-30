@@ -42,6 +42,20 @@ fn on_list(w: &World) -> Vec<String> {
         .collect()
 }
 
+/// The list entry an update would have made for a listed backup.
+fn listed_entry(b: &Value, reference: &str) -> ProtectedBackup {
+    ProtectedBackup {
+        volid: b["volid"].as_str().unwrap().into(),
+        reference: reference.into(),
+        since: now_secs(),
+        stamp: Some(journal::BackupStamp {
+            ctime: b["ctime"].as_u64(),
+            size: b["size"].as_u64(),
+            notes: b["notes"].as_str().unwrap_or_default().into(),
+        }),
+    }
+}
+
 /// As the fake records it, decoded.
 fn content_path(volid: &str) -> String {
     format!("/nodes/{NODE}/storage/bk/content/{volid}")
@@ -263,7 +277,7 @@ async fn the_next_update_unprotects_the_previous_one_and_never_the_users() {
     // from it without a write.
     w.s().backups.retain(|b| b["volid"] != json!(second));
     let c = ctx(&w);
-    let n = c.release(&second).await.unwrap();
+    let n = c.release(&second).await.unwrap().note();
     assert!(n.contains("no longer on its storage"), "{n}");
     assert!(on_list(&w).is_empty());
     // And one that is not on the list is refused outright.
@@ -447,6 +461,7 @@ async fn recover_without_the_task_id_looks_for_a_running_vzdump() {
     // backup someone else took meanwhile is left alone and off the list.
     const ITS: &str = "bk:backup/vzdump-lxc-181-its.tar.zst";
     const OTHER: &str = "bk:backup/vzdump-lxc-181-job.tar.zst";
+    const KEPT: &str = "bk:backup/vzdump-lxc-181-kept.tar.zst";
     {
         let mut s = w.s();
         s.vzdump_active = false;
@@ -455,6 +470,10 @@ async fn recover_without_the_task_id_looks_for_a_running_vzdump() {
             "notes": "Concord: taken before updating web to docker.io/library/nginx:1.27"}));
         s.backups
             .push(json!({"volid": OTHER, "vmid": T, "ctime": 9, "notes": "nightly"}));
+        // Protected too, but by the user: only Concord's notes make it ours.
+        s.backups.push(
+            json!({"volid": KEPT, "vmid": T, "ctime": 9, "protected": 1, "notes": "by hand"}),
+        );
     }
     let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
         panic!()
@@ -469,6 +488,12 @@ async fn recover_without_the_task_id_looks_for_a_running_vzdump() {
         notes
             .iter()
             .any(|n| n.contains(OTHER) && n.contains("left alone")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(KEPT) && n.contains("left alone")),
         "{notes:?}"
     );
     assert_eq!(on_list(&w), [ITS]);
@@ -695,17 +720,21 @@ async fn captured_unprotect_is_verified_and_only_for_listed_backups() {
     let other = "bk1:backup/vzdump-lxc-9185-2026_11_30-19_36_23.tar.zst";
     let content = api_path(&["nodes", "node1", "storage", "bk1", "content"]).unwrap();
     let put = api_path(&["nodes", "node1", "storage", "bk1", "content", made]).unwrap();
+    let cfg = api_path(&["nodes", "node1", "lxc", "9185", "config"]).unwrap();
     let mock = MockPve::new()
+        .on(Method::Get, &cfg, json!({"hostname": "app1"}))
         .on(Method::Get, &content, fixture(VZ_CONTENT_PROT))
         .on(Method::Get, &content, fixture(VZ_CONTENT_UNPROT))
         .on(Method::Put, &put, fixture(CONTENT_PUT_PROTECTED));
     let mut c = ctx_on(&mock, &w, &o).await;
     c.j.vmid = 9185;
-    c.remember(made).unwrap();
+    c.j.reference = "docker.io/library/app:1".into();
+    c.remember(listed_entry(&fixture(VZ_CONTENT_PROT)[1], &c.j.reference))
+        .unwrap();
     let e = c.release(other).await.unwrap_err();
     assert!(e.to_string().contains("not on Concord's list"), "{e}");
     assert!(mock.calls().is_empty());
-    let n = c.release(made).await.unwrap();
+    let n = c.release(made).await.unwrap().note();
     assert!(n.contains("is unprotected"), "{n}");
     let calls = mock.calls();
     let put_call = calls.iter().find(|c| c.method == Method::Put).unwrap();
@@ -790,7 +819,16 @@ async fn captured_running_task_list_names_the_backup() {
     let mut o = opts_for_mock(&w);
     o.vmid = 9185;
     let tasks = api_path(&["nodes", "node1", "tasks"]).unwrap();
-    let mock = MockPve::new().on(Method::Get, &tasks, fixture(TASKS_ACTIVE));
+    let listed = fixture(TASKS_ACTIVE)[0]["upid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let status = api_path(&["nodes", "node1", "tasks", &listed, "status"]).unwrap();
+    // The captured list and that task's own status, read in the same run.
+    assert_eq!(fixture(VZ_STOP_STATUS_RUNNING)["upid"], json!(listed));
+    let mock = MockPve::new()
+        .on(Method::Get, &tasks, fixture(TASKS_ACTIVE))
+        .on(Method::Get, &status, fixture(VZ_STOP_STATUS_RUNNING));
     let mut c = ctx_on(&mock, &w, &o).await;
     c.j.vmid = 9185;
     c.j.step = Step::BackingUp;
@@ -816,4 +854,816 @@ async fn captured_running_task_list_names_the_backup() {
         .iter()
         .any(|l| l["t"] == "INFO: marking backup as protected"));
     assert_eq!(fixture(TASKS_NONE), json!([]));
+}
+
+/// Concord's list as it is on disk, entries whole.
+fn list_entries(w: &World) -> Vec<ProtectedBackup> {
+    journal::read_protected(&protected_path(&w.opts.journal_dir, NODE, T)).unwrap()
+}
+
+/// Every protect or unprotect sent, as (path, value).
+fn protect_puts(w: &World) -> Vec<(String, String)> {
+    w.s()
+        .writes
+        .iter()
+        .filter(|(m, p, _)| *m == Method::Put && p.contains("/content/"))
+        .map(|(_, p, a)| (p.clone(), a["protected"].clone()))
+        .collect()
+}
+
+/// A first update's backup protected and listed, rolled back, and the cap
+/// at one: the next update has to make room by unprotecting it first.
+async fn at_the_cap() -> (World, String) {
+    let w = world();
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.s().max_protected = Some(1);
+    (w, backup.unwrap())
+}
+
+#[tokio::test]
+async fn a_failed_backup_after_making_room_protects_the_earlier_one_again() {
+    let (w, first) = at_the_cap().await;
+    let entries = list_entries(&w);
+    w.s().vzdump_fails = true;
+    let n = w.s().writes.len();
+    let e = w.run().await.unwrap_err();
+    let UpdateError::Undone { undo, .. } = &e else {
+        panic!("{e}")
+    };
+    assert!(is_protected(&w, &first));
+    // Back on the list as it was, stamp and all.
+    assert_eq!(list_entries(&w), entries);
+    assert!(
+        undo.iter()
+            .any(|u| u.contains(&first) && u.contains("protected again")),
+        "{undo:?}"
+    );
+    let order: Vec<String> = writes(&w)[n..].to_vec();
+    assert_eq!(order.len(), 3, "{order:?}");
+    assert!(order[1].ends_with("/vzdump"), "{order:?}");
+    assert_eq!(
+        protect_puts(&w),
+        [
+            (content_path(&first), "0".to_string()),
+            (content_path(&first), "1".to_string())
+        ]
+    );
+    assert!(!w.journal());
+    w.assert_untouched();
+    // The next update makes room again and goes ahead.
+    w.s().vzdump_fails = false;
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    assert!(!is_protected(&w, &first));
+    assert_eq!(on_list(&w), [backup.unwrap()]);
+    // The new backup settles the room made: nothing is left for undo to
+    // protect again.
+    let (_, j) = JournalFile::open(&w.opts.journal_path()).unwrap();
+    assert!(j.backup.unwrap().unprotected_first.is_empty());
+}
+
+#[tokio::test]
+async fn a_crash_after_making_room_is_recovered_by_protecting_it_again() {
+    let (mut w, first) = at_the_cap().await;
+    let entries = list_entries(&w);
+    w.opts.faults.crash_before_backup = true;
+    assert!(matches!(
+        w.run().await,
+        Err(UpdateError::Crashed(Step::BackingUp))
+    ));
+    // The crash came after the unprotect: off the list, unprotected, and
+    // only the journal remembers it.
+    assert!(!is_protected(&w, &first));
+    assert!(on_list(&w).is_empty());
+    let (_, j) = JournalFile::open(&w.opts.journal_path()).unwrap();
+    assert_eq!(j.backup.unwrap().unprotected_first, entries);
+    w.opts.faults = Faults::default();
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    assert!(is_protected(&w, &first));
+    assert_eq!(list_entries(&w), entries);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&first) && n.contains("protected again")),
+        "{notes:?}"
+    );
+    assert!(!w.journal());
+    w.assert_untouched();
+}
+
+#[tokio::test]
+async fn an_unprotect_whose_answer_was_lost_is_protected_again() {
+    let (w, first) = at_the_cap().await;
+    w.s().fail = Some((Method::Put, first.clone(), When::After));
+    let n = w.s().writes.len();
+    let e = w.run().await.unwrap_err();
+    let UpdateError::Undone { cause, undo } = &e else {
+        panic!("{e}")
+    };
+    assert!(cause.contains("making room"), "{cause}");
+    assert!(is_protected(&w, &first));
+    assert_eq!(on_list(&w), std::slice::from_ref(&first));
+    assert!(
+        undo.iter().any(|u| u.contains("protected again")),
+        "{undo:?}"
+    );
+    // vzdump was never sent.
+    assert!(!writes(&w)[n..].iter().any(|c| c.ends_with("/vzdump")));
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn a_stopped_backup_that_wrote_its_archive_stands_in_for_the_released_one() {
+    let (mut w, first) = at_the_cap().await;
+    w.opts.backup_timeout = Duration::from_millis(300);
+    w.s().vzdump_hangs = true;
+    let e = w.run().await.unwrap_err();
+    assert!(matches!(&e, UpdateError::Undone { .. }), "{e}");
+    let made = backup_volids(&w).last().unwrap().clone();
+    assert_ne!(made, first);
+    // A protected backup of this update stands: nothing is protected again.
+    assert!(is_protected(&w, &made));
+    assert!(!is_protected(&w, &first));
+    assert_eq!(on_list(&w), [made]);
+    assert_eq!(protect_puts(&w).len(), 1);
+}
+
+#[tokio::test]
+async fn a_backup_that_no_longer_matches_its_entry_stays_protected() {
+    type Change = fn(&mut State, &str);
+    let cases: [(&str, Change); 5] = [
+        // Another guest now has the VMID: vzdump names it differently.
+        ("another guest", |s, _| {
+            s.guests
+                .get_mut(&T)
+                .unwrap()
+                .conf
+                .insert("hostname".into(), json!("other"));
+        }),
+        ("notes edited", |s, v| {
+            let b = s
+                .backups
+                .iter_mut()
+                .find(|b| b["volid"] == json!(v))
+                .unwrap();
+            b["notes"] = json!("keep: before the big migration");
+        }),
+        // The guest was renamed and the notes edited to say so, in
+        // Concord's own form: only the notes recorded at the time differ.
+        ("renamed, notes follow", |s, v| {
+            let g = s.guests.get_mut(&T).unwrap();
+            let old = g.conf["hostname"].as_str().unwrap().to_string();
+            g.conf.insert("hostname".into(), json!("renamed"));
+            let b = s
+                .backups
+                .iter_mut()
+                .find(|b| b["volid"] == json!(v))
+                .unwrap();
+            let notes = b["notes"].as_str().unwrap().replacen(&old, "renamed", 1);
+            assert_ne!(b["notes"], json!(notes));
+            b["notes"] = json!(notes);
+        }),
+        ("size", |s, v| {
+            let b = s
+                .backups
+                .iter_mut()
+                .find(|b| b["volid"] == json!(v))
+                .unwrap();
+            b["size"] = json!(b["size"].as_u64().unwrap() + 1);
+        }),
+        ("ctime", |s, v| {
+            let b = s
+                .backups
+                .iter_mut()
+                .find(|b| b["volid"] == json!(v))
+                .unwrap();
+            b["ctime"] = json!(b["ctime"].as_u64().unwrap() + 1);
+        }),
+    ];
+    for (what, change) in cases {
+        let w = world();
+        let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+            panic!()
+        };
+        let first = backup.unwrap();
+        rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+        change(&mut w.s(), &first);
+        // At a cap of one it counts as the user's: the update refuses.
+        w.s().max_protected = Some(1);
+        let Err(UpdateError::Refused(why)) = preflight(&w.fake, &w.images, &w.opts).await else {
+            panic!("{what}")
+        };
+        assert!(
+            why.iter()
+                .any(|r| r.contains(&first) && r.contains("did not protect")),
+            "{what}: {why:?}"
+        );
+        // Without the cap the update goes ahead and leaves it alone.
+        w.s().max_protected = None;
+        let out = w.run().await.unwrap();
+        let Outcome::Verified { backup, notes, .. } = &out else {
+            panic!("{what}: {out:?}")
+        };
+        assert!(is_protected(&w, &first), "{what}");
+        assert_eq!(
+            on_list(&w),
+            [first.clone(), backup.clone().unwrap()],
+            "{what}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(&first) && n.contains("no longer matches")),
+            "{what}: {notes:?}"
+        );
+        if what == "renamed, notes follow" {
+            assert!(
+                notes.iter().any(|n| n.contains("notes changed")),
+                "{what}: {notes:?}"
+            );
+        }
+        assert!(protect_puts(&w).is_empty(), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_from_before_the_stamp_loads_and_is_still_checked() {
+    let w = world();
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let first = backup.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    let path = protected_path(&w.opts.journal_dir, NODE, T);
+    let old = |since: u64| {
+        let e = &list_entries(&w)[0];
+        // Exactly the fields 0.3's list had.
+        json!([{ "volid": e.volid, "reference": e.reference, "since": since }]).to_string()
+    };
+    std::fs::write(&path, old(now_secs() + 1)).unwrap();
+    assert_eq!(list_entries(&w)[0].stamp, None);
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let second = backup.unwrap();
+    assert!(!is_protected(&w, &first));
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    // An entry older than its backup is not that backup.
+    std::fs::write(&path, old(1)).unwrap();
+    let Outcome::Verified { notes, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    assert!(is_protected(&w, &second));
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&second) && n.contains("not before")),
+        "{notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_new_backup_listed_unprotected_releases_nothing() {
+    let w = world();
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let first = backup.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.s().vzdump_unprotected = true;
+    let e = w.run().await.unwrap_err();
+    let UpdateError::Undone { cause, .. } = &e else {
+        panic!("{e}")
+    };
+    assert!(cause.contains("lists it unprotected"), "{cause}");
+    assert!(is_protected(&w, &first));
+    assert_eq!(on_list(&w), [first]);
+    assert!(protect_puts(&w).is_empty());
+}
+
+#[tokio::test]
+async fn recover_counts_only_running_vzdumps_of_the_guest() {
+    let mut w = world();
+    w.opts.faults.crash_after = Some(Step::BackingUp);
+    assert!(matches!(
+        w.run().await,
+        Err(UpdateError::Crashed(Step::BackingUp))
+    ));
+    w.opts.faults = Faults::default();
+    let ended = active_upid("181");
+    let other_type = format!("UPID:{NODE}:00000001:00000001:6B0DD050:vzcreate:181:root@pam:");
+    let other_guest = active_upid("999");
+    let running = format!("UPID:{NODE}:00000002:00000002:6B0DD051:vzdump:181:root@pam:");
+    {
+        let mut s = w.s();
+        // Not archived yet, so listed, but its own status says it ended.
+        s.active_tasks = Some(json!([
+            {"upid": ended, "type": "vzdump", "id": "181", "status": "RUNNING"},
+            {"upid": other_type, "type": "vzcreate", "id": "181", "status": "RUNNING"},
+            {"upid": other_guest, "type": "vzdump", "id": "999", "status": "RUNNING"},
+            {"upid": running, "type": "vzdump", "id": "181", "status": "RUNNING"},
+        ]));
+        s.running
+            .extend([other_type.clone(), other_guest.clone(), running.clone()]);
+    }
+    let e = recover(&w.fake, &w.images, &w.opts).await.unwrap_err();
+    let e = e.to_string();
+    assert!(
+        e.contains("may still be running") && e.contains(&running),
+        "{e}"
+    );
+    for u in [&ended, &other_type, &other_guest] {
+        assert!(!e.contains(u.as_str()), "{e}");
+    }
+    w.s().running.remove(&running);
+    let Outcome::Undone(_) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn a_backup_listed_for_another_node_is_reported_not_touched() {
+    let w = world();
+    // An update of a guest 181 on another node protected OLDER, on a
+    // storage this node lists too.
+    let elsewhere = protected_path(&w.opts.journal_dir, "pve-old", T);
+    journal::write_protected(
+        &elsewhere,
+        &[listed_entry(
+            &json!({"volid": OLDER, "ctime": 1, "notes": "x"}),
+            "docker.io/library/nginx:1.27",
+        )],
+    )
+    .unwrap();
+    w.s().backups[0]["protected"] = json!(1);
+    let plan = preflight(&w.fake, &w.images, &w.opts).await.unwrap();
+    assert!(
+        plan.summary().iter().any(|l| l.contains(OLDER)
+            && l.contains("node pve-old")
+            && l.contains("leaves it protected")),
+        "{:?}",
+        plan.summary()
+    );
+    w.run().await.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.run().await.unwrap();
+    assert!(is_protected(&w, OLDER));
+    assert!(!protect_puts(&w).iter().any(|(p, _)| p.contains(OLDER)));
+    assert_eq!(journal::read_protected(&elsewhere).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn another_types_protected_backup_does_not_count_against_the_cap() {
+    let w = world();
+    w.s().max_protected = Some(1);
+    w.s().backups.push(
+        json!({"volid": "bk:backup/vzdump-qemu-181-q.vma.zst", "vmid": T,
+        "ctime": 3, "protected": 1, "subtype": "qemu"}),
+    );
+    let plan = preflight(&w.fake, &w.images, &w.opts).await.unwrap();
+    assert!(plan.journal.backup.unwrap().release_first.is_empty());
+    w.run().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unprotect_that_does_not_take_keeps_the_backup_listed() {
+    let w = world();
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let first = backup.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.s().put_ignored = true;
+    let Outcome::Verified { backup, notes, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&first) && n.contains("still protected after unprotecting")),
+        "{notes:?}"
+    );
+    assert_eq!(on_list(&w), [first, backup.unwrap()]);
+}
+
+#[tokio::test]
+async fn a_stopped_backup_is_waited_for_before_undo_looks() {
+    // Stopping the task does not end it at once; it ends two reads later
+    // and still writes its archive.
+    let mut w = world();
+    w.opts.backup_timeout = Duration::from_secs(1);
+    w.s().vzdump_hangs = true;
+    w.s().stop_polls = 2;
+    let e = w.run().await.unwrap_err();
+    assert!(matches!(&e, UpdateError::Undone { .. }), "{e}");
+    let made = backup_volids(&w)[1].clone();
+    assert_eq!(on_list(&w), [made]);
+    assert!(!w.journal());
+}
+
+/// `run`, with `change` made to PVE between the preflight and the update.
+async fn run_after(w: &World, change: impl FnOnce(&mut State)) -> Result<Outcome, UpdateError> {
+    let plan = preflight(&w.fake, &w.images, &w.opts).await?;
+    change(&mut w.s());
+    let file = JournalFile::create(&w.opts.journal_path(), &plan.journal)?;
+    let mut c = Ctx {
+        p: pve(&w.fake, &w.opts),
+        api: &w.fake,
+        resolver: &w.images,
+        o: &w.opts,
+        file: Some(file),
+        j: plan.journal,
+    };
+    c.save(Step::Planned)?;
+    match c.prepare().await {
+        Ok(()) => c.complete().await,
+        Err(e @ UpdateError::Crashed(_)) => Err(e),
+        Err(e) => c.undo_and_report(e.to_string()).await,
+    }
+}
+
+/// The journal's backups unprotected to make room, as on disk.
+fn unprotected_first(w: &World) -> Vec<String> {
+    let (_, j) = JournalFile::open(&w.opts.journal_path()).unwrap();
+    j.backup
+        .unwrap()
+        .unprotected_first
+        .into_iter()
+        .map(|e| e.volid)
+        .collect()
+}
+
+fn listed_backup<'a>(s: &'a mut State, volid: &str) -> &'a mut Value {
+    s.backups
+        .iter_mut()
+        .find(|b| b["volid"] == json!(volid))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_crash_right_after_an_unprotect_is_recovered_from_the_journal() {
+    let (mut w, first) = at_the_cap().await;
+    let entries = list_entries(&w);
+    let n = w.s().writes.len();
+    w.opts.faults.crash_after_unprotect = true;
+    assert!(matches!(
+        w.run().await,
+        Err(UpdateError::Crashed(Step::BackingUp))
+    ));
+    // The unprotect took and nothing after it ran: the journal written
+    // before it is all that says it happened.
+    assert!(!is_protected(&w, &first));
+    assert_eq!(unprotected_first(&w), std::slice::from_ref(&first));
+    w.opts.faults = Faults::default();
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    assert!(is_protected(&w, &first));
+    assert_eq!(list_entries(&w), entries);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&first) && n.contains("protected again")),
+        "{notes:?}"
+    );
+    assert!(!writes(&w)[n..].iter().any(|c| c.ends_with("/vzdump")));
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn a_protect_again_that_does_not_take_keeps_the_journal() {
+    let (w, first) = at_the_cap().await;
+    let entries = list_entries(&w);
+    w.s().vzdump_fails = true;
+    w.s().protect_ignored.insert(first.clone());
+    let e = w.run().await.unwrap_err();
+    let UpdateError::UndoFailed { undo_error, .. } = &e else {
+        panic!("{e}")
+    };
+    assert!(
+        undo_error.contains(&first) && undo_error.contains("does not list it as protected"),
+        "{undo_error}"
+    );
+    assert!(!is_protected(&w, &first));
+    assert_eq!(unprotected_first(&w), std::slice::from_ref(&first));
+    // Once PVE takes it, recover finishes the job.
+    w.s().protect_ignored.clear();
+    let Outcome::Undone(_) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    assert!(is_protected(&w, &first));
+    assert_eq!(list_entries(&w), entries);
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn a_name_that_now_holds_another_backup_is_not_protected_again() {
+    let (mut w, first) = at_the_cap().await;
+    w.opts.faults.crash_before_backup = true;
+    assert!(matches!(
+        w.run().await,
+        Err(UpdateError::Crashed(Step::BackingUp))
+    ));
+    // The backup was pruned and another one took its name.
+    {
+        let mut s = w.s();
+        let b = listed_backup(&mut s, &first);
+        b["size"] = json!(b["size"].as_u64().unwrap() + 1);
+    }
+    w.opts.faults = Faults::default();
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&first) && n.contains("another backup under that name")),
+        "{notes:?}"
+    );
+    assert!(!is_protected(&w, &first));
+    assert!(on_list(&w).is_empty());
+    assert_eq!(protect_puts(&w), [(content_path(&first), "0".to_string())]);
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn a_backup_that_stops_matching_before_room_is_made_stops_the_update() {
+    let (w, first) = at_the_cap().await;
+    let n = w.s().writes.len();
+    let e = run_after(&w, |s| {
+        listed_backup(s, &first)["notes"] = json!("keep: before the big migration");
+    })
+    .await
+    .unwrap_err();
+    let UpdateError::Undone { cause, undo } = &e else {
+        panic!("{e}")
+    };
+    assert!(
+        cause.contains("making room") && cause.contains("no longer matches"),
+        "{cause}"
+    );
+    // Nothing was sent, and undo has nothing to protect again.
+    assert!(writes(&w)[n..].is_empty(), "{:?}", writes(&w));
+    assert!(!undo.iter().any(|u| u.contains(&first)), "{undo:?}");
+    assert!(is_protected(&w, &first));
+    assert_eq!(on_list(&w), [first]);
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn an_owners_unprotect_before_room_is_made_is_never_reversed() {
+    // Undo after a failed backup, and recover after a crash.
+    for crash in [false, true] {
+        let (mut w, first) = at_the_cap().await;
+        w.s().vzdump_fails = true;
+        w.opts.faults.crash_before_backup = crash;
+        let n = w.s().writes.len();
+        let out = run_after(&w, |s| {
+            listed_backup(s, &first)
+                .as_object_mut()
+                .unwrap()
+                .remove("protected");
+        })
+        .await;
+        let notes = if crash {
+            assert!(
+                matches!(out, Err(UpdateError::Crashed(Step::BackingUp))),
+                "{out:?}"
+            );
+            assert!(unprotected_first(&w).is_empty());
+            w.opts.faults = Faults::default();
+            let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+                panic!()
+            };
+            notes
+        } else {
+            let Err(UpdateError::Undone { undo, .. }) = out else {
+                panic!("{out:?}")
+            };
+            undo
+        };
+        assert!(!is_protected(&w, &first), "crash {crash}");
+        assert!(protect_puts(&w).is_empty(), "crash {crash}");
+        assert!(
+            !notes
+                .iter()
+                .any(|u| u.contains(&first) && u.contains("is protected")),
+            "crash {crash}: {notes:?}"
+        );
+        // It is off the list: no later update touches it either.
+        assert!(on_list(&w).is_empty(), "crash {crash}");
+        assert!(!writes(&w)[n..].iter().any(|c| c.starts_with("PUT")));
+        assert!(!w.journal());
+    }
+}
+
+#[tokio::test]
+async fn a_list_from_before_the_stamp_needs_a_ctime_before_its_entry() {
+    // (since relative to the backup's ctime, ctime listed, unprotected)
+    for (delta, has_ctime, released) in [(-1i64, true, false), (0, true, true), (1, false, false)] {
+        let w = world();
+        let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+            panic!()
+        };
+        let first = backup.unwrap();
+        rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+        let ctime = {
+            let mut s = w.s();
+            let b = listed_backup(&mut s, &first);
+            let c = b["ctime"].as_u64().unwrap();
+            if !has_ctime {
+                b.as_object_mut().unwrap().remove("ctime");
+            }
+            c
+        };
+        let e = &list_entries(&w)[0];
+        let since = ctime.checked_add_signed(delta).unwrap();
+        std::fs::write(
+            protected_path(&w.opts.journal_dir, NODE, T),
+            json!([{ "volid": e.volid, "reference": e.reference, "since": since }]).to_string(),
+        )
+        .unwrap();
+        let Outcome::Verified { notes, .. } = w.run().await.unwrap() else {
+            panic!()
+        };
+        let case = format!("since ctime{delta:+}, ctime listed {has_ctime}");
+        assert_eq!(is_protected(&w, &first), !released, "{case}");
+        assert_eq!(
+            notes
+                .iter()
+                .any(|n| n.contains(&first) && n.contains("not before")),
+            !released,
+            "{case}: {notes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_partly_protected_again_room_keeps_only_what_is_left_in_the_journal() {
+    // Two of Concord's backups protected at a cap of one: room-making
+    // unprotects both.
+    let w = world();
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let first = backup.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.s().put_ignored = true;
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let second = backup.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.s().put_ignored = false;
+    assert_eq!(on_list(&w), [first.clone(), second.clone()]);
+    let entries = list_entries(&w);
+    w.s().max_protected = Some(1);
+    w.s().vzdump_fails = true;
+    w.s().protect_ignored.insert(second.clone());
+    let e = w.run().await.unwrap_err();
+    assert!(matches!(&e, UpdateError::UndoFailed { .. }), "{e}");
+    assert!(is_protected(&w, &first));
+    assert!(!is_protected(&w, &second));
+    // The first is settled and out of the journal; only the second waits.
+    assert_eq!(unprotected_first(&w), std::slice::from_ref(&second));
+    w.s().protect_ignored.clear();
+    recover(&w.fake, &w.images, &w.opts).await.unwrap();
+    assert!(is_protected(&w, &first) && is_protected(&w, &second));
+    let mut got = list_entries(&w);
+    got.sort_by(|a, b| a.volid.cmp(&b.volid));
+    let mut want = entries;
+    want.sort_by(|a, b| a.volid.cmp(&b.volid));
+    assert_eq!(got, want);
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn an_unprotect_that_never_arrived_is_not_called_protected_again() {
+    let (w, first) = at_the_cap().await;
+    w.s().fail = Some((Method::Put, first.clone(), When::Before));
+    let e = w.run().await.unwrap_err();
+    let UpdateError::Undone { undo, .. } = &e else {
+        panic!("{e}")
+    };
+    assert!(
+        undo.iter()
+            .any(|u| u.contains(&first) && u.contains("tried to unprotect")),
+        "{undo:?}"
+    );
+    assert!(is_protected(&w, &first));
+    assert_eq!(on_list(&w), std::slice::from_ref(&first));
+    // The failed unprotect is the only one sent; no protect was needed.
+    assert_eq!(protect_puts(&w), [(content_path(&first), "0".to_string())]);
+}
+
+#[tokio::test]
+async fn a_room_made_backup_that_is_pruned_meanwhile_is_reported_gone_by_undo() {
+    let (w, first) = at_the_cap().await;
+    // A concurrent prune takes it while vzdump runs, and vzdump fails.
+    w.s().vzdump_fails = true;
+    w.s().pruned_by_vzdump.insert(first.clone());
+    let e = w.run().await.unwrap_err();
+    let UpdateError::Undone { undo, .. } = &e else {
+        panic!("{e}")
+    };
+    assert!(
+        undo.iter()
+            .any(|u| u.contains(&first) && u.contains("no longer on its storage")),
+        "{undo:?}"
+    );
+    // Only the room-making unprotect was sent.
+    assert_eq!(protect_puts(&w), [(content_path(&first), "0".to_string())]);
+    assert!(on_list(&w).is_empty());
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn a_room_made_backup_that_is_pruned_before_recover_is_reported_gone() {
+    let (mut w, first) = at_the_cap().await;
+    w.opts.faults.crash_before_backup = true;
+    assert!(matches!(
+        w.run().await,
+        Err(UpdateError::Crashed(Step::BackingUp))
+    ));
+    assert_eq!(unprotected_first(&w), std::slice::from_ref(&first));
+    w.s().backups.retain(|b| b["volid"] != json!(first));
+    w.opts.faults = Faults::default();
+    let Outcome::Undone(notes) = recover(&w.fake, &w.images, &w.opts).await.unwrap() else {
+        panic!()
+    };
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&first) && n.contains("no longer on its storage")),
+        "{notes:?}"
+    );
+    assert_eq!(protect_puts(&w), [(content_path(&first), "0".to_string())]);
+    assert!(on_list(&w).is_empty());
+    assert!(!w.journal());
+}
+
+#[tokio::test]
+async fn a_second_entry_that_stops_matching_stops_the_update_and_undo_protects_the_first() {
+    // Two of Concord's backups protected at a cap of one: room-making
+    // unprotects the first, then finds the second changed.
+    let w = world();
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let first = backup.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.s().put_ignored = true;
+    let Outcome::Verified { backup, .. } = w.run().await.unwrap() else {
+        panic!()
+    };
+    let second = backup.unwrap();
+    rollback(&w.fake, &w.images, &w.opts).await.unwrap();
+    w.s().put_ignored = false;
+    w.s().max_protected = Some(1);
+    let n = w.s().writes.len();
+    let plan = preflight(&w.fake, &w.images, &w.opts).await.unwrap();
+    let release = plan.journal.backup.unwrap().release_first;
+    assert_eq!(release.len(), 2, "{release:?}");
+    assert_eq!(
+        release.iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([&first, &second])
+    );
+    let (a, b) = (release[0].clone(), release[1].clone());
+    let e = run_after(&w, |s| {
+        listed_backup(s, &b)["notes"] = json!("keep: before the big migration");
+    })
+    .await
+    .unwrap_err();
+    let UpdateError::Undone { cause, undo } = &e else {
+        panic!("{e}")
+    };
+    assert!(
+        cause.contains("making room") && cause.contains("no longer matches"),
+        "{cause}"
+    );
+    // vzdump was never sent; the first is protected again, the second
+    // was never touched.
+    assert!(!writes(&w)[n..].iter().any(|c| c.ends_with("/vzdump")));
+    assert!(is_protected(&w, &a) && is_protected(&w, &b));
+    assert!(
+        undo.iter()
+            .any(|u| u.contains(&a) && u.contains("protected again")),
+        "{undo:?}"
+    );
+    assert!(!undo.iter().any(|u| u.contains(&b)), "{undo:?}");
+    assert_eq!(
+        protect_puts(&w)[protect_puts(&w).len() - 2..],
+        [
+            (content_path(&a), "0".to_string()),
+            (content_path(&a), "1".to_string())
+        ]
+    );
+    assert!(!w.journal());
 }
