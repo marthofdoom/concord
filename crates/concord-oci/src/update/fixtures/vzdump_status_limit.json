@@ -1,0 +1,13 @@
+{
+ "exitstatus": "job errors",
+ "id": "9183",
+ "node": "node1",
+ "pid": 3100323,
+ "pstart": 57943434,
+ "starttime": 1796065762,
+ "status": "stopped",
+ "tokenid": "token-1",
+ "type": "vzdump",
+ "upid": "UPID:node1:002F4EA3:0374258A:6B0DC9E2:vzdump:9183:user1@pve!token-1:",
+ "user": "user1@pve"
+}

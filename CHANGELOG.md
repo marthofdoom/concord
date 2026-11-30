@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+- **`oci update` takes its own backup.** Before it changes anything, the update
+  runs `vzdump` of the guest (snapshot mode) to the target config's new
+  `backup_storage`, or to `--backup-storage S`. It waits for the backup to
+  finish and checks that it is listed on that storage. If the backup fails,
+  nothing is changed. The output shows the progress and the backup's volume
+  id, and `--dry-run` says "would back up to S". In 0.2.x the update only
+  looked for a backup newer than 24 hours and refused otherwise, so a guest
+  that is backed up weekly was refused on most days.
+- The update's backup never prunes older backups. It is sent with `remove=0`,
+  because a manual vzdump otherwise applies the storage's `prune-backups`
+  retention. `prune-backups=keep-all=1` would need `Datastore.Allocate`, which
+  the update token does not hold. If the storage has a retention limit and the
+  guest is already at it, PVE would refuse the backup, so the preflight refuses
+  first and explains why. Rollback, recover and commit never delete the
+  backup, and only the storage's own retention prunes it.
+- `--reuse-backup-hours N` skips the new backup when the guest already has one
+  newer than N hours. Otherwise the update takes one anyway and does not refuse.
+  `--backup-max-age-hours` is kept as a deprecated, hidden alias with that
+  meaning. It no longer refuses, and without it there is no 24-hour default:
+  every update takes a backup.
+- **Action needed:** add `backup_storage = "S"` to the target file, where S is
+  one of the update token's `--storage` values. Those storages already have the
+  grants vzdump needs. Without a backup storage, the preflight refuses unless
+  `--reuse-backup-hours` finds a recent backup.
+- The update journal records the backup (new `backup` field and steps
+  `backing-up` and `backed-up`). Journals written by 0.2.x still load.
+- Test harness: a confined `vzdump` must pass `remove=0` and may carry a
+  `notes-template`.
+
 ## 0.2.1
 
 **Upgrade the host agent together with `concordctl`.** A 0.2.1 `concordctl`

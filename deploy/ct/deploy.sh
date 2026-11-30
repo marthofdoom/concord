@@ -211,10 +211,15 @@ acl_state() {
 #   VM.Config.Options  PUT entrypoint, env, revert; the scratch's description
 #   VM.Config.Network  the scratch container's hostname
 #   VM.PowerMgmt       status/start, /stop, /reboot
-#   VM.Backup          seeing the guest's backups (the preflight wants a recent one)
-# On each --storage (root volumes and backups):
-#   Datastore.AllocateSpace  the scratch rootfs; listing backups (with VM.Backup)
+#   VM.Backup          POST /nodes/{n}/vzdump of the guest (each update backs it
+#                      up first); listing its backups
+# On each --storage (root volumes and backups; the target config's
+# backup_storage must be one of them):
+#   Datastore.AllocateSpace  the scratch rootfs; vzdump's archive (API2/VZDump.pm);
+#                            GET vzdump/defaults; listing backups (with VM.Backup)
 #   Datastore.Audit          storage content listings
+# vzdump gets remove=0 so it prunes nothing; prune-backups=keep-all=1 would need
+# Datastore.Allocate.
 # On --template-storage:
 #   Datastore.AllocateTemplate  POST /nodes/{n}/storage/{s}/oci-registry-pull
 #   Datastore.Audit             finding the pulled template, creating from it

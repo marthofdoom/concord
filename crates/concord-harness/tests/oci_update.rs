@@ -144,10 +144,13 @@ async fn flow(
             ("storage", st.into()),
             ("mode", "stop".into()),
             ("compress", "zstd".into()),
+            ("remove", "0".into()),
         ],
     )
     .await?;
-    eprintln!("ok: backup made");
+    let older = backups(h, node, st).await?;
+    ensure(older.len() == 1, "an older backup exists")?;
+    eprintln!("older backup: {}", older[0]);
 
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).map_err(|e| e.to_string())?;
     let old: ImageRef = OLD.parse().map_err(|_| "ref")?;
@@ -171,6 +174,10 @@ async fn flow(
     o.template_prefix = cfg.name_prefix.clone();
     o.scratch_vmids = cfg.vmid_first..=cfg.vmid_last;
     o.scratch_pool = Some(cfg.pool.clone());
+    o.backup_storage = Some(st.into());
+    o.progress = Some(update::Progress(std::sync::Arc::new(|m: &str| {
+        eprintln!("progress: {m}")
+    })));
     o.poll_interval = Duration::from_millis(500);
 
     let plan = update::preflight(h, reg, &o)
@@ -231,9 +238,25 @@ async fn flow(
     }
     send(h, node, Method::Put, &["lxc", &v, "config"], &put).await?;
 
+    let mut ours: Vec<String> = Vec::new();
+    // The refused run still took its backup first, and kept it.
+    let after = backups(h, node, st).await?;
+    ensure(
+        after.len() == 2,
+        "the refused run's backup was taken and kept",
+    )?;
+    ours.extend(after.into_iter().filter(|v| !older.contains(v)));
+
     let out = update::run(h, reg, &o).await.map_err(|e| e.to_string())?;
     eprintln!("update: {out:?}");
     ensure(matches!(out, Outcome::Verified { .. }), "update verified")?;
+    if let Outcome::Verified {
+        backup: Some(b), ..
+    } = &out
+    {
+        ours.push(b.clone());
+    }
+    keeps(h, node, st, &older, &ours, 2).await?;
     ensure(
         inside(&["cat", "/data/marker"])? == marker,
         "marker survived the update",
@@ -245,6 +268,7 @@ async fn flow(
         .await
         .map_err(|e| e.to_string())?;
     eprintln!("rollback: {out:?}");
+    keeps(h, node, st, &older, &ours, 2).await?;
     ensure(
         inside(&["md5sum", "/usr/sbin/nginx"])? == sum_old,
         "rollback restored the old image",
@@ -257,6 +281,8 @@ async fn flow(
     o.faults.fail_verify = true;
     let e = update::run(h, reg, &o).await.err();
     eprintln!("forced: {e:?}");
+    ours = new_since(h, node, st, &older).await?;
+    keeps(h, node, st, &older, &ours, 3).await?;
     ensure(
         matches!(e, Some(UpdateError::RolledBack { .. })),
         "forced failure rolled back",
@@ -280,6 +306,21 @@ async fn flow(
         .await
         .map_err(|e| e.to_string())?;
     eprintln!("commit: {out:?}");
+    ours = new_since(h, node, st, &older).await?;
+    keeps(h, node, st, &older, &ours, 4).await?;
+    // What the storage's own retention would do now: nothing Concord did
+    // pruned, whatever it marks.
+    let marks = send(
+        h,
+        node,
+        Method::Get,
+        &["storage", st, "prunebackups"],
+        &[("vmid", T.to_string()), ("type", "lxc".into())],
+    )
+    .await?;
+    for m in marks.as_array().into_iter().flatten() {
+        eprintln!("retention would mark {} as {}", m["volid"], m["mark"]);
+    }
     ensure(
         inside(&["cat", "/data/marker"])? == marker,
         "marker survived to the end",
@@ -308,6 +349,56 @@ async fn flow(
         "marker survived discarding the parked volumes",
     )?;
     Ok(())
+}
+
+/// The guest's backups on `st`, oldest first.
+async fn backups(h: &dyn PveApi, node: &str, st: &str) -> Result<Vec<String>, String> {
+    let list = send(
+        h,
+        node,
+        Method::Get,
+        &["storage", st, "content"],
+        &[("content", "backup".into()), ("vmid", T.to_string())],
+    )
+    .await?;
+    let mut v: Vec<(u64, String)> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some((e["ctime"].as_u64()?, e["volid"].as_str()?.to_string())))
+        .collect();
+    v.sort();
+    Ok(v.into_iter().map(|(_, v)| v).collect())
+}
+
+async fn new_since(
+    h: &dyn PveApi,
+    node: &str,
+    st: &str,
+    older: &[String],
+) -> Result<Vec<String>, String> {
+    Ok(backups(h, node, st)
+        .await?
+        .into_iter()
+        .filter(|v| !older.contains(v))
+        .collect())
+}
+
+/// The older backup and every backup the updates took are all still there.
+async fn keeps(
+    h: &dyn PveApi,
+    node: &str,
+    st: &str,
+    older: &[String],
+    ours: &[String],
+    want: usize,
+) -> Result<(), String> {
+    let now = backups(h, node, st).await?;
+    eprintln!("backups now: {now:?}");
+    ensure(
+        older.iter().chain(ours).all(|v| now.contains(v)) && ours.len() == want,
+        &format!("the older backup and the {want} taken by updates are kept"),
+    )
 }
 
 async fn cleanup(h: &dyn PveApi, cfg: &HarnessConfig, template: &str) {

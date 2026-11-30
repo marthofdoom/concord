@@ -630,6 +630,8 @@ fn oci_update_writes_are_confined() {
             ("storage", "scratch"),
             ("mode", "snapshot"),
             ("compress", "zstd"),
+            ("remove", "0"),
+            ("notes-template", "before {{guestname}}"),
         ]),
     )
     .unwrap();
@@ -638,6 +640,17 @@ fn oci_update_writes_are_confined() {
         p(&[("vmid", "9181"), ("storage", "local")]),
         p(&[("vmid", "9181"), ("storage", "scratch"), ("mode", "x")]),
         p(&[("vmid", "9181"), ("storage", "scratch"), ("remove", "1")]),
+        p(&[("vmid", "9181"), ("storage", "scratch"), ("mode", "stop")]),
+        p(&[
+            ("vmid", "9181"),
+            ("storage", "scratch"),
+            ("prune-backups", "keep-all=1"),
+        ]),
+        p(&[
+            ("vmid", "9181"),
+            ("storage", "scratch"),
+            ("notes-template", "a\nb"),
+        ]),
         p(&[("all", "1"), ("storage", "scratch")]),
         p(&[]),
     ] {

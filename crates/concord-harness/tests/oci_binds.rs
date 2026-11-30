@@ -168,6 +168,7 @@ async fn flow(
             ("storage", st.into()),
             ("mode", "stop".into()),
             ("compress", "zstd".into()),
+            ("remove", "0".into()),
         ],
     )
     .await?;
@@ -201,6 +202,7 @@ async fn flow(
     o.template_prefix = cfg.name_prefix.clone();
     o.scratch_vmids = cfg.vmid_first..=cfg.vmid_last;
     o.scratch_pool = Some(cfg.pool.clone());
+    o.backup_storage = Some(st.into());
     o.poll_interval = Duration::from_millis(500);
     o.binds = vec![(BIND.into(), BindClass::Configuration)];
 

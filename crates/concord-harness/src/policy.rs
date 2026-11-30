@@ -226,7 +226,17 @@ impl Scope {
                 Ok(())
             }
             (Method::Post, ["vzdump"]) => {
-                only(params, &["vmid", "storage", "mode", "compress"])?;
+                only(
+                    params,
+                    &[
+                        "vmid",
+                        "storage",
+                        "mode",
+                        "compress",
+                        "remove",
+                        "notes-template",
+                    ],
+                )?;
                 let vmid = get(params, "vmid").ok_or(Refusal::MissingParam("vmid"))?;
                 self.vmid("vmid", vmid)?;
                 self.storage(
@@ -248,6 +258,18 @@ impl Scope {
                     None | Some("0" | "gzip" | "lzo" | "zstd")
                 ) {
                     return Err(bad("compress", "must be 0, gzip, lzo or zstd"));
+                }
+                // A harness backup never prunes: with remove=1, PVE's default
+                // when it is left out, vzdump applies the storage's retention
+                // to the guest's older backups.
+                if get(params, "remove") != Some("0") {
+                    return Err(bad("remove", "must be 0"));
+                }
+                if get(params, "notes-template").is_some_and(|n| n.contains(['\n', '\\'])) {
+                    return Err(bad(
+                        "notes-template",
+                        "must be one line without backslashes",
+                    ));
                 }
                 Ok(())
             }
