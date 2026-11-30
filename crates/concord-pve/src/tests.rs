@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use crate::http::parse_envelope;
 use crate::*;
 
-const CANARY: &str = "5ec7e75e-cafe-4bad-8eed-c0ffee000001";
+pub(crate) const CANARY: &str = "5ec7e75e-cafe-4bad-8eed-c0ffee000001";
 
 const GRAMMAR_UPID: &str = "UPID:pve1:00002F9D:000DC5EA:57500527:vzcreate:602:root@pam:";
 const GRAMMAR_UPID_TOKEN: &str =

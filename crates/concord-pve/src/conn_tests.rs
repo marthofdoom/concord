@@ -97,7 +97,7 @@ async fn spawn(behaviour: Behaviour) -> Server {
 
 fn client(port: u16, pin: Fingerprint) -> HttpPveClient {
     let url: reqwest::Url = format!("https://127.0.0.1:{port}").parse().unwrap();
-    let token = ApiToken::new("root@pam", "concord", Secret::new("placeholder-secret"));
+    let token = ApiToken::new("root@pam", "concord", Secret::new(crate::tests::CANARY));
     HttpPveClient::new(url, token, pin, Duration::from_secs(5)).unwrap()
 }
 
