@@ -25,6 +25,7 @@ rootfs_gb=1 dry=0
 mode=create name= api_address= install=concord keep= rotate=0 replace=0 force=0
 creating=0 workdir= stage= snap=
 storages=() pool= tmpl_storage= node=
+install_given=0 for_user= add_guest= scratch= rotate_all=0 updates=0 backup_storage=
 
 die() { echo "error: $*" >&2; exit 1; }
 # In --enroll fd 1 is stderr by the time this is used; the record is on fd 3.
@@ -41,6 +42,10 @@ usage() {
 		'    [--name NAME] [--api-address ADDR] [--install ID] [--rotate-token]' \
 		'    [--config FILE --secrets FILE]   (instead of creating a token here)' \
 		'deploy.sh --upgrade N --template concord-X-amd64.tar.xz' \
+		'deploy.sh --enroll [--add-guest N] [--for-user USER] [--storage S]... [--template-storage T]' \
+		'    [--backup-storage S] [--pool NAME] [--scratch-vmids FIRST-LAST] [--rotate]' \
+		'    (OCI updates on this host, from a checked release directory; see docs/DEPLOY.md)' \
+		'deploy.sh --unenroll --updates [--force]   (undoes --enroll)' \
 		'deploy.sh --enroll --name NAME --api-address ADDR [--install ID] [--rotate-token] [--force]' \
 		'deploy.sh --add-host N [--replace]   (reads the record of --enroll on stdin)' \
 		'deploy.sh --remove-host N NAME' \
@@ -78,7 +83,13 @@ while (($#)); do
 	--prune-tokens) one_mode prune; shift ;;
 	--name) name=$2; shift 2 ;;
 	--api-address) api_address=$2; shift 2 ;;
-	--install) install=$2; shift 2 ;;
+	--install) install=$2; install_given=1; shift 2 ;;
+	--for-user) for_user=$2; shift 2 ;;
+	--add-guest) add_guest=$2; shift 2 ;;
+	--scratch-vmids) scratch=$2; shift 2 ;;
+	--backup-storage) backup_storage=$2; shift 2 ;;
+	--rotate) rotate_all=1; shift ;;
+	--updates) updates=1; shift ;;
 	--keep) keep=$2; shift 2 ;;
 	--rotate-token) rotate=1; shift ;;
 	--replace) replace=1; shift ;;
@@ -89,11 +100,31 @@ while (($#)); do
 	esac
 done
 
+# --enroll with --name and --api-address makes a record for a Concord
+# container's --add-host, as it always has; without them it enrols this host
+# for OCI updates. --unenroll is told which by --install or --updates, or else
+# by what is here (see host_unenroll).
+if [[ $mode == enroll && -z $name$api_address ]]; then mode=host_enroll; fi
+[[ -z $add_guest || $mode == host_enroll ]] || die "--add-guest goes with --enroll"
+[[ $rotate_all == 0 || $mode == host_enroll ]] || die "--rotate goes with --enroll"
+[[ -z $scratch || $mode == host_enroll ]] || die "--scratch-vmids goes with --enroll"
+[[ -z $backup_storage || $mode == host_enroll ]] || die "--backup-storage goes with --enroll"
+[[ -z $for_user || $mode == host_enroll || $mode == unenroll ]] || die "--for-user goes with --enroll or --unenroll"
+if ((updates)); then
+	[[ $mode == unenroll ]] || die "--updates goes with --unenroll"
+	((!install_given)) || die "--updates and --install name different things; choose one"
+	mode=host_unenroll
+fi
+
+if [[ $mode == host_enroll || $mode == host_unenroll ]]; then
+	[[ $(id -u) -eq 0 ]] || die "run as root on a Proxmox host (with sudo, so that --for-user defaults to you)"
+fi
 ((dry)) || [[ $(id -u) -eq 0 ]] || die "run as root on a Proxmox host"
 case $mode in
 create | upgrade) tools="pct pvesm pvesh tar curl awk sha256sum" ;;
 add | remove) tools="pct curl awk perl timeout openssl lxc-info nsenter" ;;
 update_token | remove_update_token) tools="pveum pvesh perl od paste" ;;
+host_enroll | host_unenroll) tools="pveum pvesh perl od paste curl timeout openssl sha256sum runuser getent install cmp" ;;
 *) tools="pveum curl perl timeout openssl" ;;
 esac
 if [[ $mode == create && -z $config$secrets ]]; then tools+=" pveum perl timeout openssl ip lxc-info nsenter"; fi
@@ -311,26 +342,12 @@ undo_update_token() {
 	fi
 }
 
-if [[ $mode == update_token ]]; then
-	[[ $pool =~ ^$NAME_RE$ ]] || die "--pool NAME is required (the guests to update go in it, by hand)"
-	((${#storages[@]})) || die "--storage S is required: the storage of the guests' root volumes, and of their backups"
-	[[ $tmpl_storage =~ ^$NAME_RE$ ]] || die "--template-storage T is required: where images are pulled to"
-	for s in "${storages[@]}"; do [[ $s =~ ^$NAME_RE$ ]] || die "bad storage name"; done
-	[[ -n $node ]] || node=$(uname -n) node=${node%%.*}
-	[[ $node =~ ^$NAME_RE$ ]] || die "bad node name"
-	[[ -t 3 ]] && ((!force && !dry)) && die "stdout is a terminal: send it to a file, e.g. > update.secret (or --force)"
-	lock_pve
-	known=$(pvesh get /storage --output-format json </dev/null | json 'print join " ", map { $_->{storage} } @$d') || die "cannot list storages"
-	for s in "${storages[@]}" "$tmpl_storage"; do [[ " $known " == *" $s "* ]] || die "storage $s does not exist"; done
-	[[ $(pvesh get /nodes --output-format json </dev/null | json 'print join " ", map { $_->{node} } @$d') =~ (^| )$node( |$) ]] || die "this host has no node $node; pass --node"
-	state=$(upd_user_state) || die "cannot list users with pveum"
-	case $state in
-	foreign) die "$UPD_USERID exists and is not Concord's; not touching it" ;;
-	ours) die "$UPD_USERID exists already; --remove-update-token first to make a new one" ;;
-	esac
+# Creates the update user, its roles and grants (and the pool when absent) from
+# the globals pool, storages, tmpl_storage and node, then the token: its secret
+# is left in $secret. What it creates is listed for undo_update_token.
+make_update_token() {
+	local rp r p have want path j n
 	upd_nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
-	trap 'rc=$?; ((rc == 0)) || undo_update_token; exit $rc' EXIT
-	trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE; trap 'exit 143' TERM
 	for rp in $UPD_ROLES; do
 		r=${rp%%:*} p=${rp#*:}
 		have=$(role_privs "$r") || die "cannot list roles with pveum"
@@ -364,8 +381,7 @@ if [[ $mode == update_token ]]; then
 	run pveum acl modify "/nodes/$node" --users "$UPD_USERID" --roles "$UPD_NODE_ROLE" </dev/null || die "could not grant on node $node"
 	if ((dry)); then
 		run pveum user token add "$UPD_USERID" "$UPD_TOKEN" --privsep 0 --comment "concord-deploy update run=NONCE"
-		echo "DRY-RUN: the secret would go to stdout, alone"
-		exit 0
+		return 0
 	fi
 	# What the user can do at / and /vms is checked, not assumed: an ACL left
 	# there by hand, or a group, would widen every update token.
@@ -374,11 +390,49 @@ if [[ $mode == update_token ]]; then
 		n=$(printf '%s' "$j" | json 'my $p = $d->{$ARGV[0]} // {}; print scalar grep { $p->{$_} } keys %$p' "$path") || die "cannot read the user's permissions"
 		[[ $n == 0 ]] || die "$UPD_USERID has privileges on $path; refusing to make a token for it"
 	done
+	add_update_token
+}
+
+# The token of the (existing) update user; its secret is left in $secret.
+add_update_token() {
+	local j
 	j=$(pveum_json user token add "$UPD_USERID" "$UPD_TOKEN" --privsep 0 --comment "concord-deploy update run=$upd_nonce") ||
 		die "could not create the token"
 	secret=$(printf '%s' "$j" | json 'print $d->{value} // ""' 2>/dev/null) || die "cannot read pveum's answer"
 	unset j
 	[[ $secret =~ ^$UUID_RE$ ]] || die "pveum returned no usable token"
+}
+
+# Checks the storages and node named for the update token.
+check_update_grants() {
+	local known s
+	known=$(pvesh get /storage --output-format json </dev/null | json 'print join " ", map { $_->{storage} } @$d') || die "cannot list storages"
+	for s in "${storages[@]}" "$tmpl_storage"; do [[ " $known " == *" $s "* ]] || die "storage $s does not exist"; done
+	[[ $(pvesh get /nodes --output-format json </dev/null | json 'print join " ", map { $_->{node} } @$d') =~ (^| )$node( |$) ]] || die "this host has no node $node; pass --node"
+}
+
+if [[ $mode == update_token ]]; then
+	[[ $pool =~ ^$NAME_RE$ ]] || die "--pool NAME is required (the guests to update go in it, by hand)"
+	((${#storages[@]})) || die "--storage S is required: the storage of the guests' root volumes, and of their backups"
+	[[ $tmpl_storage =~ ^$NAME_RE$ ]] || die "--template-storage T is required: where images are pulled to"
+	for s in "${storages[@]}"; do [[ $s =~ ^$NAME_RE$ ]] || die "bad storage name"; done
+	[[ -n $node ]] || node=$(uname -n) node=${node%%.*}
+	[[ $node =~ ^$NAME_RE$ ]] || die "bad node name"
+	[[ -t 3 ]] && ((!force && !dry)) && die "stdout is a terminal: send it to a file, e.g. > update.secret (or --force)"
+	lock_pve
+	check_update_grants
+	state=$(upd_user_state) || die "cannot list users with pveum"
+	case $state in
+	foreign) die "$UPD_USERID exists and is not Concord's; not touching it" ;;
+	ours) die "$UPD_USERID exists already; --remove-update-token first to make a new one" ;;
+	esac
+	trap 'rc=$?; ((rc == 0)) || undo_update_token; exit $rc' EXIT
+	trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE; trap 'exit 143' TERM
+	make_update_token
+	if ((dry)); then
+		echo "DRY-RUN: the secret would go to stdout, alone"
+		exit 0
+	fi
 	# Written before upd_done, so a failed write undoes the run: a token
 	# whose secret nobody received is removed, not left behind.
 	printf '%s\n' "$secret" >&3 || die "could not write the secret to stdout; the token is removed again"
@@ -389,8 +443,10 @@ if [[ $mode == update_token ]]; then
 	exit 0
 fi
 
-if [[ $mode == remove_update_token ]]; then
-	lock_pve
+# Removes the update user with its token and grants, its roles, and its pool if
+# this script made it and it is empty.
+remove_update_user() {
+	local state pools p rp r used
 	state=$(upd_user_state) || die "cannot list users with pveum"
 	case $state in
 	absent) say "no $UPD_USERID on this host" ;;
@@ -400,7 +456,8 @@ if [[ $mode == remove_update_token ]]; then
 		run pveum user delete "$UPD_USERID" </dev/null || die "could not remove $UPD_USERID"
 		for p in $pools; do
 			if [[ $(pool_state "$p") != ours ]]; then say "pool $p is not this script's; kept"
-			elif [[ $(pool_empty "$p") != yes ]]; then say "pool $p still has members; kept (empty it, then pveum pool delete $p)"
+			# A dry --unenroll has only shown the members leaving.
+			elif [[ $p != "${dry_emptied:-}" && $(pool_empty "$p") != yes ]]; then say "pool $p still has members; kept (empty it, then pveum pool delete $p)"
 			else run pveum pool delete "$p" </dev/null || echo "could not remove pool $p" >&2; fi
 		done ;;
 	esac
@@ -414,6 +471,11 @@ if [[ $mode == remove_update_token ]]; then
 		if [[ $used == yes ]]; then say "role $r is granted to someone else; kept"
 		else run pveum role delete "$r" </dev/null || echo "could not remove role $r" >&2; fi
 	done
+}
+
+if [[ $mode == remove_update_token ]]; then
+	lock_pve
+	remove_update_user
 	exit 0
 fi
 
@@ -866,6 +928,594 @@ verify_concord_ct() { # vmid
 [[ $rotate == 0 || $mode == create || $mode == enroll ]] || die "--rotate-token goes with --enroll or a new container"
 [[ $replace == 0 || $mode == add ]] || die "--replace goes with --add-host"
 [[ -z $keep || $mode == prune ]] || die "--keep goes with --prune-tokens"
+
+# ------------------------------------------------- host enrolment (OCI updates)
+# --enroll without --name: everything this host needs for OCI updates, in one
+# run as root from a checked release directory: the update token and its pool,
+# the host agent, concordctl, and a target config with its secret files for one
+# user. A rerun changes only what is missing or out of date, and makes a new
+# secret only when told to (--rotate): PVE and the agent keep no copy of either.
+# A run that fails undoes what it made. --unenroll --updates undoes it all.
+HR=${CONCORD_AGENT_ROOT:-} # the tests' host is a directory, as install.sh's
+ENR_DIR=$HR/var/lib/concord-enroll
+ENR_STATE=$ENR_DIR/state
+AGENT_CONF=$HR/etc/concord-agent/agent.toml
+AGENT_BIN=$HR/usr/local/sbin/concord-agent
+CTL_BIN=$HR/usr/local/bin/concordctl
+ENR_MARK='# Written by deploy.sh --enroll (concord-enroll 1); deploy.sh --unenroll --updates removes it.'
+DEFAULT_SCRATCH=99990-99999
+DEFAULT_POOL=concord-update
+
+# Everything in the user's home is done as the user: root following a link
+# they planted there could overwrite or read any file.
+as_user() { runuser -u "$for_user" -- "$@" 8>&- 9>&-; }
+user_write() { # path mode; the content on stdin
+	as_user sh -c 'umask 077 && mkdir -p -- "${1%/*}" && t=$(mktemp "$1.XXXXXX") &&
+		{ cat >"$t" && chmod "$2" "$t" && mv -f -- "$t" "$1" || { rm -f -- "$t"; exit 1; }; }' sh "$1" "$2"
+}
+user_has() { as_user test -f "$1"; }
+
+sha_of() { local h; h=$(sha256sum <"$1") && echo "${h%% *}"; }
+
+# The release directory is the one deploy.sh is in. Every file SHA256SUMS
+# lists that is present must match; the ones this run uses are copied into
+# the root-only tmpfs workdir and checked again there, so a file changed after
+# the check is not the one installed.
+REL_USED="concord-agent concord-agent-install.sh concordctl"
+rel=
+release_check() {
+	local f want got missing=
+	rel=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || die "cannot find the directory deploy.sh is in"
+	[[ -f $rel/SHA256SUMS ]] ||
+		die "--enroll runs from a release directory: deploy.sh beside SHA256SUMS and the release's files (docs/DEPLOY.md, \"Install from a release\")"
+	perl -ne 'next if /^\s*$/;
+		/\A([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._-]{0,127})\n?\z/ or die "SHA256SUMS: line $. is not a checksum line\n";
+		die "SHA256SUMS: $2 twice\n" if $s{$2}++; print "$1 $2\n"' "$rel/SHA256SUMS" >"$workdir/sums" || die "SHA256SUMS is not one this script reads"
+	for f in deploy.sh $REL_USED; do
+		grep -q " $f\$" "$workdir/sums" || die "SHA256SUMS lists no $f; is this a release directory?"
+	done
+	mkdir -m 0700 "$workdir/rel"
+	while read -r want f; do
+		if [[ ! -f $rel/$f ]]; then missing+=" $f"; continue; fi
+		if [[ " $REL_USED " == *" $f "* ]]; then
+			cp -- "$rel/$f" "$workdir/rel/$f" || die "cannot copy $f"
+			got=$(sha_of "$workdir/rel/$f")
+		else
+			got=$(sha_of "$rel/$f")
+		fi
+		[[ $got == "$want" ]] || die "$f does not match SHA256SUMS; not using this release"
+	done <"$workdir/sums"
+	for f in deploy.sh $REL_USED; do [[ " $missing " != *" $f "* ]] || die "$f is missing from $rel"; done
+	cp -- "$rel/SHA256SUMS" "$workdir/rel/SHA256SUMS" || die "cannot copy SHA256SUMS"
+	say "release files match SHA256SUMS${missing:+ (not downloaded, not needed here:$missing)}"
+}
+
+# Storages of this node that are on and hold the given content, by name.
+storages_with() { # content
+	printf '%s' "$node_storages" | json '
+		print join " ", sort map { $_->{storage} } grep {
+			($_->{enabled} // 1) && $_->{active} && ("," . ($_->{content} // "") . ",") =~ /,\Q$ARGV[0]\E,/ } @$d' "$1"
+}
+one_storage() { # content what flag
+	local s
+	s=$(storages_with "$1") || die "cannot read this node's storages"
+	[[ -n $s ]] || die "no active storage here holds $2; pass $3"
+	[[ $s != *" "* ]] || die "several storages hold $2 ($s); pass $3 for the one(s) to use"
+	echo "$s"
+}
+
+# The grants the update user has, as "pool P", "store S", "tmpl T", "node N".
+upd_grants() {
+	local j
+	j=$(pveum_json acl list) || return 1
+	printf '%s' "$j" | json '
+		my %k = ($ARGV[1] => "pool", $ARGV[2] => "store", $ARGV[3] => "tmpl", $ARGV[4] => "node");
+		for (sort { $a->{path} cmp $b->{path} } @$d) {
+			next if $_->{ugid} ne $ARGV[0] || !$k{$_->{roleid}};
+			my ($n) = $_->{path} =~ m{\A/(?:pool|storage|nodes)/([A-Za-z0-9._-]+)\z} or next;
+			print "$k{$_->{roleid}} $n\n" }' "$UPD_USERID" "$UPD_ROLE" "$UPD_STORE_ROLE" "$UPD_TMPL_ROLE" "$UPD_NODE_ROLE"
+}
+
+pool_members() { # pool -> vmids
+	local j
+	j=$(pvesh get "/pools/$1" --output-format json </dev/null) || return 1
+	printf '%s' "$j" | json 'print join " ", sort { $a <=> $b } map { $_->{vmid} // () } @{$d->{members} // []}'
+}
+
+# The status a pinned HTTPS endpoint on this host gives a request carrying the
+# Authorization value read from stdin (never an argument: the process list).
+pinned_status() { # host:port fingerprint path
+	local h pem got pin
+	IFS= read -r h || return 1
+	pem=$(served_cert "$1") && got=$(printf '%s\n' "$pem" | cert_fp) || return 1
+	[[ $got == "$2" ]] || return 1
+	pin=$(printf '%s\n' "$pem" | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64) || return 1
+	[[ $pin =~ ^[A-Za-z0-9+/]{43}=$ ]] || return 1
+	printf 'header = "Authorization: %s"\n' "$h" |
+		curl -q -K - -sk -o /dev/null -w '%{http_code}' --noproxy '*' --proto '=https' --max-time 15 \
+			--pinnedpubkey "sha256//$pin" "https://$1$3" 2>/dev/null
+}
+# A new token or a restarted agent may need a moment.
+pve_token_works() { # secret
+	local i c
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		c=$(printf 'PVEAPIToken=%s=%s\n' "$UPD_USERID!$UPD_TOKEN" "$1" | pinned_status 127.0.0.1:8006 "$fp" /api2/json/version) || c=
+		[[ $c == 200 ]] && return 0
+		[[ $c != 401 ]] || return 1
+		sleep 1
+	done
+	return 1
+}
+agent_token_works() { # token; 401 is a wrong token, anything else from the agent is its answer
+	local i c
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		c=$(printf 'Bearer %s\n' "$1" | pinned_status "$agent_hostport" "$agent_fp" /v1/binds/0) || c=
+		[[ $c =~ ^[1-5][0-9][0-9]$ && $c != 401 && $c != 429 ]] && return 0
+		[[ $c != 401 ]] || return 1
+		sleep 1
+	done
+	return 1
+}
+
+conf_get() { # key; from $cfg_text
+	sed -n -e "s/^$1 = \"\\(.*\\)\"\$/\\1/p" -e "s/^$1 = \\([0-9][0-9]*\\)\$/\\1/p" <<<"$cfg_text" | head -n1
+}
+
+state_get() { # key -> values, one per line
+	[[ -f $ENR_STATE ]] || return 0
+	sed -n "s/^$1=//p" "$ENR_STATE"
+}
+
+# Run as the last thing done; nothing to undo once it is set.
+enr_done=0 enr_agent_new=0 enr_ctl_new=0 enr_tok_new=0 enr_guest_new= enr_files=() enr_state_new=0 enr_jdir_new=0
+enroll_undo() {
+	trap '' HUP INT TERM PIPE
+	set +e
+	((enr_done)) && return 0
+	if ((upd_created_user || ${#upd_created_roles[@]} || enr_agent_new || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || ${#enr_files[@]})) ||
+		[[ -n $upd_created_pool$enr_guest_new ]]; then
+		say "failed; undoing what this run did"
+	fi
+	if [[ -n $enr_guest_new && " $(pool_members "$pool" 2>/dev/null) " == *" $enr_guest_new "* ]]; then
+		pveum pool modify "$pool" --vms "$enr_guest_new" --delete 1 </dev/null >/dev/null 2>&1 || echo "could not take guest $enr_guest_new out of pool $pool" >&2
+	fi
+	((enr_state_new)) && rm -rf -- "$ENR_DIR"
+	if ((${#enr_files[@]})); then as_user rm -f -- "${enr_files[@]}" || echo "could not remove ${enr_files[*]}" >&2; fi
+	((enr_jdir_new)) && as_user rmdir -- "$jdir"
+	((enr_ctl_new)) && { rm -f -- "$CTL_BIN" || echo "could not remove $CTL_BIN" >&2; }
+	if ((enr_agent_new)); then
+		bash "$workdir/rel/concord-agent-install.sh" --remove >/dev/null 8>&- 9>&- || echo "could not remove the agent; run concord-agent-install.sh --remove" >&2
+	fi
+	if ((enr_tok_new)); then
+		pveum user token delete "$UPD_USERID" "$UPD_TOKEN" </dev/null >/dev/null 2>&1 || echo "could not remove token $UPD_USERID!$UPD_TOKEN" >&2
+		echo "the earlier token was already replaced; run --enroll --rotate again" >&2
+	fi
+	undo_update_token
+}
+
+# The user the client config is for, and where it goes.
+resolve_user() {
+	local pw
+	for_user=${for_user:-${SUDO_USER:-}}
+	[[ -n $for_user ]] || die "whose concordctl is this for? Run with sudo, or pass --for-user USER"
+	[[ $for_user =~ ^[a-z_][a-z0-9_.-]{0,31}$ ]] || die "bad --for-user"
+	pw=$(getent passwd "$for_user") || die "no user $for_user"
+	home=$(cut -d: -f6 <<<"$pw")
+	[[ $home =~ ^/[A-Za-z0-9._/-]+$ && -d $home ]] || die "$for_user's home ($home) is not a plain existing directory"
+	cfgdir=$home/.config/concord
+}
+
+if [[ $mode == unenroll ]] && ((!install_given)); then
+	# Two things are called enrolled: the read-only token a Concord container
+	# uses (--enroll --name), and OCI updates (--enroll). Undo the one that is
+	# here, and make the operator say which when both are.
+	mon=no upd=no
+	st=$(user_state) || die "cannot list users with pveum"
+	if [[ $st != absent && $st != foreign ]]; then
+		t=$(token_names "$install") || die "cannot list tokens with pveum"
+		[[ -z $t ]] || mon=yes
+	fi
+	[[ $(upd_user_state) != ours && ! -f $AGENT_CONF && ! -f $ENR_STATE ]] || upd=yes
+	if [[ $mon == yes && $upd == yes ]]; then
+		die "this host is enrolled twice: say which to undo. --unenroll --install $install removes the token a Concord container uses; --unenroll --updates removes OCI updates (token, pool, agent, client config)"
+	fi
+	if [[ $upd == yes ]]; then
+		for t in sha256sum runuser getent install cmp; do command -v "$t" >/dev/null || die "missing command: $t"; done
+		mode=host_unenroll
+	fi
+fi
+
+if [[ $mode == host_enroll ]]; then
+	trap 'rc=$?; ((rc == 0)) || enroll_undo; rm -rf -- "$workdir"; exit $rc' EXIT
+	lock_pve
+	release_check
+	resolve_user
+	[[ -n $node ]] || node=$(uname -n) node=${node%%.*}
+	[[ $node =~ ^$NAME_RE$ ]] || die "bad node name; pass --node"
+	[[ $(pvesh get /nodes --output-format json </dev/null | json 'print join " ", map { $_->{node} } @$d') =~ (^| )$node( |$) ]] ||
+		die "this host has no node $node; pass --node"
+	case $(uname -m) in
+	x86_64) platform=linux/amd64 ;;
+	aarch64) platform=linux/arm64 ;;
+	*) die "this host is $(uname -m); OCI images are mapped for x86_64 and aarch64 only" ;;
+	esac
+	[[ -z $add_guest || $add_guest =~ ^[1-9][0-9]{2,8}$ ]] || die "bad --add-guest VMID"
+	fp=$(local_fingerprint 127.0.0.1) || exit 1
+	cfg=$cfgdir/$node.toml sec_file=$cfgdir/$node.update.secret tok_file=$cfgdir/$node.agent.token
+	jdir=$cfgdir/$node.journal
+	cfg_text= cfg_ours=0 hand=
+	if user_has "$cfg"; then
+		cfg_text=$(as_user cat -- "$cfg") || die "cannot read $cfg"
+		[[ $(head -n1 <<<"$cfg_text") == "$ENR_MARK" ]] && cfg_ours=1
+	fi
+	if ((!cfg_ours)); then
+		hand=$(as_user sh -c 'for f in "$1"/*.toml; do [ -f "$f" ] && grep -Eq "^token_id *= *\"$2\"" "$f" && echo "$f"; done; true' sh "$cfgdir" "$UPD_USERID!$UPD_TOKEN" | head -n1)
+	fi
+
+	# ---- the update token and its pool
+	node_storages=$(pvesh get "/nodes/$node/storage" --output-format json </dev/null) || die "cannot list this node's storages"
+	ustate=$(upd_user_state) || die "cannot list users with pveum"
+	[[ $ustate != foreign ]] || die "$UPD_USERID exists and is not Concord's; not touching it"
+	secret= tok_state=
+	if [[ $ustate == ours ]]; then
+		# Enrolled before (by this, or by hand with --update-token): the grants
+		# it has are the ones it keeps. To change them, unenroll first.
+		g=$(upd_grants) || die "cannot list permissions with pveum"
+		gp=$(sed -n 's/^pool //p' <<<"$g") gt=$(sed -n 's/^tmpl //p' <<<"$g") gn=$(sed -n 's/^node //p' <<<"$g")
+		mapfile -t gs < <(sed -n 's/^store //p' <<<"$g")
+		[[ $gp =~ ^$NAME_RE$ && $gt =~ ^$NAME_RE$ && $gn == "$node" ]] && ((${#gs[@]})) ||
+			die "$UPD_USERID exists without the grants --update-token makes (pool, storages, template storage, node $node); --unenroll --updates first"
+		[[ -z $pool || $pool == "$gp" ]] || die "already enrolled with pool $gp; --unenroll --updates first to change it"
+		[[ -z $tmpl_storage || $tmpl_storage == "$gt" ]] || die "already enrolled with template storage $gt; --unenroll --updates first to change it"
+		if ((${#storages[@]})) && [[ $(printf '%s\n' "${storages[@]}" | sort -u) != "$(printf '%s\n' "${gs[@]}" | sort -u)" ]]; then
+			die "already enrolled with storages ${gs[*]}; --unenroll --updates first to change them"
+		fi
+		pool=$gp tmpl_storage=$gt storages=("${gs[@]}")
+		if ((rotate_all)); then
+			tok_state=rotate
+		elif [[ -n $hand ]]; then
+			tok_state=hand
+		elif ((cfg_ours)) && user_has "$sec_file"; then
+			tok_state=kept
+		else
+			die "$UPD_USERID exists, but no client config for it was found in $cfgdir, and PVE cannot give its secret back. Rerun with --rotate to replace the token (whatever uses the old one stops working)"
+		fi
+	else
+		[[ -z $pool ]] && pool=$DEFAULT_POOL
+		[[ $pool =~ ^$NAME_RE$ ]] || die "bad --pool"
+		if ! ((${#storages[@]})); then
+			r=$(one_storage rootdir "container root volumes" "--storage") || exit 1
+			b=$(one_storage backup "backups" "--storage (once for the root volumes' storage, once for the backups')") || exit 1
+			storages=("$r")
+			[[ $b == "$r" ]] || storages+=("$b")
+		fi
+		[[ -n $tmpl_storage ]] || tmpl_storage=$(one_storage vztmpl "container templates" "--template-storage") || exit 1
+		for s in "${storages[@]}" "$tmpl_storage"; do [[ $s =~ ^$NAME_RE$ ]] || die "bad storage name $s"; done
+		check_update_grants
+		tok_state=new
+	fi
+	if [[ $tok_state == hand ]]; then
+		[[ -f $AGENT_CONF ]] || die "$UPD_USERID was enrolled by hand ($hand), without the host agent; rerun with --rotate to enrol it fully (a new token, and a config written by --enroll)"
+		say "$UPD_USERID was enrolled by hand and $hand is its client config: keeping both as they are"
+	elif [[ -n $cfg_text ]] && ((!cfg_ours)); then
+		die "$cfg was not written by --enroll; move it away first"
+	fi
+
+	# ---- where each update's own backup goes: one of the token's storages
+	# that holds backups, as the config this wrote says, or as named
+	if [[ -z $backup_storage && $tok_state != hand ]] && ((cfg_ours)); then backup_storage=$(conf_get backup_storage); fi
+	if [[ $tok_state != hand ]]; then
+		if [[ -n $backup_storage ]]; then
+			[[ " ${storages[*]} " == *" $backup_storage "* ]] ||
+				die "--backup-storage $backup_storage is not one of the update token's storages (${storages[*]})"
+		else
+			cands=$(storages_with backup) || die "cannot read this node's storages"
+			backup_storage=
+			for s in "${storages[@]}"; do [[ " $cands " != *" $s "* ]] || backup_storage+=" $s"; done
+			backup_storage=$(xargs <<<"$backup_storage")
+			[[ -n $backup_storage ]] || die "none of the update token's storages (${storages[*]}) holds backups, and each update backs the guest up first; --unenroll --updates, then --enroll with a --storage that holds backups"
+			[[ $backup_storage != *" "* ]] || die "several of the update token's storages hold backups ($backup_storage); pass --backup-storage for the one updates back up to"
+		fi
+	fi
+
+	# ---- scratch VMIDs: from the config this wrote, or free ones
+	if ((cfg_ours)) && [[ -z $scratch ]]; then
+		scratch=$(conf_get scratch_vmid_first)-$(conf_get scratch_vmid_last)
+	fi
+	scratch=${scratch:-$DEFAULT_SCRATCH}
+	[[ $scratch =~ ^([1-9][0-9]{2,8})-([1-9][0-9]{2,8})$ ]] || die "--scratch-vmids FIRST-LAST"
+	s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}
+	((s_first <= s_last && s_last - s_first < 100)) || die "--scratch-vmids: ascending, at most 100 wide"
+	if ((!cfg_ours)); then
+		used=$(pvesh get /cluster/resources --type vm --output-format json </dev/null |
+			json 'print join " ", grep { $_ >= $ARGV[0] && $_ <= $ARGV[1] } map { $_->{vmid} } @$d' "$s_first" "$s_last") ||
+			die "cannot list guests"
+		[[ -z $used ]] || die "guests $used are in the scratch range $scratch; pass --scratch-vmids FIRST-LAST of free VMIDs"
+	fi
+
+	changes=()
+	case $tok_state in
+	new)
+		say "update token: user $UPD_USERID, pool $pool, storages ${storages[*]}, template storage $tmpl_storage, node $node"
+		make_update_token
+		changes+=("made the update token $UPD_USERID!$UPD_TOKEN") ;;
+	rotate)
+		say "replacing the update token (--rotate); the old secret stops working"
+		upd_nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+		run pveum user token delete "$UPD_USERID" "$UPD_TOKEN" </dev/null || die "could not remove the old token"
+		if ((!dry)); then enr_tok_new=1; add_update_token; fi
+		changes+=("replaced the update token") ;;
+	kept)
+		secret=$(as_user cat -- "$sec_file") || die "cannot read $sec_file"
+		[[ $secret =~ ^$UUID_RE$ ]] || die "$sec_file does not hold a token secret; rerun with --rotate"
+		pve_token_works "$secret" || die "the update token in $sec_file is not accepted by PVE; rerun with --rotate"
+		secret= ;;
+	esac
+	if [[ -n $secret ]]; then
+		pve_token_works "$secret" || die "PVE does not accept the new update token"
+	fi
+
+	# ---- the host agent, installed from the checked copy
+	agent_present=0
+	[[ -f $AGENT_CONF && -f $AGENT_BIN ]] && agent_present=1
+	agent_token= agent_rotate=0
+	if ((agent_present)) && [[ $tok_state != hand ]]; then
+		if ((rotate_all)) || ! ((cfg_ours)) || ! user_has "$tok_file"; then
+			((rotate_all)) || ((!cfg_ours)) ||
+				die "the agent's token file $tok_file is gone, and the agent keeps only a hash; rerun with --rotate"
+			agent_rotate=1
+		fi
+	fi
+	iargs=(--binary "$workdir/rel/concord-agent")
+	((agent_present)) || iargs+=(--listen 127.0.0.1:8017)
+	((agent_rotate)) && iargs+=(--rotate-token)
+	((dry)) && iargs+=(--dry-run)
+	agent_was=absent
+	if ((agent_present)); then
+		if cmp -s "$workdir/rel/concord-agent" "$AGENT_BIN"; then agent_was=same; else agent_was=older; fi
+	fi
+	((agent_present || dry)) || enr_agent_new=1
+	out=$(bash "$workdir/rel/concord-agent-install.sh" "${iargs[@]}" 8>&- 9>&-) || die "the agent installer failed"
+	if ((dry)); then
+		printf '%s\n' "$out" | sed 's/^/DRY-RUN: agent: /'
+	else
+		agent_fp=$(sed -n 's/^fingerprint: //p' <<<"$out")
+		agent_token=$(sed -n 's/^token (shown once, store it now): //p' <<<"$out")
+		[[ $agent_fp =~ ^$FP_RE$ ]] || die "the agent installer printed no fingerprint"
+		[[ -z $agent_token || $agent_token =~ ^[A-Za-z0-9._~+/=-]{16,256}$ ]] || die "the agent installer printed an odd token"
+	fi
+	unset out
+	case $agent_was in
+	absent) changes+=("installed the host agent") ;;
+	older) changes+=("upgraded the host agent") ;;
+	esac
+	((agent_rotate)) && changes+=("replaced the agent token")
+	if ((!agent_present)) && [[ -z $agent_token ]] && ((!dry)); then die "the new agent gave no token"; fi
+	listen=127.0.0.1:8017
+	[[ ! -f $AGENT_CONF ]] || listen=$(sed -n 's/^listen = "\(.*\)"$/\1/p' "$AGENT_CONF")
+	ahost=${listen%:*} aport=${listen##*:}
+	[[ $aport =~ ^[0-9]{1,5}$ ]] || die "cannot read the agent's port from $AGENT_CONF"
+	case $ahost in 0.0.0.0 | "[::]" | "::" | "") ahost=127.0.0.1 ;; esac
+	agent_hostport=$ahost:$aport agent_url=https://$ahost:$aport
+	if ((!dry)) && [[ $tok_state != hand ]]; then
+		if [[ -n $agent_token ]]; then
+			agent_token_works "$agent_token" || die "the agent does not accept its new token"
+		else
+			t=$(as_user cat -- "$tok_file") || die "cannot read $tok_file"
+			agent_token_works "$t" || die "the agent does not accept the token in $tok_file; rerun with --rotate"
+			t=
+		fi
+	fi
+
+	# ---- concordctl, for the user
+	s_ctl=$(state_get concordctl)
+	ctl_hash=$(sha_of "$workdir/rel/concordctl")
+	if [[ ! -e $CTL_BIN ]] || { [[ -n $s_ctl && -f $CTL_BIN && $(sha_of "$CTL_BIN") == "$s_ctl" ]] && ! cmp -s "$workdir/rel/concordctl" "$CTL_BIN"; }; then
+		[[ -e $CTL_BIN ]] && changes+=("upgraded $CTL_BIN") || changes+=("installed $CTL_BIN")
+		[[ -e $CTL_BIN || $dry == 1 ]] || enr_ctl_new=1
+		run install -D -m 0755 "$workdir/rel/concordctl" "$CTL_BIN" || die "could not install $CTL_BIN"
+		((dry)) || [[ $(sha_of "$CTL_BIN") == "$ctl_hash" ]] || die "$CTL_BIN does not match SHA256SUMS after install"
+	elif [[ -z $s_ctl ]] && ! cmp -s "$workdir/rel/concordctl" "$CTL_BIN"; then
+		say "$CTL_BIN was not installed by --enroll and differs from this release's; left as it is (use $rel/concordctl)"
+		ctl_hash=
+	elif [[ -z $s_ctl ]]; then
+		ctl_hash=
+	fi
+
+	# ---- the client config and its secrets, written as the user
+	if [[ $tok_state != hand ]]; then
+		new_cfg=$(printf '%s\n' "$ENR_MARK" \
+			"node = \"$node\"" 'api = "127.0.0.1:8006"' "fingerprint = \"$fp\"" \
+			"token_id = \"$UPD_USERID!$UPD_TOKEN\"" "token_secret_file = \"$sec_file\"" \
+			"scratch_vmid_first = $s_first" "scratch_vmid_last = $s_last" \
+			"template_storage = \"$tmpl_storage\"" "backup_storage = \"$backup_storage\"" \
+			"pool = \"$pool\"" "platform = \"$platform\"" \
+			"agent_url = \"$agent_url\"" "agent_fingerprint = \"${agent_fp:-AGENT-FINGERPRINT}\"" \
+			"agent_token_file = \"$tok_file\"")
+		if [[ -n $secret ]]; then
+			user_has "$sec_file" || enr_files+=("$sec_file")
+			printf '%s\n' "$secret" | user_write "$sec_file" 600 || die "could not write $sec_file"
+			secret=
+		elif ((dry)) && [[ $tok_state != kept ]]; then
+			echo "DRY-RUN: write the update token's secret to $sec_file (0600, $for_user's)"
+		fi
+		if [[ -n $agent_token ]]; then
+			user_has "$tok_file" || enr_files+=("$tok_file")
+			printf '%s' "$agent_token" | user_write "$tok_file" 600 || die "could not write $tok_file"
+			agent_token=
+		elif ((dry)) && ((!agent_present || agent_rotate)); then
+			echo "DRY-RUN: write the agent's token to $tok_file (0600, $for_user's)"
+		fi
+		# The update journals: concordctl wants the directory to exist.
+		if ! as_user test -d "$jdir"; then
+			if ((dry)); then echo "DRY-RUN: make $jdir (0700, $for_user's)"; else
+				enr_jdir_new=1
+				as_user mkdir -p -m 0700 -- "$jdir" || die "could not make $jdir"
+			fi
+			changes+=("made $jdir")
+		fi
+		if [[ $new_cfg != "$cfg_text" ]]; then
+			if ((dry)); then
+				echo "DRY-RUN: write $cfg (0600, $for_user's):"
+				printf '%s\n' "$new_cfg" | sed 's/^/DRY-RUN:   /'
+			else
+				((cfg_ours)) || enr_files+=("$cfg")
+				printf '%s\n' "$new_cfg" | user_write "$cfg" 600 || die "could not write $cfg"
+			fi
+			((cfg_ours)) && changes+=("updated $cfg") || changes+=("wrote $cfg")
+		fi
+	fi
+
+	# ---- what --unenroll needs to know
+	guests=$(state_get guest)
+	new_state=$(printf 'concord-enroll 1\nuser=%s\nconfig=%s\npool=%s\n' "$for_user" "$( [[ $tok_state == hand ]] || echo "$cfg")" "$pool"
+		[[ -z $ctl_hash ]] || echo "concordctl=$ctl_hash"
+		[[ -z $guests ]] || printf 'guest=%s\n' $guests)
+
+	# ---- a guest for the pool: root's to do, since the token cannot
+	if [[ -n $add_guest ]]; then
+		row=$(pvesh get /cluster/resources --type vm --output-format json </dev/null |
+			json 'for (@$d) { next if $_->{vmid} != $ARGV[0]; print join " ", $_->{type}, $_->{node}, $_->{pool} // "-"; exit }' "$add_guest") ||
+			die "cannot list guests"
+		[[ -n $row ]] || die "there is no guest $add_guest"
+		read -r gtype gnode gpool <<<"$row"
+		[[ $gtype == lxc ]] || die "guest $add_guest is not a container; only containers have OCI updates"
+		[[ $gnode == "$node" ]] || die "guest $add_guest is on node $gnode, not $node"
+		((add_guest < s_first || add_guest > s_last)) || die "guest $add_guest is in the scratch range $scratch"
+		if [[ $gpool == "$pool" ]]; then
+			say "guest $add_guest is in pool $pool already"
+		elif [[ $gpool != - ]]; then
+			die "guest $add_guest is in pool $gpool; a guest is in one pool at most, and moving it changes who may manage it. Move it yourself if that is meant: pveum pool modify $pool --vms $add_guest --allow-move 1"
+		else
+			((dry)) || enr_guest_new=$add_guest
+			run pveum pool modify "$pool" --vms "$add_guest" </dev/null || die "could not add guest $add_guest to pool $pool"
+			((dry)) || [[ " $(pool_members "$pool") " == *" $add_guest "* ]] || die "guest $add_guest is not in pool $pool after adding it"
+			changes+=("added guest $add_guest to pool $pool")
+			[[ " $guests " == *" $add_guest "* ]] || new_state+=$'\n'"guest=$add_guest"
+		fi
+	fi
+
+	if [[ $new_state != "$(cat "$ENR_STATE" 2>/dev/null)" ]]; then
+		if ((dry)); then
+			echo "DRY-RUN: record the enrolment in $ENR_STATE"
+		else
+			[[ -d $ENR_DIR ]] || enr_state_new=1
+			install -d -m 0700 "$ENR_DIR" && printf '%s\n' "$new_state" >"$ENR_STATE.new" && mv -f -- "$ENR_STATE.new" "$ENR_STATE" ||
+				die "could not write $ENR_STATE"
+		fi
+	fi
+	if ((dry)); then echo "DRY-RUN: nothing was changed"; exit 0; fi
+	enr_done=1 upd_done=1
+
+	if ((${#changes[@]})); then
+		echo "enrolled $node for OCI updates:"
+		printf '  - %s\n' "${changes[@]}"
+	else
+		echo "already enrolled; nothing changed"
+	fi
+	# The paths are the user's, written for them to paste.
+	t=${cfg/#"$home"/\~} c=${cfgdir/#"$home"/\~}
+	[[ $tok_state != hand ]] || t=${hand/#"$home"/\~}
+	cat <<NEXT
+  token    $UPD_USERID!$UPD_TOKEN on pool $pool, storages ${storages[*]}, templates on $tmpl_storage
+  agent    $agent_url
+  config   $t (and its secret files, 0600, $for_user's)
+
+Next, as $for_user: put a guest in the pool (root, once per guest), then adopt it:
+  sudo bash $rel/deploy.sh --enroll --add-guest VMID
+  concordctl oci adopt --target $t --record $c/$node.images.json --journal-dir $c/$node.journal --vmid VMID IMAGE
+  concordctl oci update --target $t --record $c/$node.images.json --journal-dir $c/$node.journal --vmid VMID --dry-run
+Undo all of it:
+  sudo bash $rel/deploy.sh --unenroll --updates
+NEXT
+	exit 0
+fi
+
+if [[ $mode == host_unenroll ]]; then
+	lock_pve
+	trap 'rc=$?; rm -rf -- "$workdir"; exit $rc' EXIT
+	s_user=$(state_get user) s_cfg=$(state_get config) s_ctl=$(state_get concordctl) s_pool=$(state_get pool)
+	s_guests=$(state_get guest)
+	for_user=${for_user:-${s_user:-${SUDO_USER:-}}}
+	cfg_text= cfg=
+	if [[ -n $for_user ]]; then
+		resolve_user
+		cfg=${s_cfg:-$cfgdir/$(uname -n | cut -d. -f1).toml}
+		if [[ $cfg == "$cfgdir"/*.toml ]] && user_has "$cfg"; then
+			cfg_text=$(as_user cat -- "$cfg") || die "cannot read $cfg"
+			[[ $(head -n1 <<<"$cfg_text") == "$ENR_MARK" ]] || { say "$cfg was not written by --enroll; kept"; cfg_text= cfg=; }
+		else
+			cfg=
+		fi
+	else
+		say "no user named for the client config (--for-user USER); any config --enroll wrote stays"
+	fi
+	ustate=$(upd_user_state) || die "cannot list users with pveum"
+	[[ $ustate != foreign ]] || die "$UPD_USERID is not Concord's; not touching anything"
+	pools=$s_pool
+	if [[ $ustate == ours ]]; then pools=$(upd_pools) || die "cannot list permissions with pveum"; fi
+
+	# Refused before anything is removed: an update in progress needs the
+	# pool's grants and the agent's snapshots to finish or roll back.
+	installer=
+	if [[ -f $AGENT_CONF || -f $AGENT_BIN ]]; then
+		here=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || die "cannot find the directory deploy.sh is in"
+		for c in "$here/concord-agent-install.sh" "$here/../agent/install.sh"; do [[ -f $c ]] && { installer=$c; break; }; done
+		[[ -n $installer ]] || die "the host agent is installed, and its installer is not beside deploy.sh; run this from the release directory"
+		store=$(sed -n 's/^store = "\(.*\)"$/\1/p' "$AGENT_CONF" 2>/dev/null)
+		if [[ -n $store && -d $HR$store/snapshots && -n $(ls -A "$HR$store/snapshots") ]] && ((!force)); then
+			die "the agent holds bind snapshots in $store/snapshots (updates not committed or rolled back); finish those, or pass --force"
+		fi
+	fi
+	if [[ -n $cfg_text ]] && ((!force)); then
+		a=$(conf_get scratch_vmid_first) b=$(conf_get scratch_vmid_last)
+		for p in $pools; do
+			for v in $(pool_members "$p" 2>/dev/null); do
+				((v < a || v > b)) || die "scratch guest $v is in pool $p: an update is in progress; finish it (oci recover), or pass --force"
+			done
+		done
+	fi
+
+	for p in $pools; do
+		m=$(pool_members "$p") || die "cannot read pool $p"
+		if [[ $(pool_state "$p") == ours ]]; then
+			take=$m
+		else
+			take=
+			for v in $s_guests; do [[ " $m " != *" $v "* ]] || take+=" $v"; done
+		fi
+		take=$(xargs <<<"$take")
+		[[ -n $take ]] || continue
+		run pveum pool modify "$p" --vms "${take// /,}" --delete 1 </dev/null || die "could not take ${take} out of pool $p"
+		((!dry)) || dry_emptied=$p
+	done
+	remove_update_user
+	if [[ -n $installer ]]; then
+		iargs=(--remove)
+		((force)) && iargs+=(--force)
+		((dry)) && iargs+=(--dry-run)
+		bash "$installer" "${iargs[@]}" 8>&- 9>&- || die "the agent installer could not remove the agent"
+	fi
+	if [[ -n $s_ctl && -f $CTL_BIN ]]; then
+		if [[ $(sha_of "$CTL_BIN") == "$s_ctl" ]]; then run rm -f -- "$CTL_BIN"
+		else say "$CTL_BIN changed since --enroll installed it; kept"; fi
+	fi
+	if [[ -n $cfg_text ]]; then
+		files=("$cfg")
+		for k in token_secret_file agent_token_file; do
+			f=$(conf_get "$k")
+			[[ $f == "$cfgdir"/* ]] && files+=("$f")
+		done
+		if ((dry)); then echo "DRY-RUN: remove ${files[*]} (as $for_user)"; else as_user rm -f -- "${files[@]}" || die "could not remove ${files[*]}"; fi
+		# Only when empty: a journal is the way back from an update.
+		j=${cfg%.toml}.journal
+		if ((!dry)) && as_user test -d "$j"; then as_user rmdir -- "$j" 2>/dev/null || say "$j holds journals; kept"; fi
+		say "kept in $cfgdir: image records and journals, if any"
+	fi
+	[[ ! -e $ENR_DIR ]] || run rm -rf -- "$ENR_DIR"
+	((dry)) || say "unenrolled: this host has no Concord update token, pool grant or agent left"
+	exit 0
+fi
 
 # ----------------------------------------------------------------- enroll
 case $mode in

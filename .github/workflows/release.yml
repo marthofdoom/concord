@@ -86,6 +86,9 @@ jobs:
       - name: Tokens, enrolment and host changes against stub commands
         run: deploy/ct/tests/enroll.sh
 
+      - name: Host enrolment for OCI updates against stub commands
+        run: deploy/ct/tests/host-enroll.sh
+
       - name: Host agent installer against stub commands
         run: deploy/agent/tests/install.sh
 
