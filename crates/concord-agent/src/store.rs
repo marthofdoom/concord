@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_core::agent::{
-    valid_snapshot_id, BindInfo, GuestBinds, MountCopy, SnapshotInfo, SnapshotRequest,
+    bind_source, valid_snapshot_id, BindInfo, GuestBinds, MountCopy, SnapshotInfo, SnapshotRequest,
 };
 
 use crate::fsops::{self, Manifest};
@@ -125,6 +125,8 @@ fn resolve(p: &str) -> Result<PathBuf, String> {
     }
 }
 
+// Component-wise, on resolved paths: guest configs keep paths as typed, and
+// `/x/` must reach `/x` here, so these are never compared as strings.
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
@@ -364,7 +366,10 @@ impl Store {
             .iter()
             .find(|b| b.index == index)
             .ok_or_else(|| Refused(format!("guest {vmid} has no bind mount at mp{index}")))?;
-        if b.source != source {
+        // Either side may carry the trailing slashes PVE keeps as typed: a
+        // caller that read `/x/` and a config edited to `/x` since (or the
+        // other way) still mean the same directory.
+        if bind_source(&b.source) != bind_source(source) {
             return Err(Conflict(format!(
                 "mp{index} of guest {vmid} is {}, not {source}",
                 b.source
@@ -454,10 +459,9 @@ impl Store {
             // Asked again (a caller retrying after a lost answer): the same
             // request gets the same snapshot, anything else is refused.
             let same = m.mounts.len() == req.mounts.len()
-                && m.mounts
-                    .iter()
-                    .zip(&req.mounts)
-                    .all(|(a, b)| a.index == b.index && a.source == b.source);
+                && m.mounts.iter().zip(&req.mounts).all(|(a, b)| {
+                    a.index == b.index && bind_source(&a.source) == bind_source(&b.source)
+                });
             return if same {
                 Ok(m)
             } else {
@@ -526,7 +530,8 @@ impl Store {
             );
             mounts.push(MountCopy {
                 index: m.index,
-                source: m.source.clone(),
+                // One spelling on disk, whichever the caller sent.
+                source: bind_source(&m.source).to_string(),
                 entries: man.entries.len() as u64,
                 bytes: man.bytes(),
                 manifest_sha256: man.digest(),

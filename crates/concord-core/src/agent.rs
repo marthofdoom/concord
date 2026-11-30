@@ -30,6 +30,18 @@ impl MountRef {
     }
 }
 
+/// A bind mount source in the one form Concord compares, sends and records.
+/// PVE keeps an `mpN` source exactly as it was typed, so `/srv/conf/` and
+/// `/srv/conf` name the same directory there; only trailing slashes are
+/// dropped, because anything else odd in a path (`//`, `.`, `..`) is for the
+/// agent to refuse, not for a caller to tidy into something else.
+pub fn bind_source(src: &str) -> &str {
+    match src.trim_end_matches('/') {
+        "" if src.starts_with('/') => "/",
+        t => t,
+    }
+}
+
 /// `POST /v1/binds/{vmid}/snapshot`. The id is the caller's, chosen and
 /// recorded before the request, so a caller that crashed mid-request can
 /// still find and delete what the agent made.
@@ -117,6 +129,23 @@ mod tests {
         }
         for bad in ["", "-a", "a/b", "..", "a.b", "a b", &"x".repeat(65), "é"] {
             assert!(!valid_snapshot_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bind_sources_lose_only_their_trailing_slashes() {
+        for (typed, want) in [
+            ("/srv/conf", "/srv/conf"),
+            ("/srv/conf/", "/srv/conf"),
+            ("/srv/conf///", "/srv/conf"),
+            ("/", "/"),
+            ("//", "/"),
+            // Left for the agent to refuse.
+            ("/srv//conf/", "/srv//conf"),
+            ("/srv/./conf", "/srv/./conf"),
+            ("srv/conf/", "srv/conf"),
+        ] {
+            assert_eq!(bind_source(typed), want, "{typed}");
         }
     }
 }

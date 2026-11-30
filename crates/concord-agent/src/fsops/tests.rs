@@ -232,6 +232,10 @@ fn bind_paths_are_refused_unless_plain_real_directories() {
     fs::write(base.join("file"), "").unwrap();
     let ok = real.display().to_string();
     assert_eq!(check_bind_dir(&ok, &store).unwrap(), real);
+    // PVE keeps the source as typed: a trailing slash is the same directory.
+    for typed in [format!("{ok}/"), format!("{ok}///")] {
+        assert_eq!(check_bind_dir(&typed, &store).unwrap(), real, "{typed}");
+    }
     let b = base.display();
     for sys in [
         "/etc/app",
@@ -247,8 +251,16 @@ fn bind_paths_are_refused_unless_plain_real_directories() {
         format!("{b}/real/../real"),
         format!("{b}/./real"),
         format!("{b}//real"),
-        format!("{b}/real/"),
+        format!("{b}//real/"),
+        format!("{b}/real/../real/"),
+        format!("{b}/./real/"),
         format!("{b}/via-link"),
+        format!("{b}/via-link/"),
+        format!("{b}/file/"),
+        format!("{b}/store/"),
+        "/etc/".into(),
+        "//".into(),
+        "relative/path/".into(),
         format!("{b}/via-link/inner"),
         format!("{b}/file"),
         format!("{b}/missing"),
@@ -692,4 +704,153 @@ fn a_directory_a_running_virtiofsd_shares_is_refused() {
     );
     host.x().virtiofsd = vec![base.join("elsewhere").display().to_string()];
     s.snapshot(181, &req).unwrap();
+}
+
+/// PVE keeps `mpN` sources as typed, so `/x/` and `/x` both occur. Every
+/// spelling of the guest's own bind, of the caller's request and of another
+/// guest's reach must be the same directory to the agent.
+#[test]
+fn a_trailing_slash_is_the_same_bind_everywhere() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, bind, _conf, mut req) = one_bind(&base);
+    let s = store_with(&host, &base.join("store"));
+    let b = bind.display().to_string();
+    let slashed = format!("{b}/");
+    // The config says `/x/`, the caller `/x`, then the other way round.
+    let conf = format!("mp0: {slashed},mp=/etc/app\n");
+    host.set(181, &conf, "stopped");
+    let listed = s.list(181, &[0]).unwrap();
+    assert_eq!(listed.binds[0].refusal, None);
+    assert!(listed.binds[0].bytes.is_some());
+    let snap = s.snapshot(181, &req).unwrap();
+    assert_eq!(snap.mounts[0].source, b, "recorded in one spelling");
+    // A retry in the other spelling is the same snapshot, not a conflict.
+    let mut retry = req.clone();
+    retry.mounts[0].source = slashed.clone();
+    assert_eq!(s.snapshot(181, &retry).unwrap(), snap);
+    fs::write(bind.join("a.conf"), "v2").unwrap();
+    // The config is edited to drop the slash between copy and restore.
+    host.set(181, &format!("mp0: {b},mp=/etc/app\n"), "stopped");
+    let r = s.restore(181, "upd-1").unwrap();
+    assert_eq!(fs::read_to_string(bind.join("a.conf")).unwrap(), "v1");
+    s.delete(181, "upd-1").unwrap();
+    assert!(!Path::new(&r.replaced[0]).exists());
+
+    req.id = "upd-2".into();
+    req.mounts[0].source = slashed.clone();
+    let snap = s.snapshot(181, &req).unwrap();
+    assert_eq!(snap.mounts[0].source, b);
+    s.delete(181, "upd-2").unwrap();
+    // A different directory is still a different directory.
+    req.id = "upd-3".into();
+    req.mounts[0].source = format!("{b}lication/");
+    assert!(matches!(
+        s.snapshot(181, &req),
+        Err(AgentError::Conflict(_))
+    ));
+}
+
+#[test]
+fn sharing_is_seen_whichever_side_has_the_slash() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, bind, _conf, req) = one_bind(&base);
+    let s = store_with(&host, &base.join("store"));
+    let b = bind.display().to_string();
+    let parent = base.join("binds").display().to_string();
+    for own in [b.clone(), format!("{b}/")] {
+        host.set(181, &format!("mp0: {own},mp=/etc/app\n"), "stopped");
+        let others = [
+            format!("mp0: {b}/,mp=/x\n"),
+            format!("mp0: {b},mp=/x\n"),
+            format!("mp0: {b}//,mp=/x\n"),
+            format!("mp0: {b}/sub/,mp=/x\n"),
+            format!("mp0: {parent}/,mp=/x\n"),
+            format!("arch: amd64\n[snap1]\nmp0: {b}/,mp=/x\n"),
+            format!("[pve:pending]\nmp3: {b}/,mp=/x\n"),
+            format!("lxc.mount.entry: {b}/ srv/app none bind,create=dir 0 0\n"),
+            format!("args: -virtfs local,path={b}/,mount_tag=t,security_model=none\n"),
+        ];
+        for o in &others {
+            host.set(182, o, "running");
+            let e = s.snapshot(181, &req).unwrap_err();
+            assert!(
+                matches!(&e, AgentError::Refused(m) if m.contains("guest 182")),
+                "own {own}, other {o}: {e:?}"
+            );
+        }
+        host.set(182, "arch: amd64\n", "running");
+        host.x().maps = format!("dir: d\n\tmap node=n,path={b}/\n");
+        let e = s.snapshot(181, &req).unwrap_err();
+        assert!(
+            matches!(&e, AgentError::Refused(m) if m.contains("virtiofs")),
+            "own {own}: {e:?}"
+        );
+        host.x().maps.clear();
+        host.x().virtiofsd = vec![format!("{b}/")];
+        let e = s.snapshot(181, &req).unwrap_err();
+        assert!(
+            matches!(&e, AgentError::Refused(m) if m.contains("virtiofsd")),
+            "own {own}: {e:?}"
+        );
+        host.x().virtiofsd.clear();
+        // Nested within the guest itself, spelled with a slash.
+        host.set(
+            181,
+            &format!("mp0: {own},mp=/etc/app\nmp1: {b}/sub/,mp=/sub\n"),
+            "stopped",
+        );
+        let e = s.snapshot(181, &req).unwrap_err();
+        assert!(
+            matches!(&e, AgentError::Refused(m) if m.contains("guest 181")),
+            "own {own}: {e:?}"
+        );
+        // Its own snapshot section in the other spelling is still its own.
+        host.set(
+            181,
+            &format!("mp0: {own},mp=/etc/app\n[snap]\nmp0: {b}/,mp=/etc/app\n"),
+            "stopped",
+        );
+        s.snapshot(181, &req).unwrap();
+        s.delete(181, "upd-1").unwrap();
+    }
+}
+
+#[test]
+fn delete_sees_a_replaced_copy_reached_with_a_slash() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, _bind, _conf, req) = one_bind(&base);
+    let s = store_with(&host, &base.join("store"));
+    s.snapshot(181, &req).unwrap();
+    let r = s.restore(181, "upd-1").unwrap();
+    let kept = PathBuf::from(&r.replaced[0]);
+    for o in [
+        format!("mp0: {}/,mp=/x\n", kept.display()),
+        format!("lxc.mount.entry: {}/ x none bind 0 0\n", kept.display()),
+    ] {
+        host.set(182, &o, "running");
+        let e = s.delete(181, "upd-1").unwrap_err();
+        assert!(
+            matches!(&e, AgentError::Conflict(m) if m.contains("guest 182")),
+            "{o}: {e:?}"
+        );
+        assert!(kept.exists());
+    }
+    host.set(182, "arch: amd64\n", "running");
+    host.x().maps = format!("dir: d\n\tmap node=n,path={}/\n", kept.display());
+    assert!(matches!(
+        s.delete(181, "upd-1"),
+        Err(AgentError::Conflict(_))
+    ));
+    host.x().maps.clear();
+    host.x().virtiofsd = vec![format!("{}/", kept.display())];
+    assert!(matches!(
+        s.delete(181, "upd-1"),
+        Err(AgentError::Conflict(_))
+    ));
+    host.x().virtiofsd.clear();
+    s.delete(181, "upd-1").unwrap();
+    assert!(!kept.exists());
 }

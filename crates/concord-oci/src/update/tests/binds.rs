@@ -409,3 +409,55 @@ async fn a_failed_bind_restore_stops_the_guest_and_can_be_finished() {
     assert_eq!(b.content(), "v1");
     assert!(b.guest_running());
 }
+
+/// PVE keeps a bind source as typed, so the config may say `/x/` where the
+/// operator says `/x`, or the other way round; both are the same bind, and
+/// the journal and the agent get one spelling.
+#[tokio::test]
+async fn a_trailing_slash_on_either_side_is_the_same_bind() {
+    for (conf, named) in [
+        (format!("{BIND}/"), BIND.to_string()),
+        (BIND.to_string(), format!("{BIND}/")),
+        (format!("{BIND}/"), format!("{BIND}//")),
+    ] {
+        let mut b = bworld();
+        b.w.s()
+            .guests
+            .get_mut(&T)
+            .unwrap()
+            .conf
+            .insert("mp1".into(), json!(format!("{conf},mp=/etc/app")));
+        b.agent.s().source = conf.clone();
+        b.w.opts.binds = vec![(named.clone(), BindClass::Configuration)];
+        let plan = preflight(&b.tap(), &b.w.images, &b.w.opts)
+            .await
+            .unwrap_or_else(|e| panic!("config {conf}, named {named}: {e}"));
+        let j = plan.journal.binds.as_ref().unwrap();
+        assert_eq!(j.mounts[0].source, BIND, "config {conf}, named {named}");
+        let mut bulk = b.w.opts.clone();
+        bulk.binds = vec![(named.clone(), BindClass::Bulk)];
+        let plan = preflight(&b.tap(), &b.w.images, &bulk)
+            .await
+            .unwrap_or_else(|e| panic!("bulk: config {conf}, named {named}: {e}"));
+        assert!(plan.journal.binds.is_none());
+        b.run().await.unwrap();
+        b.new_image_writes();
+        b.rollback().await.unwrap();
+        assert_eq!(b.content(), "v1");
+        b.run().await.unwrap();
+        b.commit().await.unwrap();
+        assert_eq!(
+            b.agent.s().snapshots.len(),
+            1,
+            "the rollback's copy is kept"
+        );
+    }
+    // A name that only starts the same is not that bind.
+    let mut b = bworld();
+    b.w.opts.binds = vec![(format!("{BIND}x/"), BindClass::Configuration)];
+    assert!(preflight(&b.tap(), &b.w.images, &b.w.opts)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("nobody classified"));
+}

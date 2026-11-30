@@ -320,7 +320,9 @@ node: [install it](#installing-the-host-agent) first, then name each such bind
 with `--config-bind PATH` and pass the `--agent-*` options (see
 [Using the agent](#using-the-agent)). Without the agent such a guest is refused.
 Read-only binds, and binds named with `--bulk-bind PATH` (data the new image
-keeps using as it is), are left alone.
+keeps using as it is), are left alone. A trailing slash makes no difference:
+`--config-bind /srv/app/conf` names a bind written as `/srv/app/conf/` in the
+guest's config, and the other way round.
 
 A hookscript on **any** guest of the host blocks every configuration-bind update
 on that host, not only the hooked guest's: a hookscript can start a virtiofsd or
