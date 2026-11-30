@@ -223,6 +223,87 @@ binaries are upgraded: not Alpine packages, the init script, or the version in
 the new template. The config, secrets and state are not touched. Remove the
 snapshot afterwards with `pct delsnapshot`.
 
+## Updating an OCI container
+
+Concord's server holds only read-only tokens. An image update runs from
+`concordctl` straight against one PVE host, with a token made for that and
+nothing else.
+
+**1. The update token.** On the host, as root:
+
+    bash ./deploy.sh --update-token --pool concord-update \
+        --storage local-lvm --storage backups --template-storage local \
+        > update.secret
+
+This creates the user `concord-update` (realm `pve`) and four roles, and grants them on
+the pool (created if absent), on each `--storage` (the guests' root volumes and
+their backups), on `--template-storage` (where images are pulled), and on the
+node. It grants nothing on `/` or `/vms`, and it refuses if the user ends up
+with any privilege on either. Each privilege, and the API call that needs it,
+is listed at the top of the update-token section of `deploy.sh`. The secret is
+printed once, alone, on stdout. Nothing of it goes into the Concord container.
+`--dry-run` shows the commands, and a run that fails removes what it created.
+`--remove-update-token` deletes the user, its token and grants, the roles if
+no one else holds them, and the pool if this script created it and it is
+empty.
+
+Only guests in the pool can be updated. Add them one by one:
+`pveum pool modify concord-update --vms 120`.
+
+The token is not given `Datastore.Allocate`, because that would let it delete
+any volume on the storage. So an update cannot delete the template it pulled,
+and it reports the template with the `pvesm free` command for it.
+
+**2. The target file** on the machine running `concordctl`, with the secret in
+its own file (yours, mode 0600):
+
+    node = "node1"
+    api = "192.0.2.10:8006"
+    fingerprint = "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F"
+    token_id = "user1@pve!token-1"   # the id deploy.sh printed
+    token_secret_file = "/root/.config/concord/update.secret"
+    scratch_vmid_first = 9180     # free VMIDs for the scratch container
+    scratch_vmid_last = 9189
+    template_storage = "local"
+    pool = "concord-update"
+
+**3. Adopt, then update.** PVE does not keep the digest a container was
+created from, so Concord has to be told which image a guest runs:
+
+    concordctl oci adopt --target t.toml --record r.json --journal-dir j \
+        --node node1 --vmid 120 docker.io/library/nginx:1.27 [--digest sha256:...]
+
+Without `--digest`, adopt records what the tag resolves to now and writes it
+only with `--yes`. If the tag has moved since the guest was created, that record
+is wrong. A guest whose config shows no sign of an OCI image (no entrypoint, no
+`lxc.init` lines) gets a warning. `oci status --record r.json` lists every
+adopted guest and whether an update is available. Then:
+
+    concordctl oci update --target t.toml --record r.json --journal-dir j --vmid 120 [--dry-run]
+    concordctl oci commit ...     # or: oci rollback ...
+
+Keep the journal directory on a disk that survives a crash. After an
+interruption, `oci recover` finishes or undoes the update.
+
+**Restore point.** An update starts only from a point it can return to
+(ARCHITECTURE section 7). The preflight refuses unless all of these hold:
+
+- The guest has a backup newer than `--backup-max-age-hours` (default 24) on a
+  storage the token can see.
+- Every volume mount point has `backup=1`.
+- The old root volume stays attached as an unused volume until `oci commit`.
+  `oci rollback` swaps it back.
+
+A rollback leaves the new root volume parked. `oci discard-parked --yes` frees
+it, but only when the storage still reports the creation time and size recorded
+when it was parked, because PVE reuses the names of deleted volumes. ZFS and RBD
+report no creation time, so on those storages Concord never frees a parked
+volume. It prints the command for doing it by hand.
+
+Guests with a configuration bind mount are refused until the host agent exists:
+host paths cannot be copied through PVE's API. Read-only binds, and binds named
+with `--bulk-bind PATH`, are allowed.
+
 ## Removal
 
     pct stop 9100 && pct destroy 9100 --purge

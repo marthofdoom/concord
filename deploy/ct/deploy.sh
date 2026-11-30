@@ -24,6 +24,7 @@ vmid= storage= bridge= ip= gateway= config= secrets= template= hostname= upgrade
 rootfs_gb=1 dry=0
 mode=create name= api_address= install=concord keep= rotate=0 replace=0 force=0
 creating=0 workdir= stage= snap=
+storages=() pool= tmpl_storage= node=
 
 die() { echo "error: $*" >&2; exit 1; }
 # In --enroll fd 1 is stderr by the time this is used; the record is on fd 3.
@@ -45,6 +46,9 @@ usage() {
 		'deploy.sh --remove-host N NAME' \
 		'deploy.sh --prune-tokens --keep TOKEN [--install ID]' \
 		'deploy.sh --unenroll [--install ID]' \
+		'deploy.sh --update-token --pool NAME --storage S [--storage S2]... --template-storage T [--node NODE]' \
+		'    (prints the update token secret, alone, on stdout)' \
+		'deploy.sh --remove-update-token' \
 		'All take --dry-run.'
 }
 one_mode() { [[ $mode == create ]] || die "choose one mode"; mode=$1; }
@@ -52,7 +56,12 @@ one_mode() { [[ $mode == create ]] || die "choose one mode"; mode=$1; }
 while (($#)); do
 	case $1 in
 	--vmid) vmid=$2; shift 2 ;;
-	--storage) storage=$2; shift 2 ;;
+	--storage) storage=$2; storages+=("$2"); shift 2 ;;
+	--pool) pool=$2; shift 2 ;;
+	--template-storage) tmpl_storage=$2; shift 2 ;;
+	--node) node=$2; shift 2 ;;
+	--update-token) one_mode update_token; shift ;;
+	--remove-update-token) one_mode remove_update_token; shift ;;
 	--bridge) bridge=$2; shift 2 ;;
 	--ip) ip=$2; shift 2 ;;
 	--gateway) gateway=$2; shift 2 ;;
@@ -84,6 +93,7 @@ done
 case $mode in
 create | upgrade) tools="pct pvesm pvesh tar curl awk sha256sum" ;;
 add | remove) tools="pct curl awk perl timeout openssl lxc-info nsenter" ;;
+update_token | remove_update_token) tools="pveum pvesh perl od paste" ;;
 *) tools="pveum curl perl timeout openssl" ;;
 esac
 if [[ $mode == create && -z $config$secrets ]]; then tools+=" pveum perl timeout openssl ip lxc-info nsenter"; fi
@@ -94,7 +104,7 @@ add | remove) [[ $vmid =~ ^[1-9][0-9]{2,8}$ ]] || die "bad VMID" ;;
 esac
 # Only the record reader needs stdin, and only --enroll's record is for stdout.
 [[ $mode == add || $mode == create || $mode == upgrade ]] || exec </dev/null
-if [[ $mode == enroll ]]; then exec 3>&1 1>&2; fi
+if [[ $mode == enroll || $mode == update_token ]]; then exec 3>&1 1>&2; fi
 
 # ------------------------------------------------- PVE user, token, record
 # The token is created without privilege separation, so it sees exactly what
@@ -185,6 +195,211 @@ acl_state() {
 		print !@m ? "none" : @m == 1 && $m[0]{path} eq "/" && $m[0]{roleid} eq $ARGV[1] && $m[0]{propagate} ? "ok" : "other"' \
 		"$PVE_USERID" "$PVE_ROLE"
 }
+
+# ------------------------------------------------- update token (CON-6)
+# Concord's server keeps only read-only tokens. An update runs from concordctl
+# straight against one host, with a token of its own: a second user, granted
+# only on a pool the operator fills deliberately, the storages named, and the
+# node, never on / or /vms. Each privilege, with the call that needs it
+# (pve-container PVE/API2/LXC.pm, PVE/LXC.pm check_ct_modify_config_perm;
+# pve-storage PVE/Storage.pm check_volume_access, API2/Storage/*):
+#   VM.Audit           GET lxc/{vmid}/config, /pending, /status/current
+#   VM.Allocate        POST /nodes/{n}/lxc with pool= (the scratch container is
+#                      allowed by VM.Allocate on /pool/{pool}); DELETE it again
+#   VM.Config.Disk     PUT rootfs, mpN, delete=unusedN; move_volume on both
+#                      containers; listing a guest's volumes on a storage
+#   VM.Config.Options  PUT entrypoint, env, revert; the scratch's description
+#   VM.Config.Network  the scratch container's hostname
+#   VM.PowerMgmt       status/start, /stop, /reboot
+#   VM.Backup          seeing the guest's backups (the preflight wants a recent one)
+# On each --storage (root volumes and backups):
+#   Datastore.AllocateSpace  the scratch rootfs; listing backups (with VM.Backup)
+#   Datastore.Audit          storage content listings
+# On --template-storage:
+#   Datastore.AllocateTemplate  POST /nodes/{n}/storage/{s}/oci-registry-pull
+#   Datastore.Audit             finding the pulled template, creating from it
+# Not Datastore.Allocate, which deleting the template afterwards needs: it would
+# also let the token delete any volume there. The update reports the template
+# it leaves, for `pvesm free`.
+# On /nodes/{node}:
+#   Sys.Audit          GET /nodes/{n}/status (the node's architecture)
+#   Sys.AccessNetwork  oci-registry-pull fetches from a registry
+UPD_USER=concord-update
+UPD_USERID=$UPD_USER@$PVE_REALM
+UPD_TOKEN=update
+UPD_ROLE=ConcordUpdate
+UPD_PRIVS=VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt
+UPD_STORE_ROLE=ConcordUpdateStore
+UPD_STORE_PRIVS=Datastore.AllocateSpace,Datastore.Audit
+UPD_TMPL_ROLE=ConcordUpdateTemplate
+UPD_TMPL_PRIVS=Datastore.AllocateTemplate,Datastore.Audit
+UPD_NODE_ROLE=ConcordUpdateNode
+UPD_NODE_PRIVS=Sys.AccessNetwork,Sys.Audit
+UPD_ROLES="$UPD_ROLE:$UPD_PRIVS $UPD_STORE_ROLE:$UPD_STORE_PRIVS $UPD_TMPL_ROLE:$UPD_TMPL_PRIVS $UPD_NODE_ROLE:$UPD_NODE_PRIVS"
+UPD_MARK_RE='concord-deploy update run=[0-9a-f]{16}'
+
+# absent | foreign | ours
+upd_user_state() {
+	local j
+	j=$(pveum_json user list --full 1) || return 1
+	printf '%s' "$j" | json '
+		for (@$d) { next if lc($_->{userid}) ne lc($ARGV[0]);
+			print(($_->{comment} // "") =~ /\A$ARGV[1]\z/ ? "ours" : "foreign"); exit }
+		print "absent"' "$UPD_USERID" "$UPD_MARK_RE"
+}
+# absent | the role's privileges, sorted and comma-joined
+role_privs() { # role
+	local j
+	j=$(pveum_json role list) || return 1
+	printf '%s' "$j" | json '
+		for (@$d) { next if $_->{roleid} ne $ARGV[0];
+			my $p = $_->{privs} // ""; $p = join ",", sort keys %$p if ref $p eq "HASH";
+			print join ",", sort split /,/, $p; exit }
+		print "absent"' "$1"
+}
+# absent | ours | theirs
+pool_state() { # pool
+	local j
+	j=$(pveum_json pool list) || return 1
+	printf '%s' "$j" | json '
+		for (@$d) { next if $_->{poolid} ne $ARGV[0];
+			print(($_->{comment} // "") =~ /\A$ARGV[1]\z/ ? "ours" : "theirs"); exit }
+		print "absent"' "$1" "$UPD_MARK_RE"
+}
+# The pools the update user is granted on (one per line).
+upd_pools() {
+	local j
+	j=$(pveum_json acl list) || return 1
+	printf '%s' "$j" | json '
+		for (@$d) { print "$1\n" if $_->{ugid} eq $ARGV[0] && $_->{path} =~ m{\A/pool/([A-Za-z0-9._-]+)\z} }' "$UPD_USERID"
+}
+# Whether anyone but the update user holds this role anywhere.
+role_used_elsewhere() { # role
+	local j
+	j=$(pveum_json acl list) || return 1
+	printf '%s' "$j" | json '
+		for (@$d) { if ($_->{roleid} eq $ARGV[0] && $_->{ugid} ne $ARGV[1] && $_->{ugid} !~ /\A\Q$ARGV[1]\E!/) { print "yes"; exit } }
+		print "no"' "$1" "$UPD_USERID"
+}
+pool_empty() { # pool -> yes | no
+	local j
+	j=$(pvesh get "/pools/$1" --output-format json </dev/null) || return 1
+	printf '%s' "$j" | json 'print @{$d->{members} // []} ? "no" : "yes"'
+}
+
+upd_created_user=0 upd_created_pool= upd_created_roles=() upd_done=0
+undo_update_token() {
+	trap '' HUP INT TERM PIPE
+	set +e
+	((upd_done)) && return 0
+	if ((upd_created_user)); then
+		say "failed; removing $UPD_USERID that this run created (its token and grants go with it)"
+		pveum user delete "$UPD_USERID" </dev/null >/dev/null 2>&1 || echo "could not remove $UPD_USERID; remove it by hand" >&2
+	fi
+	local r
+	for r in "${upd_created_roles[@]}"; do
+		pveum role delete "$r" </dev/null >/dev/null 2>&1 || echo "could not remove role $r" >&2
+	done
+	if [[ -n $upd_created_pool ]]; then
+		pveum pool delete "$upd_created_pool" </dev/null >/dev/null 2>&1 || echo "could not remove pool $upd_created_pool" >&2
+	fi
+}
+
+if [[ $mode == update_token ]]; then
+	[[ $pool =~ ^$NAME_RE$ ]] || die "--pool NAME is required (the guests to update go in it, by hand)"
+	((${#storages[@]})) || die "--storage S is required: the storage of the guests' root volumes, and of their backups"
+	[[ $tmpl_storage =~ ^$NAME_RE$ ]] || die "--template-storage T is required: where images are pulled to"
+	for s in "${storages[@]}"; do [[ $s =~ ^$NAME_RE$ ]] || die "bad storage name"; done
+	[[ -n $node ]] || node=$(uname -n) node=${node%%.*}
+	[[ $node =~ ^$NAME_RE$ ]] || die "bad node name"
+	[[ -t 3 ]] && ((!force && !dry)) && die "stdout is a terminal: send it to a file, e.g. > update.secret (or --force)"
+	lock_pve
+	known=$(pvesh get /storage --output-format json </dev/null | json 'print join " ", map { $_->{storage} } @$d') || die "cannot list storages"
+	for s in "${storages[@]}" "$tmpl_storage"; do [[ " $known " == *" $s "* ]] || die "storage $s does not exist"; done
+	[[ $(pvesh get /nodes --output-format json </dev/null | json 'print join " ", map { $_->{node} } @$d') =~ (^| )$node( |$) ]] || die "this host has no node $node; pass --node"
+	state=$(upd_user_state) || die "cannot list users with pveum"
+	case $state in
+	foreign) die "$UPD_USERID exists and is not Concord's; not touching it" ;;
+	ours) die "$UPD_USERID exists already; --remove-update-token first to make a new one" ;;
+	esac
+	upd_nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+	trap 'rc=$?; ((rc == 0)) || undo_update_token; exit $rc' EXIT
+	trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE; trap 'exit 143' TERM
+	for rp in $UPD_ROLES; do
+		r=${rp%%:*} p=${rp#*:}
+		have=$(role_privs "$r") || die "cannot list roles with pveum"
+		want=$(tr , '\n' <<<"$p" | sort | paste -sd,)
+		if [[ $have == absent ]]; then
+			run pveum role add "$r" --privs "$p" </dev/null || die "could not create role $r"
+			((dry)) || upd_created_roles+=("$r")
+		elif [[ $have != "$want" ]]; then
+			die "role $r exists with other privileges ($have); not changing it"
+		fi
+	done
+	case $(pool_state "$pool") in
+	absent)
+		run pveum pool add "$pool" --comment "concord-deploy update run=$upd_nonce" </dev/null || die "could not create pool $pool"
+		((dry)) || upd_created_pool=$pool ;;
+	ours | theirs) say "pool $pool exists; its guests become updatable by the token" ;;
+	*) die "cannot list pools with pveum" ;;
+	esac
+	run pveum user add "$UPD_USERID" --comment "concord-deploy update run=$upd_nonce" </dev/null || die "could not create $UPD_USERID"
+	((dry)) || upd_created_user=1
+	run pveum acl modify "/pool/$pool" --users "$UPD_USERID" --roles "$UPD_ROLE" </dev/null || die "could not grant on the pool"
+	for s in "${storages[@]}"; do
+		run pveum acl modify "/storage/$s" --users "$UPD_USERID" --roles "$UPD_STORE_ROLE" </dev/null || die "could not grant on storage $s"
+	done
+	run pveum acl modify "/storage/$tmpl_storage" --users "$UPD_USERID" --roles "$UPD_TMPL_ROLE" </dev/null || die "could not grant on storage $tmpl_storage"
+	run pveum acl modify "/nodes/$node" --users "$UPD_USERID" --roles "$UPD_NODE_ROLE" </dev/null || die "could not grant on node $node"
+	if ((dry)); then
+		run pveum user token add "$UPD_USERID" "$UPD_TOKEN" --privsep 0 --comment "concord-deploy update run=NONCE"
+		echo "DRY-RUN: the secret would go to stdout, alone"
+		exit 0
+	fi
+	# What the user can do at / and /vms is checked, not assumed: an ACL left
+	# there by hand, or a group, would widen every update token.
+	for path in / /vms; do
+		j=$(pveum_json user permissions "$UPD_USERID" --path "$path") || die "cannot read the user's permissions"
+		n=$(printf '%s' "$j" | json 'my $p = $d->{$ARGV[0]} // {}; print scalar grep { $p->{$_} } keys %$p' "$path") || die "cannot read the user's permissions"
+		[[ $n == 0 ]] || die "$UPD_USERID has privileges on $path; refusing to make a token for it"
+	done
+	j=$(pveum_json user token add "$UPD_USERID" "$UPD_TOKEN" --privsep 0 --comment "concord-deploy update run=$upd_nonce") ||
+		die "could not create the token"
+	secret=$(printf '%s' "$j" | json 'print $d->{value} // ""' 2>/dev/null) || die "cannot read pveum's answer"
+	unset j
+	[[ $secret =~ ^$UUID_RE$ ]] || die "pveum returned no usable token"
+	upd_done=1
+	say "token $UPD_USERID!$UPD_TOKEN made; its secret is on stdout, once. Grants: /pool/$pool, /storage/{${storages[*]}} and /storage/$tmpl_storage, /nodes/$node"
+	say "put the guests to update in pool $pool: pveum pool modify $pool --vms VMID"
+	printf '%s\n' "$secret" >&3
+	unset secret
+	exit 0
+fi
+
+if [[ $mode == remove_update_token ]]; then
+	lock_pve
+	state=$(upd_user_state) || die "cannot list users with pveum"
+	case $state in
+	absent) say "no $UPD_USERID on this host" ;;
+	foreign) die "$UPD_USERID is not Concord's; not touching it" ;;
+	ours)
+		pools=$(upd_pools) || die "cannot list permissions with pveum"
+		run pveum user delete "$UPD_USERID" </dev/null || die "could not remove $UPD_USERID"
+		for p in $pools; do
+			if [[ $(pool_state "$p") != ours ]]; then say "pool $p is not this script's; kept"
+			elif [[ $(pool_empty "$p") != yes ]]; then say "pool $p still has members; kept (empty it, then pveum pool delete $p)"
+			else run pveum pool delete "$p" </dev/null || echo "could not remove pool $p" >&2; fi
+		done ;;
+	esac
+	for rp in $UPD_ROLES; do
+		r=${rp%%:*}
+		[[ $(role_privs "$r") != absent ]] || continue
+		used=$(role_used_elsewhere "$r") || die "cannot list permissions with pveum"
+		if [[ $used == yes ]]; then say "role $r is granted to someone else; kept"
+		else run pveum role delete "$r" </dev/null || echo "could not remove role $r" >&2; fi
+	done
+	exit 0
+fi
 
 served_cert() { # host:port -> PEM
 	local raw

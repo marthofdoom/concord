@@ -113,6 +113,19 @@ impl RecordStore {
         })
     }
 
+    /// Every recorded guest as (node, vmid, image); keys that do not parse
+    /// are skipped, as `put` never writes one.
+    pub fn entries(&self) -> Vec<(String, u32, &DeployedImage)> {
+        self.doc
+            .guests
+            .iter()
+            .filter_map(|(k, v)| {
+                let (node, vmid) = k.rsplit_once('/')?;
+                Some((node.to_string(), vmid.parse().ok()?, v))
+            })
+            .collect()
+    }
+
     pub fn get(&self, node: &str, vmid: u32) -> Option<&DeployedImage> {
         self.doc.guests.get(&key(node, vmid))
     }
