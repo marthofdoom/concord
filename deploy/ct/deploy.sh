@@ -246,7 +246,7 @@ acl_state() {
 #                      up first, protected=1); listing its backups; with
 #                      AllocateSpace, PUT .../content/{volid} protected=0
 #   Pool.Audit         GET /pools?poolid={pool}: concordctl oci adopt reads the
-#                      pool's members (pve-access-control API2/Pool.pm index);
+#                      pool's members (pve-manager API2/Pool.pm index);
 #                      only meaningful on /pool/{pool}, where this role is granted
 # On each --storage (root volumes and backups; the target config's
 # backup_storage must be one of them):

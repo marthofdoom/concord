@@ -291,8 +291,9 @@ there takes root, once per guest:
 (It may be given on the first run too.) It takes containers on this node that
 are in no other pool. `concordctl oci adopt` reads the pool's members from PVE
 (`GET /pools?poolid=P`, which needs `Pool.Audit` on the pool, and nothing
-else; the update role has it) and prints that command when the guest is not
-one of them. Seeing the guest is not taken as proof: the token may see a guest
+else; the update role has it. PVE 9.2.21 lists the members without
+`Pool.Audit`, 9.2.28 requires it; Concord works either way) and prints that
+command when the guest is not one of them. Seeing the guest is not taken as proof: the token may see a guest
 through other grants. The update token cannot do it
 itself: PVE's `PUT /pools` needs `Pool.Allocate` on the pool and `VM.Allocate`
 (or `Permissions.Modify`) on `/vms/{vmid}` of each guest it adds, and a guest
@@ -318,7 +319,10 @@ member with a lock (a backup or create running); and any `update-*.json`
 journal in the user's `~/.config/concord` or one directory below it. A host
 never run through `--enroll` has no recorded range; the marker and locks still
 show a running update there, and a journal kept elsewhere (`--journal-dir`) is
-not seen. Plain `--unenroll` does the same on
+not seen. If an update was truly abandoned (its guest is gone), delete its
+journal, `~/.config/concord/update-*.json` (or one directory below), instead
+of reaching for `--force`, which also skips the agent's snapshot guard. Plain
+`--unenroll` does the same on
 a host that has only this enrolment; on a host that a Concord container
 watches as well, it asks which to undo (`--install ID` for the container's
 token).

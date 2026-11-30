@@ -339,6 +339,41 @@ cmp -s "$C/node1.toml" "$T/hand.toml" || fail "the hand config was touched"
 rm "$C/node1.toml" "$R/usr/local/bin/concordctl"; nothing
 ok "a hand enrolment: Pool.Audit topped up without rotating; its scratch range and the scratch marker guard --unenroll"
 
+# The top-up widens the role, so it is refused when anyone else holds the role:
+# another user, or a group.
+for other in "bob@$realm" "@ops"; do
+	reset
+	bash "$REL/deploy.sh" --update-token --pool concord-update --storage local-lvm --storage local --template-storage local >"$T/hand.secret" 2>/dev/null || fail "hand token"
+	bash "$REL/concord-agent-install.sh" --binary "$REL/concord-agent" --listen 127.0.0.1:8017 >/dev/null || fail "hand agent"
+	old=VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt
+	echo "$old" >"$T/db/roles/ConcordUpdate"
+	mkdir -p "$C"; printf 'node = "node1"\ntoken_id = "%s!update"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\n' "$U" >"$C/node1.toml"
+	echo "/pool/concord-update $other ConcordUpdate" >>"$T/db/acl"
+	cp "$T/db/acl" "$T/shared.acl"; cp "$C/node1.toml" "$T/hand.toml"; cp "$T/db/secret" "$T/hand.dbsecret"; cp "$T/agenttok" "$T/hand.agenttok"
+	D --enroll && fail "topped up a role that $other also holds"
+	grep -q "granted to someone besides $U" "$T/err" || fail "no refusal for $other: $(cat "$T/err")"
+	[[ $(cat "$T/db/roles/ConcordUpdate") == "$old" ]] || fail "the role changed although $other holds it"
+	! grep -q 'role modify' "$T/log" || fail "role modify was run although $other holds the role"
+	cmp -s "$T/db/acl" "$T/shared.acl" && cmp -s "$C/node1.toml" "$T/hand.toml" && cmp -s "$T/db/secret" "$T/hand.dbsecret" && cmp -s "$T/agenttok" "$T/hand.agenttok" || fail "changed something while refusing for $other"
+	[[ ! -e $R/var/lib/concord-enroll/state ]] || fail "recorded state while refusing for $other"
+done
+ok "the Pool.Audit top-up is refused, and nothing changes, when another user or a group holds the role"
+
+# The hand config is only a file whose name is plain; a name with a space or a
+# newline is not taken as one (it would be shown and read back by root).
+for name in 'my cfg.toml' $'two\nlines.toml'; do
+	reset
+	bash "$REL/deploy.sh" --update-token --pool concord-update --storage local-lvm --storage local --template-storage local >"$T/hand.secret" 2>/dev/null || fail "hand token"
+	bash "$REL/concord-agent-install.sh" --binary "$REL/concord-agent" --listen 127.0.0.1:8017 >/dev/null || fail "hand agent"
+	mkdir -p "$C"; printf 'token_id = "%s!update"\n' "$U" >"$C/$name"
+	D --enroll && fail "took a hand config named ${name@Q}"
+	grep -q 'Rerun with --rotate' "$T/err" || fail "no --rotate refusal for ${name@Q}: $(cat "$T/err")"
+	! grep -q 'enrolled by hand' "$T/out" || fail "treated ${name@Q} as the hand config"
+	! grep -Eq 'token (add|delete)' "$T/log" || fail "touched the token for ${name@Q}"
+	[[ -e $T/db/secret ]] || fail "removed the hand token for ${name@Q}"
+done
+ok "a hand config whose file name is not plain is not taken as the hand config"
+
 # An agent whose token no --enroll config holds is not given a new one unasked.
 reset
 bash "$REL/concord-agent-install.sh" --binary "$REL/concord-agent" --listen 127.0.0.1:8017 >/dev/null || fail "hand agent"
