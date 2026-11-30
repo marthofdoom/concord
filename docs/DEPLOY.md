@@ -346,10 +346,15 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
    rolls back on its own; an interrupted run is finished or undone by
    `oci recover`.
 6. **Soak.** Use the guest for as long as you need. The old root stays attached
-   as an unused volume, so `oci rollback` still returns to it.
-7. **Commit.** `concordctl oci commit ...` makes the
-   update final: after it, `oci rollback` no longer applies. Pass the same
-   `--agent-*` options for a guest with config binds.
+   as an unused volume, so `oci rollback` still returns to it. If you roll back,
+   the binds are restored but the bind snapshot is kept (with what the new image
+   wrote beside each bind) until `concordctl agent delete-snapshot` removes it;
+   the new root stays parked until `oci discard-parked --yes`.
+7. **Commit.** `concordctl oci commit ...` makes the update final: it deletes the
+   old root volume (the unused volume kept since the swap) and the bind snapshot,
+   so after it `oci rollback` no longer applies and only the backup from step 1
+   can return to the old image. Pass the same `--agent-*` options for a guest
+   with config binds.
 
 ## Removal
 

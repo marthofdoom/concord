@@ -18,7 +18,8 @@
   Proven on `dir` and `lvmthin` storage.
 - Configuration bind mounts are copied and restored by the host agent
   (`--config-bind` with `--agent-*`); the guest is stopped during the copy, and a
-  rollback restores the binds. Read-only binds and `--bulk-bind` paths are left
+  rollback restores the binds and keeps the bind snapshot until `concordctl
+  agent delete-snapshot`; commit deletes it. Read-only binds and `--bulk-bind` paths are left
   alone. A guest is refused while any guest on the host has a hookscript, or
   while anything else that cannot be read (an unknown virtiofsd, a config that is
   not understood) might share its binds.
@@ -41,8 +42,9 @@ Limits:
 - Updates run from `concordctl` directly against one PVE host, not from the
   web UI or through the Concord server.
 - Not proven: storages other than `dir` and `lvmthin`. On ZFS and RBD, which
-  report no volume creation time, a parked root volume is never freed by
-  Concord; it prints the command to do it by hand.
+  report no volume creation time, a new root volume left parked by a rollback
+  is never freed by `oci discard-parked`; it prints the command to do it by
+  hand. `oci commit` still frees the old root.
 - The image record and journals are files given on the command line, until the
   state store exists.
 
