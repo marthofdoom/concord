@@ -320,6 +320,57 @@ with `--bulk-bind PATH`, are allowed.
 This deletes the users file and state with it. Then run `--unenroll` on every
 host it tracked.
 
+## Host agent
+
+The agent runs on the PVE host itself, never in a guest, and only an operator
+installs it. It is needed only to update OCI containers whose configuration
+lives in bind mounts (ARCHITECTURE section 7). As root on the host, from a
+checkout or release with the binary built (`cargo build --release -p
+concord-agent`):
+
+    deploy/agent/install.sh --dry-run --binary target/release/concord-agent
+    deploy/agent/install.sh --binary target/release/concord-agent \
+        [--listen ADDR:PORT] [--store DIR]
+
+It installs `/usr/local/sbin/concord-agent` and `concord-agent.service`, writes
+`/etc/concord-agent/agent.toml` (0600; listen `0.0.0.0:8017` and store
+`/var/lib/concord-agent` by default; the store needs room for a full copy of the
+configuration binds plus 1 GiB), makes the certificate and token, and starts the
+service. It prints the certificate fingerprint every run, and the token **once**:
+store it in a 0600 file for `concordctl --agent-token-file`. A rerun changes only
+what changed; `--rotate-token` makes a new token.
+
+Use it from concordctl:
+
+    concordctl oci update ... --config-bind /srv/app/conf \
+        --agent-url https://NODE:8017 --agent-fingerprint FP --agent-token-file FILE
+    concordctl agent binds --vmid N --agent-url ... --size 0
+    concordctl agent delete-snapshot --vmid N --id ID --agent-url ... --yes
+
+Pass the same `--agent-*` options to `oci commit`, `oci rollback` and `oci
+recover` of such an update. A rollback keeps its bind snapshot (it holds what the
+new image wrote, beside each bind); `agent delete-snapshot` removes it, and
+refuses while any guest config or directory mapping still reaches a kept copy.
+
+The agent copies a bind only when no other guest reaches the same tree (by
+`mpN` in any config section, `lxc.mount.entry`, QEMU `args` `path=`, or a
+virtiofs directory mapping), with symlinks resolved, and only when the guest's
+own binds do not nest; a config it cannot read fully counts as sharing. While it
+copies or restores, it holds the guest's PVE config lock (`backup` or
+`rollback`), so PVE refuses to start the guest; a restarted agent clears a lock
+it left behind.
+
+`--store` must be a new or empty directory of its own (not a system or PVE
+path); the installer marks it. Remove the agent with `deploy/agent/install.sh
+--remove`, which refuses while the store holds bind snapshots unless `--force`.
+It deletes only what it made: the store's `snapshots/` and marker, then the
+store directory if nothing else is in it. Copies that restores set aside beside
+the binds are listed, never deleted.
+
+A release does not ship the agent binary yet: a static musl build attached to
+the release is a follow-up. Until then, build it on a machine with the host's
+glibc (PVE 9 is Debian 13) or newer-compatible.
+
 ## Footprint
 
 Measured on a nested PVE 9.2 node, polling three hosts every 3 s: about 8 MiB

@@ -81,6 +81,8 @@ jobs:
 
       - name: Update token against stub commands
         run: deploy/ct/tests/update-token.sh
+      - name: Host agent installer against stub commands
+        run: deploy/agent/tests/install.sh
 
       - name: Release script tests
         run: scripts/tests/release.sh

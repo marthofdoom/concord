@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use super::binds::BindJournal;
 use crate::record::DeployedImage;
 
 const FORMAT_VERSION: u32 = 1;
@@ -98,6 +99,9 @@ pub struct Journal {
     pub step: Step,
     /// What went wrong last, in words.
     pub error: Option<String>,
+    /// The configuration bind copy, when the guest has any.
+    #[serde(default)]
+    pub binds: Option<BindJournal>,
 }
 
 #[derive(Debug, thiserror::Error)]

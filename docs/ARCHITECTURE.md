@@ -83,6 +83,50 @@ not expose (see [Storage detection](#storage-detection)). Keeping its scope
 that small means the component running on the hypervisor with root is small
 enough to audit in one sitting.
 
+**Update (CON-44): the agent's first capability is copying configuration bind
+mounts** for the OCI update's restore point ([section 7](#7-oci-guest-updates)),
+because host paths cannot be read through the API. Its shape:
+
+- One binary, `concord-agent`, under a systemd unit on the PVE host, as root
+  (bind sources must be read and written with their ownership). Never inside a
+  guest. Nothing installs it: the operator runs `deploy/agent/install.sh`, which
+  is idempotent and has `--remove` and `--dry-run`.
+- HTTPS on a configurable address (default port 8017) with a self-signed
+  certificate made at install; callers pin its SHA-256 as they pin PVE's. A
+  bearer token, printed once at install; the agent keeps only its SHA-256 and
+  compares in constant time. Five failures from one address within a minute
+  and that address is refused for the rest of the minute.
+- A versioned, minimal API: `GET /v1/health` (the only route without the token),
+  `GET /v1/binds/{vmid}`, `POST /v1/binds/{vmid}/snapshot`,
+  `POST /v1/binds/{vmid}/restore/{id}`, `DELETE /v1/binds/{vmid}/snapshot/{id}`.
+- **It never takes a path from the caller.** The caller names binds by `mpN`
+  index and the source it expects; the agent reads `/etc/pve/lxc/{vmid}.conf`
+  itself (current section only), and refuses a mismatch, a volume or device
+  mount, a path that is not absolute and canonical, reached through any symlink,
+  not a directory, a system tree (`/proc`, `/etc/pve`, ...) or overlapping its
+  store, a tree with another filesystem mounted inside, a running guest (asked of
+  `pct status`, before and after the copy), and a store without room for a full
+  copy plus a margin (1 GiB by default).
+- The copy is GNU `cp -dR --preserve=mode,ownership,timestamps,links,xattr
+  --sparse=auto --reflink=auto`: on every PVE host, it keeps hardlinks, holes,
+  symlinks as symlinks, POSIX ACLs and xattrs, and reflinks where it can. The
+  attributes are named, not `-a`, because `--preserve=all` does not fail when an
+  xattr is lost. Then both trees are walked into a manifest (type, mode
+  including setuid/sticky, owner, size, file mtime, link target, device number,
+  every xattr, hardlink groups, SHA-256 of every file) and must be equal; the
+  manifest is stored with the copy.
+- A restore copies the snapshot to a sibling of the bind on its own filesystem,
+  checks it against the stored manifest, and swaps it in with one
+  `renameat2(RENAME_EXCHANGE)`, so the bind path never stops existing. What it
+  replaced stays beside the bind (`.<name>.concord-replaced-<id>-<n>`) until the
+  snapshot is deleted. A bind that is itself a mount point is refused, since its
+  parent is another filesystem. Snapshot ids are chosen by the caller and
+  recorded before the request, so a crashed caller can find what it asked for.
+- One operation at a time, each logged with vmid, id, mount, source and size.
+
+Its original job, starting the container Concord runs in (CON-23), is still to
+come.
+
 ## Recovery
 
 Recovery comes in two tiers. They are not the same problem, they do not need
@@ -399,8 +443,19 @@ library, say), which Concord leaves alone. A read-only bind needs no copy. Where
 it is not clear which a bind is, it is asked once and remembered, never guessed.
 
 Host paths cannot be read through PVE's API, so copying them is the job of the
-agent on the host. Nothing is ever installed inside a guest. Until the agent can
-do it, a guest with a configuration bind is not auto-updated.
+agent on the host (see [Why the agent is nearly empty](#why-the-agent-is-nearly-empty)).
+Nothing is ever installed inside a guest. With a configuration bind, the
+preflight needs an agent configured for the guest's node and asks it whether it
+would copy each bind and has the room. The sequence is then: stop the guest,
+have the agent snapshot the binds (its id journaled first), read the config
+again and check it did not drift, swap, start, verify. A rollback stops the
+guest and has the agent restore the binds before the old root volume goes back;
+the snapshot is kept, holding what the new image wrote, like the parked volume.
+Commit deletes it. Each agent call is journaled before it is sent, so recovery
+after a crash at any point deletes the copy and starts the guest again (before
+the swap) or finishes the rollback (after). **The guest is down for the whole
+copy**, so the downtime of such an update grows with the size of its
+configuration binds. A bind mounted `ro=1` needs no copy and no class.
 Volumes attached to the guest are covered by the backup, not by the swap; one
 that the backup leaves out counts as not protected.
 
