@@ -762,7 +762,7 @@ for a future grant, PVE refuses it today.
 
 **The storage is the harness's own.** `concord-scratch` is a directory
 storage (content `rootdir,images,vztmpl`, this node only, `is_mountpoint`)
-on an ext4 filesystem in a sparse 16 GB image, `/var/lib/concord-scratch.img`,
+on an ext4 filesystem in a 16 GB image, `/var/lib/concord-scratch.img`,
 loop-mounted at `/mnt/concord-scratch` from `/etc/fstab`. It is not `local`
 because Datastore.AllocateSpace is enough for
 `POST /nodes/{node}/storage/{storage}/content` (`create` in
@@ -775,7 +775,11 @@ AllocateSpace), and allocate an image for **any** VMID on it, bounded by the
 (the harness destroys its guests through the pool instead), and no other
 guest's config points at this storage, so a planted image stays an orphan
 unless root runs `qm rescan`/`pct rescan` on that guest. That is the remaining
-residual. Checked live: with the token and no guard, allocating on `local`
+residual. The 16 GB is a real reservation, not an upper bound: the script
+`fallocate`s the whole image (and completes an image an older version left
+sparse), refusing first when the node's `/var/lib` has less free space than
+the part still to allocate, so a full scratch storage never takes space from
+the node's own disk. Checked live: with the token and no guard, allocating on `local`
 returns 403, on `concord-scratch` 200.
 
 **Applied on nest1 only** (2026-11-29): pool `concord-scratch`, roles
@@ -795,6 +799,10 @@ outside the range and the pool.
 #    /mnt/concord-scratch/template/cache/ on the node)
 testbed/nested/scratch-acl.sh 9001 /path/to/private/it-nest1.token
 testbed/nested/scratch-acl.sh --execute 9001 /path/to/private/it-nest1.token
+#    Undo (dry run first): removes exactly what the script created (ACLs, token,
+#    user, roles, pool, storage, its mount, fstab line, image). Refuses, changing
+#    nothing, while the pool has members or the storage holds any volume.
+testbed/nested/scratch-acl.sh [--execute] --remove 9001
 
 # 2. A config file (mode 600, outside the repo). Every key is required;
 #    there is no default host.

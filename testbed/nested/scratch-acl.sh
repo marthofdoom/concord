@@ -5,6 +5,7 @@
 # second, so a bug in the guard still cannot reach a guest outside the pool.
 #
 #   scratch-acl.sh [--execute] [--rotate] NODE_VMID TOKEN_OUT
+#   scratch-acl.sh [--execute] --remove NODE_VMID
 #
 #   NODE_VMID  the nested node's VMID on the outer host (VMID_MIN..VMID_MAX in lib.sh)
 #   TOKEN_OUT  file to write USER@REALM!TOKENID=SECRET to (mode 0600); must not exist unless --rotate
@@ -14,8 +15,16 @@
 # SSH with the estate key from testbed/site.env; the secret travels on the SSH channel's stdout
 # straight into TOKEN_OUT and is never printed.
 #
+# --remove undoes exactly what this script creates: the three ACLs, the token, the user, the three
+# roles, the pool, the storage definition, its mount, fstab line, image file and mount directory.
+# It refuses (and changes nothing) while the pool still has members or the storage still holds any
+# volume, so it never destroys a guest or data it did not create; empty them first.
+#
 # The storage is the harness's own: a directory storage `concord-scratch` on an ext4 filesystem in a
-# fixed-size image file, loop-mounted with is_mountpoint set. Datastore.AllocateSpace lets
+# fixed-size image file, loop-mounted with is_mountpoint set. The image is fully allocated
+# (fallocate), not sparse, so the cap is real: the script refuses when the node's filesystem has less
+# free space than the part of the image not yet allocated, and a fill of the scratch storage can never
+# exhaust the node's own disk. Datastore.AllocateSpace lets
 # POST /nodes/{n}/storage/{s}/content allocate an image for ANY vmid (pve-storage
 # PVE/API2/Storage/Content.pm `create` checks only that privilege on /storage/{s}), so on a shared
 # storage such as `local` it could fill the node's disk or plant an image named for another guest.
@@ -50,17 +59,21 @@ S_STORE_GB=16
 S_PRIVS=VM.Allocate,VM.Audit,VM.PowerMgmt,VM.Config.Disk,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.Options
 S_STORE_PRIVS=Datastore.AllocateSpace,Datastore.Audit
 
-usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] NODE_VMID TOKEN_OUT" >&2; exit 2; }
-exe=0 rotate=0
+usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] NODE_VMID TOKEN_OUT | [--execute] --remove NODE_VMID" >&2; exit 2; }
+exe=0 rotate=0 remove=0
 while [[ ${1:-} == --* ]]; do
-    case $1 in --execute) exe=1 ;; --rotate) rotate=1 ;; *) usage ;; esac
+    case $1 in --execute) exe=1 ;; --rotate) rotate=1 ;; --remove) remove=1 ;; *) usage ;; esac
     shift
 done
+if ((remove)); then
+    [[ $# -eq 1 ]] && ((!rotate)) || usage
+    set -- "$1" /nonexistent/unused
+fi
 [[ $# -eq 2 ]] || usage
 vmid=$1 out=$2
 in_range "$vmid" || { echo "ABORT: $vmid is not a nested node VMID ($VMID_MIN-$VMID_MAX)" >&2; exit 1; }
-[[ $out == /* && -d $(dirname "$out") ]] || { echo "ABORT: TOKEN_OUT must be an absolute path in an existing directory" >&2; exit 1; }
-if ((exe)) && [[ -e $out ]] && ((!rotate)); then
+((remove)) || [[ $out == /* && -d $(dirname "$out") ]] || { echo "ABORT: TOKEN_OUT must be an absolute path in an existing directory" >&2; exit 1; }
+if ((exe)) && ((!remove)) && [[ -e $out ]] && ((!rotate)); then
     echo "ABORT: $out exists; pass --rotate to replace the token and the file" >&2; exit 1
 fi
 site_load_estate
@@ -74,22 +87,61 @@ remote() {
 # The remote half: stdout carries the secret line and nothing else; everything human goes to stderr.
 read -r -d '' REMOTE <<'EOS' || true
 set -euo pipefail
-exe=$1 rotate=$2 node=$3 storage=$4 pool=$5 user=$6 tok=$7 role=$8 arole=$9 privs=${10} srole=${11} sprivs=${12} gb=${13}
+exe=$1 rotate=$2 remove=${14} node=$3 storage=$4 pool=$5 user=$6 tok=$7 role=$8 arole=$9 privs=${10} srole=${11} sprivs=${12} gb=${13}
 say() { echo "$*" >&2; }
 act() { if ((exe)); then say "+ $*"; "$@" >&2; else say "would: $*"; fi; }
 [[ $(hostname) == "$node" ]] || { say "ABORT: host is $(hostname), expected $node"; exit 1; }
 have() { pvesh get "$1" --output-format json >/dev/null 2>&1; }
 img=/var/lib/$storage.img mnt=/mnt/$storage
+ours() {
+    pvesh get "/storage/$storage" --output-format json | perl -MJSON::PP -0777 -ne \
+        'BEGIN { @x = @ARGV; @ARGV = () } $d=decode_json($_); exit !($d->{type} eq "dir" && $d->{path} eq $x[0])' "$mnt"
+}
+if ((remove)); then
+    # Refuse first, change nothing, if anything still lives in the pool or on the storage.
+    if have "/pools/$pool"; then
+        members=$(pvesh get "/pools/$pool" --output-format json | perl -MJSON::PP -0777 -ne \
+            '$d=decode_json($_); print join(" ", map { $_->{id} } @{$d->{members} // []})')
+        [[ -z $members ]] || { say "ABORT: pool $pool still has members: $members"; exit 1; }
+    fi
+    if have "/storage/$storage"; then
+        ours || { say "ABORT: storage $storage exists but is not the dir storage at $mnt"; exit 1; }
+        vols=$(pvesm list "$storage" 2>/dev/null | awk 'NR>1 {print $1}' | tr '\n' ' ')
+        [[ -z $vols ]] || { say "ABORT: storage $storage still holds: $vols"; exit 1; }
+    fi
+    for a in "/pool/$pool $role" "/storage/$storage $srole" "/nodes/$node $arole"; do
+        set -- $a
+        if pveum acl list --output-format json | perl -MJSON::PP -0777 -ne \
+            'BEGIN { @x = @ARGV; @ARGV = () } $d=decode_json($_); exit !grep { $_->{path} eq $x[0] && $_->{roleid} eq $x[1] && ($_->{ugid} eq $x[2] || $_->{ugid} eq "$x[2]!$x[3]") } @$d' \
+            "$1" "$2" "$user" "$tok"; then
+            act pveum acl delete "$1" --roles "$2" --users "$user" --tokens "$user!$tok"
+        fi
+    done
+    have "/access/users/$user/token/$tok" && act pveum user token remove "$user" "$tok"
+    have "/access/users/$user" && act pveum user delete "$user"
+    for r in "$role" "$arole" "$srole"; do have "/access/roles/$r" && act pveum role delete "$r"; done
+    have "/pools/$pool" && act pveum pool delete "$pool"
+    have "/storage/$storage" && act pvesm remove "$storage"
+    mountpoint -q "$mnt" && act umount "$mnt"
+    if grep -qsx "$img $mnt ext4 loop,nofail 0 0" /etc/fstab; then
+        if ((exe)); then say "+ fstab: remove $img line"; sed -i "\\#^$img $mnt ext4 loop,nofail 0 0\$#d" /etc/fstab
+        else say "would: remove the $img line from fstab"; fi
+    fi
+    [[ -e $img ]] && act rm -f "$img"
+    [[ -d $mnt ]] && act rmdir "$mnt"
+    say "removed"
+    exit 0
+fi
 if have "/storage/$storage"; then
     # Ours only if it is the directory storage on our mount; anything else of that name is not touched.
-    pvesh get "/storage/$storage" --output-format json | perl -MJSON::PP -0777 -ne \
-        'BEGIN { @x = @ARGV; @ARGV = () } $d=decode_json($_); exit !($d->{type} eq "dir" && $d->{path} eq $x[0])' "$mnt" \
-        || { say "ABORT: storage $storage exists but is not the dir storage at $mnt"; exit 1; }
+    ours || { say "ABORT: storage $storage exists but is not the dir storage at $mnt"; exit 1; }
 else
-    # A sparse image: the cap is its size, not space taken up front. mkfs only ever runs on a new
-    # image or one with no filesystem, so an existing scratch filesystem is never wiped.
+    # mkfs only ever runs on a new image or one with no filesystem, so an existing scratch
+    # filesystem is never wiped.
     if [[ ! -e $img ]]; then
-        act truncate -s "${gb}G" "$img"
+        need=$((gb << 30)) free=$(( $(stat -f -c '%a * %S' /var/lib) ))
+        ((free > need)) || { say "ABORT: /var/lib has $free bytes free, the ${gb}G image needs $need"; exit 1; }
+        act fallocate -l "${gb}G" "$img"
         act mkfs.ext4 -q -L "$storage" "$img"
     elif ! blkid "$img" >/dev/null 2>&1; then
         act mkfs.ext4 -q -L "$storage" "$img"
@@ -101,6 +153,15 @@ else
     fi
     mountpoint -q "$mnt" || act mount "$mnt"
     act pvesm add dir "$storage" --path "$mnt" --content rootdir,images,vztmpl --is_mountpoint yes --nodes "$node"
+fi
+# Reserve the whole image. A no-op once allocated; an image left sparse by an older version of this
+# script is completed here, refusing first if the node cannot hold it.
+if [[ -e $img ]]; then
+    need=$(( (gb << 30) - $(stat -c '%b * %B' "$img") )) free=$(( $(stat -f -c '%a * %S' /var/lib) ))
+    if ((need > 0)); then
+        ((free > need)) || { say "ABORT: /var/lib has $free bytes free, completing the ${gb}G image needs $need"; exit 1; }
+        act fallocate -l "${gb}G" "$img"
+    fi
 fi
 have "/pools/$pool" || act pveum pool add "$pool" --comment "Concord CON-49 harness scratch pool"
 if have "/access/roles/$role"; then act pveum role modify "$role" --privs "$privs"; else act pveum role add "$role" --privs "$privs"; fi
@@ -135,13 +196,17 @@ done
 EOS
 
 if ((!exe)); then
-    remote 0 0 "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" <<<"$REMOTE" >/dev/null
+    remote 0 0 "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" <<<"$REMOTE" >/dev/null
     echo "dry run: nothing changed. Re-run with --execute." >&2
+    exit 0
+fi
+if ((remove)); then
+    remote 1 0 "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" 1 <<<"$REMOTE" >/dev/null
     exit 0
 fi
 tmp=$(umask 077 && mktemp "$out.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-remote 1 "$rotate" "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" <<<"$REMOTE" >"$tmp"
+remote 1 "$rotate" "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" <<<"$REMOTE" >"$tmp"
 if [[ -s $tmp ]]; then
     grep -Eqx "${S_USER//./\\.}!${S_TOKEN}=[0-9a-f-]{36}" "$tmp" || { echo "ABORT: unexpected token output (not written)" >&2; exit 1; }
     chmod 600 "$tmp" && mv -f "$tmp" "$out"
