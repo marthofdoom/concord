@@ -632,10 +632,11 @@ enum Change {
     Same,
     /// More copies, checksums where there were none, or copy-on-write back.
     Stronger,
-    /// Another checksum type: damage is still detected.
+    /// Another checksum type: damage is still detected. Or erasure coding
+    /// off: as many device failures are survived.
     Lateral,
-    /// Weaker, or different in a way that is not ordered (erasure coding, a
-    /// value that does not parse): the owner has to choose it.
+    /// Weaker, erasure coding turned on, or a value that does not parse: the
+    /// owner has to choose it.
     Refused,
 }
 
@@ -652,29 +653,38 @@ fn durability_change(name: &str, was: &str, now: &str) -> Change {
         "data_checksum" if was == "none" => Change::Stronger,
         "data_checksum" => Change::Lateral,
         "nocow" if (was, now) == ("1", "0") => Change::Stronger,
+        // bcachefs (1.39.7) sizes a stripe's parity from data_replicas
+        // (data/ec/create.c `redundancy = req->ec_replicas - 1`, with
+        // ec_replicas the write's data_replicas), so the same data_replicas
+        // without erasure coding is that many full copies: the same failures
+        // survived. Turning it on moves the data into stripes, which need
+        // more devices than copies do, so that is the owner's choice.
+        "erasure_code" if (was, now) == ("1", "0") => Change::Lateral,
         _ => Change::Refused,
     }
 }
 
-/// Whether the snapshot itself decides `name` for the entry at `path`: the
-/// entry or a directory above it inside the tree has the option set on it,
-/// so the restored copy takes it from there, not from the bind's parent.
-fn set_in_tree(want: &Manifest, index: &HashMap<&str, usize>, path: &str, name: &str) -> bool {
+/// Where the snapshot itself decides `name` for the entry at `path`: the
+/// index of the entry or the nearest directory above it inside the tree
+/// that has the option set on it, so the restored copy takes it from there,
+/// not from the bind's parent.
+fn set_in_tree(
+    want: &Manifest,
+    index: &HashMap<&str, usize>,
+    path: &str,
+    name: &str,
+) -> Option<usize> {
     let own = format!("{EXPLICIT}{name}");
-    let Some(rel) = unhex(path) else {
-        return false;
-    };
+    let rel = unhex(path)?;
     let mut p = Some(Path::new(OsStr::from_bytes(&rel)));
     while let Some(q) = p {
-        let e = index
-            .get(hex(q.as_os_str().as_bytes()).as_str())
-            .map(|i| &want.entries[*i]);
-        if e.is_some_and(|e| e.xattrs.iter().any(|(n, _)| *n == own)) {
-            return true;
+        let i = index.get(hex(q.as_os_str().as_bytes()).as_str()).copied();
+        if i.is_some_and(|i| want.entries[i].xattrs.iter().any(|(n, _)| *n == own)) {
+            return i;
         }
         p = q.parent();
     }
-    false
+    None
 }
 
 /// Compares the bcachefs options in effect on each entry of a restored
@@ -694,7 +704,13 @@ fn set_in_tree(want: &Manifest, index: &HashMap<&str, usize>, path: &str, name: 
 // numbers. An entry whose option a directory inside the snapshot sets gets
 // exactly what the snapshot asks for, whatever stale value its source had,
 // so only what the parent passes down can be refused, and the remedy the
-// error gives, raising the parent's option, always reaches it. A manifest
+// error gives, raising the parent's option, always reaches it. A hardlinked
+// file is one inode with several names, created under whichever of its
+// directories `cp` came to first, so which one decided its options is not
+// known: it counts as set inside the snapshot only if its value now is what
+// a directory inside the snapshot sets at one of its names. Otherwise its
+// value came from the parent, and raising the parent reaches it too. A
+// manifest
 // stored by 0.2.x recorded only a hash of each effective value, as a
 // `bcachefs_effective.*` xattr; a durability value is read back by hashing
 // what the option can be.
@@ -710,6 +726,16 @@ pub fn option_changes(
         .enumerate()
         .map(|(i, e)| (e.path.as_str(), i))
         .collect();
+    // The names of each hardlinked inode, by the path of its first name.
+    let mut names_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in &want.entries {
+        if let Some(first) = &e.link {
+            names_of
+                .entry(first.as_str())
+                .or_insert_with(|| vec![first.as_str()])
+                .push(e.path.as_str());
+        }
+    }
     let mut defaults: HashMap<&str, Result<String, String>> = HashMap::new();
     let mut changes = Vec::new();
     // (path, option, value it had, as shown, as it would be shown) of each
@@ -794,10 +820,17 @@ pub fn option_changes(
                 )
             })?;
             let change = format!("{path}: {name} {was_shown} -> {now_shown}");
+            let inside = || match names_of.get(s.link.as_deref().unwrap_or(s.path.as_str())) {
+                None => set_in_tree(want, &index, &s.path, name).is_some(),
+                Some(names) => names.iter().any(|p| {
+                    set_in_tree(want, &index, p, name)
+                        .is_some_and(|i| opt(&got.entries[i].effective, name) == Some(now.as_str()))
+                }),
+            };
             match durability_change(name, &was, &now) {
                 Change::Same => {}
                 Change::Stronger | Change::Lateral => changes.push(change),
-                Change::Refused if set_in_tree(want, &index, &s.path, name) => {
+                Change::Refused if inside() => {
                     changes.push(format!("{change} (set inside the snapshot)"))
                 }
                 Change::Refused => {
@@ -811,8 +844,9 @@ pub fn option_changes(
     };
     // One value per refused option that every refused entry accepts: the
     // most replicas any had; any checksum, since only "none" is refused; for
-    // nocow, 0; for erasure_code, the value the first had, which the others
-    // share unless their source entries were made under different parents.
+    // nocow and erasure_code, 0. A value is offered only if it passes every
+    // refused entry, so following the remedy cannot just move the refusal
+    // to other entries.
     let mut fix: Vec<String> = Vec::new();
     for d in DURABILITY {
         let had: Vec<&str> = refused
@@ -823,16 +857,40 @@ pub fn option_changes(
         let Some(first) = had.first() else {
             continue;
         };
-        let most = had.iter().filter_map(|v| v.parse::<u64>().ok()).max();
-        fix.push(match (*d, most) {
-            ("data_replicas", Some(n)) => format!("bcachefs.{d} to {n} or more"),
-            _ => format!("bcachefs.{d} to {first}"),
-        });
+        let value = match *d {
+            "data_replicas" => had
+                .iter()
+                .filter_map(|v| v.parse::<u64>().ok())
+                .max()
+                .map(|n| n.to_string()),
+            "data_checksum" => Some(first.to_string()),
+            _ => Some("0".to_string()),
+        };
+        match value.filter(|v| {
+            had.iter()
+                .all(|w| durability_change(d, w, v) != Change::Refused)
+        }) {
+            Some(v) if *d == "data_replicas" => fix.push(format!("bcachefs.{d} to {v} or more")),
+            Some(v) => fix.push(format!("bcachefs.{d} to {v}")),
+            None => {
+                fix.clear();
+                break;
+            }
+        }
     }
     let more = match refused.len() - 1 {
         0 => String::new(),
         n => format!(" ({n} more refused likewise)"),
     };
+    if fix.is_empty() {
+        return Err(format!(
+            "{path}: bcachefs {name} was {was} when the snapshot was taken and would be {now} \
+             after the restore, passed down by the directory the bind is in, {parent}{more}. \
+             No value of the option set on {parent} keeps what every refused entry had, so \
+             the agent does not restore this snapshot",
+            parent = parent.display(),
+        ));
+    }
     Err(format!(
         "{path}: bcachefs {name} was {was} when the snapshot was taken and would be {now} \
          after the restore, passed down by the directory the bind is in, {parent}{more}. \

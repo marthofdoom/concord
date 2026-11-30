@@ -1342,6 +1342,134 @@ fn only_what_the_parent_passes_down_is_refused() {
     );
 }
 
+/// Source entries made while the parent's erasure_code differed keep
+/// different values. Turning it off is logged (data_replicas still sets how
+/// many failures are survived); turning it on is refused, with a remedy that
+/// passes every entry once followed.
+#[test]
+fn mixed_erasure_code_restores_or_gets_one_remedy_that_works() {
+    let fs = [("erasure_code", "0")];
+    let tree = |a: &str, b: Option<&str>| Manifest {
+        entries: vec![
+            with_effective(entry("", &[]), 'd', &[]),
+            with_effective(entry("a", &[]), 'f', &[("erasure_code", a)]),
+            with_effective(
+                entry("b", &[]),
+                'f',
+                &b.map(|b| vec![("erasure_code", b)]).unwrap_or_default(),
+            ),
+        ],
+    };
+    // a was made under erasure_code 1, b under the filesystem's 0.
+    let snap = tree("1", None);
+    // The parent passes down 1: the top and b would turn it on.
+    let mut on = tree("1", Some("1"));
+    on.entries[0].effective = vec![("erasure_code".into(), "1".into())];
+    let e = changes(&snap, &on, &fs).unwrap_err();
+    assert!(
+        e.starts_with(".: bcachefs erasure_code was \"0\" (the filesystem's)")
+            && e.contains("(1 more refused likewise)")
+            && e.contains("set bcachefs.erasure_code to 0 on /srv/binds"),
+        "{e}"
+    );
+    // Followed: everything gets 0, and a turning it off is logged.
+    let mut off = tree("0", Some("0"));
+    off.entries[0].effective = vec![("erasure_code".into(), "0".into())];
+    assert_eq!(
+        changes(&snap, &off, &fs),
+        Ok(vec!["a: erasure_code \"1\" -> \"0\"".to_string()])
+    );
+    // Mixed replicas the same way: one value, the most any had, passes all.
+    let r = |a: &str, b: &str| Manifest {
+        entries: vec![
+            with_effective(entry("a", &[]), 'f', &[("data_replicas", a)]),
+            with_effective(entry("b", &[]), 'f', &[("data_replicas", b)]),
+        ],
+    };
+    let e = changes(&r("2", "3"), &r("1", "1"), &[]).unwrap_err();
+    assert!(e.contains("set bcachefs.data_replicas to 3 or more"), "{e}");
+    assert!(changes(&r("2", "3"), &r("3", "3"), &[]).is_ok());
+    // A value no setting can satisfy gets no remedy at all.
+    let n = |v: &str| Manifest {
+        entries: vec![with_effective(entry("a", &[]), 'f', &[("nocow", v)])],
+    };
+    let e = changes(&n("x"), &n("1"), &[]).unwrap_err();
+    assert!(
+        e.contains("No value of the option set on /srv/binds") && !e.contains("setfattr"),
+        "{e}"
+    );
+    // Nor half a remedy when another option has one.
+    let both = |r: &str, v: &str| Manifest {
+        entries: vec![with_effective(
+            entry("a", &[]),
+            'f',
+            &[("data_replicas", r), ("nocow", v)],
+        )],
+    };
+    let e = changes(&both("2", "x"), &both("1", "1"), &[]).unwrap_err();
+    assert!(
+        !e.contains("setfattr") && !e.contains("to 2 or more"),
+        "{e}"
+    );
+}
+
+/// A hardlinked file is one inode named both under a directory of the
+/// snapshot that sets the option and directly under the parent; it was
+/// created under one of them, and its value says which.
+#[test]
+fn a_hardlinked_file_is_judged_by_where_its_value_came_from() {
+    let fs = [("data_replicas", "1")];
+    // The inode was made at g under a parent with 3, before sub got 2.
+    let tree = |top: &str, ino: &str| {
+        let mut m = Manifest {
+            entries: vec![
+                with_effective(entry("", &[]), 'd', &[("data_replicas", top)]),
+                with_effective(entry("g", &[]), 'f', &[("data_replicas", ino)]),
+                with_effective(
+                    entry("sub", &[("bcachefs.data_replicas", "aa")]),
+                    'd',
+                    &[("data_replicas", "2")],
+                ),
+                with_effective(entry("sub/f", &[]), 'f', &[("data_replicas", ino)]),
+            ],
+        };
+        m.entries[3].link = Some(hex(b"g"));
+        m
+    };
+    let snap = tree("3", "3");
+    // cp created it under sub: it has what sub sets, at both names.
+    let mut under_sub = tree("3", "2");
+    under_sub.entries[0].effective = vec![("data_replicas".into(), "3".into())];
+    assert_eq!(
+        changes(&snap, &under_sub, &fs),
+        Ok(vec![
+            "g: data_replicas \"3\" -> \"2\" (set inside the snapshot)".to_string(),
+            "sub/f: data_replicas \"3\" -> \"2\" (set inside the snapshot)".to_string(),
+        ])
+    );
+    // cp created it at g under a parent passing 1: refused at both names,
+    // even sub/f, and raising the parent reaches it.
+    let e = changes(&snap, &tree("1", "1"), &fs).unwrap_err();
+    assert!(
+        e.starts_with(".: bcachefs data_replicas was \"3\"")
+            && e.contains("(2 more refused likewise)")
+            && e.contains("set bcachefs.data_replicas to 3 or more on /srv/binds"),
+        "{e}"
+    );
+    assert_eq!(changes(&snap, &tree("3", "3"), &fs), Ok(Vec::new()));
+    // The same with sub/f as the name the manifest walked first.
+    let swap = |mut m: Manifest| {
+        m.entries[3].link = None;
+        m.entries[1].link = Some(hex(b"sub/f"));
+        m
+    };
+    assert_eq!(
+        changes(&swap(tree("3", "3")), &swap(under_sub), &fs).map(|c| c.len()),
+        Ok(2)
+    );
+    assert!(changes(&swap(tree("3", "3")), &swap(tree("1", "1")), &fs).is_err());
+}
+
 #[test]
 fn casefold_and_inodes_32bit_trees_are_not_copied() {
     for n in [&b"bcachefs.casefold"[..], b"bcachefs.inodes_32bit"] {

@@ -142,18 +142,23 @@ because host paths cannot be read through the API. Its shape:
   leaves every bind as it was and the bind path never stops existing. The
   restored copy takes its bcachefs options from the bind's parent as it is
   now. The manifest records the source's effective options, and a restore that
-  would lower `data_replicas`, turn `data_checksum` to `none`, turn `nocow`
-  on, or change `erasure_code` is refused, so a parent given fewer replicas
+  would lower `data_replicas`, turn `data_checksum` to `none`, or turn
+  `nocow` or `erasure_code` on is refused, so a parent given fewer replicas
   since the snapshot cannot silently weaken the bind. An option an entry does
   not list follows the filesystem's own value, which the agent reads from
   sysfs (the name `FS_IOC_GETFSSYSFSPATH` gives, then `options/<name>`), so a
   bind left at the default under a parent raised since restores. Only what
   the parent passes down is judged: an entry under a directory of the
-  snapshot that sets the option gets that directory's value. The refusal
+  snapshot that sets the option gets that directory's value (a hardlinked
+  file, created under whichever of its names `cp` reached first, counts as
+  that only if its value is what such a directory sets). The refusal
   names the entry and the option and tells the owner to raise that option on
   the bind's parent to a value that passes (the restored copy takes it from
-  there when it is created); it never asks for a lower one. A changed
-  compression or target, a raise, or another checksum type is logged. What it
+  there when it is created), one value per option that passes every refused
+  entry, or none if no value does; it never asks for a lower one. A changed
+  compression or target, a raise, another checksum type, or erasure coding
+  turned off (bcachefs sizes its parity from `data_replicas`, so as many
+  failures are survived) is logged. What it
   replaced stays beside the bind (`.<name>.concord-replaced-<id>-<n>`) until the
   snapshot is deleted. A bind that is itself a mount point is refused, since its
   parent is another filesystem. Snapshot ids are chosen by the caller and
