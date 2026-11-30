@@ -550,7 +550,14 @@ pub struct TargetConfig {
     /// The pool the update token is granted on. Scratch containers are made
     /// in it, and only guests in it can be updated.
     pub pool: String,
+    /// The node's OCI platform, `linux/amd64` or `linux/arm64`. Stated here
+    /// so the update token needs no Sys.Audit on the node to read it.
+    pub platform: String,
 }
+
+/// The platforms PVE nodes run on that Concord maps (as `uname -m`
+/// x86_64 and aarch64); skopeo always pulls the node's own.
+const NODE_PLATFORMS: [&str; 2] = ["linux/amd64", "linux/arm64"];
 
 fn ident(s: &str) -> bool {
     !s.is_empty()
@@ -578,6 +585,9 @@ impl TargetConfig {
         let (a, b) = (self.scratch_vmid_first, self.scratch_vmid_last);
         if a < 100 || b < a || b - a >= 100 {
             return bad("the scratch VMID range must be 100 or above, ascending, at most 100 wide");
+        }
+        if !NODE_PLATFORMS.contains(&self.platform.as_str()) {
+            return bad("platform must be linux/amd64 or linux/arm64, the node's own");
         }
         if ApiToken::parse_full_id(&self.token_id).is_err() {
             return bad("token_id must be USER@REALM!TOKENID");
@@ -643,6 +653,11 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
             .unwrap_or(t.template_storage.clone());
         o.scratch_vmids = scratch;
         o.scratch_pool = Some(t.pool.clone());
+        o.platform = Some(
+            t.platform
+                .parse()
+                .map_err(|e: concord_oci::ReferenceError| CtlError::Config(e.to_string()))?,
+        );
         return Ok((Box::new(t.connect().await?), o));
     }
     let Some(path) = &a.harness else {
@@ -1396,7 +1411,7 @@ mod tests {
         std::fs::write(
             &p,
             format!(
-                "node = \"node1\"\napi = \"192.0.2.10:8006\"\nfingerprint = \"00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\"\ntoken_id = \"user1@pve!token-1\"\ntoken_secret_file = \"{}\"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\ntemplate_storage = \"local\"\npool = \"concord-update\"\n{extra}",
+                "node = \"node1\"\napi = \"192.0.2.10:8006\"\nfingerprint = \"00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\"\ntoken_id = \"user1@pve!token-1\"\ntoken_secret_file = \"{}\"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\ntemplate_storage = \"local\"\npool = \"concord-update\"\nplatform = \"linux/amd64\"\n{extra}",
                 secret.display()
             ),
         )
@@ -1426,6 +1441,9 @@ mod tests {
             ("\"local\"", "\"../x\""),
             ("192.0.2.10:8006", "192.0.2.10:8006/x"),
             ("user1@pve!token-1", "user1"),
+            ("linux/amd64", "linux/s390x"),
+            ("linux/amd64", "linux/arm64/v8"),
+            ("platform = \"linux/amd64\"", ""),
         ] {
             let p = target_file(d.path(), "");
             let text = std::fs::read_to_string(&p).unwrap().replacen(from, to, 1);

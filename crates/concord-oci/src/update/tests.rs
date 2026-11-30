@@ -1173,13 +1173,14 @@ async fn parked_volumes_are_listed_and_freed_only_on_request() {
 }
 
 /// Frees the volume `key` holds by hand, as `pct set --delete` would, then
-/// creates a new disk that PVE names the same, left at the same key.
+/// creates a new disk that PVE names the same, left at the same key. It
+/// keeps the original's size, so only the ctime tells the two apart.
 fn reuse_name_at(s: &mut State, key: &str) -> String {
     let vol = s.guests[&T].conf[key].as_str().unwrap().to_string();
     assert!(s.volumes.contains(&vol));
-    s.stamps.remove(&vol);
+    let (_, size) = s.stamps.remove(&vol).unwrap();
     s.clock += 1000;
-    s.stamps.insert(vol.clone(), (s.clock, 1 << 30));
+    s.stamps.insert(vol.clone(), (s.clock, size));
     s.gen += 1;
     vol
 }
@@ -1390,4 +1391,96 @@ async fn status_lists_every_adopted_guest() {
     assert!(matches!(by(300), Ok(UpdateStatus::Available { .. })));
     assert!(by(301).is_err());
     assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn a_stamp_differing_only_in_ctime_is_unproven() {
+    let want = VolumeStamp {
+        ctime: 100,
+        size: Some(1 << 30),
+    };
+    let now = VolumeStamp {
+        ctime: 101,
+        size: Some(1 << 30),
+    };
+    let why = unproven("tank:vm-1-disk-0", Some(&want), Some(&now)).unwrap();
+    assert!(
+        why.contains("a different volume under the same name"),
+        "{why}"
+    );
+    assert!(unproven("tank:vm-1-disk-0", Some(&want), Some(&want)).is_none());
+}
+
+#[tokio::test]
+async fn adopt_by_digest_with_a_warning_needs_confirmation() {
+    let mut w = world();
+    w.opts.record_path = w._dir.path().join("fresh.json");
+    w.s()
+        .guests
+        .get_mut(&T)
+        .unwrap()
+        .conf
+        .insert("entrypoint".into(), json!("/other"));
+    let r: ImageRef = format!("docker.io/library/nginx:1.26@{}", w.old.platform_digest)
+        .parse()
+        .unwrap();
+    let a = adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
+    assert!(!a.warnings.is_empty());
+    assert!(!a.recorded);
+    assert!(RecordStore::open(&w.opts.record_path)
+        .unwrap()
+        .get(NODE, T)
+        .is_none());
+    let a = adopt(&w.fake, &w.images, &w.opts, &r, true).await.unwrap();
+    assert!(a.recorded);
+}
+
+fn node_status_reads(s: &State) -> usize {
+    s.calls
+        .iter()
+        .filter(|(m, p)| {
+            *m == Method::Get
+                && p.trim_end_matches('/')
+                    .ends_with(&format!("nodes/{NODE}/status"))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_configured_platform_spares_the_node_status_read() {
+    let mut w = world();
+    w.opts.platform = Some(Platform::linux_amd64());
+    assert!(matches!(w.run().await, Ok(Outcome::Verified { .. })));
+    assert_eq!(node_status_reads(&w.s()), 0);
+    let mut w = world();
+    w.opts.platform = Some(Platform::linux_amd64());
+    let r: ImageRef = "docker.io/library/nginx:1.26".parse().unwrap();
+    adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
+    assert_eq!(node_status_reads(&w.s()), 0);
+    // Without one, the node's status is where the platform comes from.
+    w.opts.platform = None;
+    adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
+    assert_eq!(node_status_reads(&w.s()), 1);
+}
+
+#[tokio::test]
+async fn a_configured_platform_the_guest_does_not_run_is_refused() {
+    let mut w = world();
+    w.opts.platform = Some("linux/arm64".parse().unwrap());
+    let Err(UpdateError::Refused(why)) = preflight(&w.fake, &w.images, &w.opts).await else {
+        panic!("preflight accepted an arm64 platform for an amd64 guest")
+    };
+    assert!(why.iter().any(|y| y.contains("arch is amd64")), "{why:?}");
+    let r: ImageRef = "docker.io/library/nginx:1.26".parse().unwrap();
+    assert!(matches!(
+        adopt(&w.fake, &w.images, &w.opts, &r, true).await,
+        Err(UpdateError::Refused(_))
+    ));
+    w.s()
+        .guests
+        .get_mut(&T)
+        .unwrap()
+        .conf
+        .insert("arch".into(), json!("arm64"));
+    adopt(&w.fake, &w.images, &w.opts, &r, false).await.unwrap();
 }

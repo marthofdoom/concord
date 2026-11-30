@@ -79,6 +79,9 @@ jobs:
       - name: Tokens, enrolment and host changes against stub commands
         run: deploy/ct/tests/enroll.sh
 
+      - name: Update token against stub commands
+        run: deploy/ct/tests/update-token.sh
+
       - name: Release script tests
         run: scripts/tests/release.sh
 

@@ -86,7 +86,7 @@ out=$(D "${ARGS[@]}" 2>"$T/err") || fail "create: $(cat "$T/err")"
 [[ $(cat "$T/db/roles/ConcordUpdate") == VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt ]] || fail "pool role privs"
 [[ $(cat "$T/db/roles/ConcordUpdateStore") == Datastore.AllocateSpace,Datastore.Audit ]] || fail "store role"
 [[ $(cat "$T/db/roles/ConcordUpdateTemplate") == Datastore.AllocateTemplate,Datastore.Audit ]] || fail "template role"
-[[ $(cat "$T/db/roles/ConcordUpdateNode") == Sys.AccessNetwork,Sys.Audit ]] || fail "node role"
+[[ $(cat "$T/db/roles/ConcordUpdateNode") == Sys.AccessNetwork ]] || fail "node role (no Sys.Audit)"
 want="/pool/upd $U ConcordUpdate
 /storage/tank $U ConcordUpdateStore
 /storage/local $U ConcordUpdateTemplate
@@ -131,3 +131,16 @@ if D "${ARGS[@]}" >/dev/null 2>&1; then fail "reused a role with other privilege
 [[ $(cat "$T/db/roles/ConcordUpdate") == VM.Audit ]] || fail "role changed"
 [[ ! -e $T/db/users/$U ]] || fail "user made"
 ok "foreign user and differing role are refused"
+
+reset; echo 'VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt' >"$T/db/roles/ConcordUpdate"
+if D "${ARGS[@]}" >/dev/null 2>&1; then fail "adopted a role it did not make"; fi
+[[ ! -e $T/db/users/$U ]] || fail "user made"
+D --remove-update-token >/dev/null 2>&1 || fail "remove without a user"
+[[ -e $T/db/roles/ConcordUpdate ]] || fail "removed a role this script did not make"
+ok "a same-named role with the same privileges is not adopted, nor removed"
+
+reset
+if D "${ARGS[@]}" >/dev/full 2>"$T/err"; then fail "succeeded without delivering the secret"; fi
+grep -q 'removed again' "$T/err" || fail "no hint: $(cat "$T/err")"
+clean; [[ ! -e $T/db/tok-$U ]] || fail "token left"
+ok "a secret that cannot be written takes the token back"
