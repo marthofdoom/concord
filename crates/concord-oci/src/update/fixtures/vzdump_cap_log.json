@@ -1,0 +1,34 @@
+[
+ {
+  "n": 1,
+  "t": "INFO: starting new backup job: vzdump 9185 --storage bk1 --remove 0 --mode snapshot --protected 1 --compress zstd --node node1 --notes-template 'Concord: taken before updating {{guestname}} to docker.io/library/app:1'"
+ },
+ {
+  "n": 2,
+  "t": "ERROR: Backup of VM 9185 failed - The number of protected backups per guest is limited to 1 on storage 'bk1'"
+ },
+ {
+  "n": 3,
+  "t": "INFO: Failed at 2026-11-30 19:36:25"
+ },
+ {
+  "n": 4,
+  "t": "INFO: Backup job finished with errors"
+ },
+ {
+  "n": 5,
+  "t": "INFO: notification matched the following matchers: default-matcher. The following targets will be notified: mail-to-root"
+ },
+ {
+  "n": 6,
+  "t": "WARN: 'root@pam' does not have a configured email address in the user configuration - not sending an email to this user"
+ },
+ {
+  "n": 7,
+  "t": "ERROR: could not notify via target `mail-to-root`: could not notify via endpoint(s): mail-to-root: no recipients provided for the mail, cannot send it."
+ },
+ {
+  "n": 8,
+  "t": "TASK ERROR: job errors"
+ }
+]

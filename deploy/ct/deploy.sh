@@ -243,7 +243,8 @@ acl_state() {
 #   VM.Config.Network  the scratch container's hostname
 #   VM.PowerMgmt       status/start, /stop, /reboot
 #   VM.Backup          POST /nodes/{n}/vzdump of the guest (each update backs it
-#                      up first); listing its backups
+#                      up first, protected=1); listing its backups; with
+#                      AllocateSpace, PUT .../content/{volid} protected=0
 #   Pool.Audit         GET /pools?poolid={pool}: concordctl oci adopt reads the
 #                      pool's members (pve-access-control API2/Pool.pm index);
 #                      only meaningful on /pool/{pool}, where this role is granted

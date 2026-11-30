@@ -355,7 +355,8 @@ this script's), and the pool if this script created it and it is empty.
 backs the guest up first (see *Restore point* below). `vzdump` needs
 `VM.Backup` on the guest, which the pool grant carries, and
 `Datastore.AllocateSpace` on the backup storage, which only the `--storage`
-grant carries. In the example above, `backups` is that storage. The token gets
+grant carries. The same two privileges let it protect the backup and later
+unprotect it. In the example above, `backups` is that storage. The token gets
 nothing on a storage that you did not name, and the preflight then refuses with
 "the backup storage ... is not visible to this token". Run `deploy.sh
 --remove-update-token`, then rerun it with the backup storage added.
@@ -427,16 +428,33 @@ interruption, `oci recover` finishes or undoes the update.
   changed. `--dry-run` prints "would back up to S".
 - **It never prunes your backups.** A manual `vzdump` normally applies the
   storage's retention (`prune-backups`) and can delete older backups. The
-  update's backup is sent with `remove=0`, so nothing is pruned. As a result,
-  when the storage has a retention limit and the guest already has that many
-  backups there, PVE refuses to add one ("max backup limit"). The preflight
-  checks this first and asks you to prune or remove a backup, raise the limit,
-  or name another storage. The limit is the sum of the `keep-*` values, counting
-  the guest's unprotected container backups.
+  update's backup is sent with `remove=0`, so nothing is pruned.
+- **It is protected until the next update.** With `remove=0` alone, PVE refuses
+  a new backup once the guest has as many as the retention keeps ("max backup
+  limit"), which a storage with a regular backup job always has. So the backup
+  is also sent with `protected=1`: PVE then skips that limit, and the
+  retention never prunes the backup. No further privilege is needed. When the
+  next update's backup has been taken and found, Concord unprotects the
+  previous one (`protected=0` on that volume), and the retention applies to it
+  again. Concord keeps the list of the backups it protected in the journal
+  directory (`protected-NODE-VMID.json`) and unprotects only those. A backup you
+  protected yourself is never touched. To release Concord's protection by hand:
+  `pvesh set /nodes/NODE/storage/STORAGE/content/VOLID --protected 0`.
+- **The protected cap.** PVE allows at most `max-protected-backups` protected
+  backups per guest on a storage. If the storage does not set it, the limit is 5
+  for a token without `Datastore.Allocate` there, which includes the update
+  token. If your own protected backups of the guest already fill the cap, the
+  preflight refuses and names them: unprotect one, raise
+  `max-protected-backups` (`pvesm set STORAGE --max-protected-backups N`), or
+  name another backup storage. If Concord's own protected backup is what fills
+  it, that backup is unprotected just before the new one is taken, and the dry
+  run says so.
 - **The backup is yours.** Rollback, recover and commit never delete it. It is
-  journaled, shown by `oci update`, `oci rollback` and `oci commit`, and
-  pruned only by the storage's own retention later. It is kept even when the
-  update is undone.
+  journaled and shown by `oci update`, `oci rollback` and `oci commit`. It is
+  kept even when the update is undone. If an update is interrupted while its
+  backup runs, `oci recover` waits for that backup: while a vzdump of the guest
+  is still running it keeps the journal and says so; once the vzdump has
+  ended, the backup it left is added to Concord's list.
 - **Snapshot mode.** The guest keeps running while it is backed up. On a storage
   that cannot snapshot its volumes (a directory storage, for example), PVE falls
   back to suspend mode by itself: two copy passes, with the guest frozen only
@@ -479,8 +497,8 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
 
 1. **Backup storage.** Set `backup_storage` in the target file to one of the
    update token's `--storage` values. The update backs the guest up there
-   itself, so you do not need to take a backup beforehand. If that storage has
-   a retention limit, the dry run tells you whether the guest is already at it.
+   itself, so you do not need to take a backup beforehand. The dry run tells
+   you if the guest's protected backups there are at PVE's cap.
 2. **Adopt** with the exact running digest if you know it (`--digest
    sha256:...`, from wherever the guest was created). Without it, check the
    printed digest is what the guest runs before you pass `--yes`.
@@ -501,8 +519,12 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
 7. **Commit.** `concordctl oci commit ...` makes the update final: it deletes the
    old root volume (the unused volume kept since the swap) and the bind snapshot,
    so after it `oci rollback` no longer applies and only the update's backup
-   (its volume id is printed) can return to the old image. Pass the same `--agent-*` options for a guest
-   with config binds.
+   (its volume id is printed) can return to the old image. That backup stays
+   protected until the next update's backup has been taken; then it is
+   unprotected and the storage's retention can prune it. Each guest therefore
+   holds one protected backup from Concord, which counts toward the storage's
+   `max-protected-backups` (5 per guest for the update token unless the storage
+   sets it). Pass the same `--agent-*` options for a guest with config binds.
 
 ## Removal
 

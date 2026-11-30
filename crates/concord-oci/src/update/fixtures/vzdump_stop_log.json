@@ -1,0 +1,98 @@
+[
+ {
+  "n": 1,
+  "t": "INFO: starting new backup job: vzdump 9185 --storage bk1 --remove 0 --mode stop --compress zstd --protected 1 --node node1 --notes-template 'Concord: taken before updating {{guestname}} to docker.io/library/app:1'"
+ },
+ {
+  "n": 2,
+  "t": "INFO: Starting Backup of VM 9185 (lxc)"
+ },
+ {
+  "n": 3,
+  "t": "INFO: Backup started at 2026-11-30 19:36:48"
+ },
+ {
+  "n": 4,
+  "t": "INFO: status = running"
+ },
+ {
+  "n": 5,
+  "t": "INFO: backup mode: stop"
+ },
+ {
+  "n": 6,
+  "t": "INFO: ionice priority: 7"
+ },
+ {
+  "n": 7,
+  "t": "INFO: CT Name: app1"
+ },
+ {
+  "n": 8,
+  "t": "INFO: including mount point rootfs ('/') in backup"
+ },
+ {
+  "n": 9,
+  "t": "INFO: stopping virtual guest"
+ },
+ {
+  "n": 10,
+  "t": "command 'lxc-stop -n 9185 --nokill --timeout 600' failed: interrupted by signal"
+ },
+ {
+  "n": 11,
+  "t": "INFO: creating vzdump archive '/mnt/bk1/dump/vzdump-lxc-9185-2026_11_30-19_36_48.tar.zst'"
+ },
+ {
+  "n": 12,
+  "t": "INFO: Total bytes written: 12124160 (12MiB, 238MiB/s)"
+ },
+ {
+  "n": 13,
+  "t": "INFO: archive file size: 4MB"
+ },
+ {
+  "n": 14,
+  "t": "INFO: adding notes to backup"
+ },
+ {
+  "n": 15,
+  "t": "INFO: marking backup as protected"
+ },
+ {
+  "n": 16,
+  "t": "INFO: restarting vm"
+ },
+ {
+  "n": 17,
+  "t": "INFO: guest is online again after 5 seconds"
+ },
+ {
+  "n": 18,
+  "t": "INFO: Finished Backup of VM 9185 (00:00:05)"
+ },
+ {
+  "n": 19,
+  "t": "INFO: Backup finished at 2026-11-30 19:36:53"
+ },
+ {
+  "n": 20,
+  "t": "INFO: Backup job finished successfully"
+ },
+ {
+  "n": 21,
+  "t": "INFO: notification matched the following matchers: default-matcher. The following targets will be notified: mail-to-root"
+ },
+ {
+  "n": 22,
+  "t": "WARN: 'root@pam' does not have a configured email address in the user configuration - not sending an email to this user"
+ },
+ {
+  "n": 23,
+  "t": "ERROR: could not notify via target `mail-to-root`: could not notify via endpoint(s): mail-to-root: no recipients provided for the mail, cannot send it."
+ },
+ {
+  "n": 24,
+  "t": "TASK OK"
+ }
+]

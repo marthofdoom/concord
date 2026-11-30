@@ -1,0 +1,82 @@
+[
+ {
+  "n": 1,
+  "t": "INFO: starting new backup job: vzdump 9185 --mode snapshot --remove 0 --storage bk1 --notes-template 'Concord: taken before updating {{guestname}} to docker.io/library/app:1' --node node1 --compress zstd --protected 1"
+ },
+ {
+  "n": 2,
+  "t": "INFO: Starting Backup of VM 9185 (lxc)"
+ },
+ {
+  "n": 3,
+  "t": "INFO: Backup started at 2026-11-30 19:36:24"
+ },
+ {
+  "n": 4,
+  "t": "INFO: status = stopped"
+ },
+ {
+  "n": 5,
+  "t": "INFO: backup mode: stop"
+ },
+ {
+  "n": 6,
+  "t": "INFO: ionice priority: 7"
+ },
+ {
+  "n": 7,
+  "t": "INFO: CT Name: app1"
+ },
+ {
+  "n": 8,
+  "t": "INFO: including mount point rootfs ('/') in backup"
+ },
+ {
+  "n": 9,
+  "t": "INFO: creating vzdump archive '/mnt/bk1/dump/vzdump-lxc-9185-2026_11_30-19_36_24.tar.zst'"
+ },
+ {
+  "n": 10,
+  "t": "INFO: Total bytes written: 12113920 (12MiB, 227MiB/s)"
+ },
+ {
+  "n": 11,
+  "t": "INFO: archive file size: 4MB"
+ },
+ {
+  "n": 12,
+  "t": "INFO: adding notes to backup"
+ },
+ {
+  "n": 13,
+  "t": "INFO: marking backup as protected"
+ },
+ {
+  "n": 14,
+  "t": "INFO: Finished Backup of VM 9185 (00:00:00)"
+ },
+ {
+  "n": 15,
+  "t": "INFO: Backup finished at 2026-11-30 19:36:24"
+ },
+ {
+  "n": 16,
+  "t": "INFO: Backup job finished successfully"
+ },
+ {
+  "n": 17,
+  "t": "INFO: notification matched the following matchers: default-matcher. The following targets will be notified: mail-to-root"
+ },
+ {
+  "n": 18,
+  "t": "WARN: 'root@pam' does not have a configured email address in the user configuration - not sending an email to this user"
+ },
+ {
+  "n": 19,
+  "t": "ERROR: could not notify via target `mail-to-root`: could not notify via endpoint(s): mail-to-root: no recipients provided for the mail, cannot send it."
+ },
+ {
+  "n": 20,
+  "t": "TASK OK"
+ }
+]

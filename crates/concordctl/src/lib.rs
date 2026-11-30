@@ -1010,7 +1010,7 @@ fn outcome_text(o: &Outcome) -> String {
             l.extend(
                 backup
                     .iter()
-                    .map(|b| format!("backup {b} kept; only your storage's retention prunes it")),
+                    .map(|b| format!("backup {b} kept; Concord never deletes it")),
             );
             l
         }
