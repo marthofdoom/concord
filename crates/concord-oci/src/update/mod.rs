@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use concord_core::agent::MountRef;
+use concord_core::agent::{bind_source, MountRef};
 use concord_pve::{api_path, wait_for_task, Method, PveApi, PveError};
 use serde_json::Value;
 
@@ -662,7 +662,10 @@ pub async fn preflight(
                 }
                 (MountSlot::Mp(i), MountSource::Bind(src) | MountSource::Device(src)) => {
                     let ro = m.property.flag("ro") == Some(true);
-                    match o.binds.iter().find(|(s, _)| s == src.expose()).map(|(_, c)| *c) {
+                    // PVE keeps the source as typed, so `/x/` in the config and
+                    // `/x` on the command line (or the other way) are one bind.
+                    let src = bind_source(src.expose());
+                    match o.binds.iter().find(|(s, _)| bind_source(s) == src).map(|(_, c)| *c) {
                         Some(BindClass::Bulk) => {}
                         Some(BindClass::ReadOnly) if ro => {}
                         Some(BindClass::ReadOnly) => why.push(format!(
@@ -673,7 +676,7 @@ pub async fn preflight(
                         )),
                         Some(BindClass::Configuration) => config_binds.push(MountRef {
                             index: *i,
-                            source: src.expose().to_string(),
+                            source: src.to_string(),
                         }),
                         // Nothing the guest can write needs a copy.
                         None if ro => {}

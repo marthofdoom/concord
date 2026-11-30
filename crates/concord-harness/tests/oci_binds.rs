@@ -29,6 +29,9 @@ const OLD: &str = "docker.io/library/nginx:1.27-alpine";
 const NEW: &str = "docker.io/library/nginx:1.28-alpine";
 const DIR: &str = "/var/tmp/concord-it";
 const BIND: &str = "/var/tmp/concord-it/app";
+/// How the bind is typed into the guest's config: PVE keeps a trailing slash,
+/// and the operator names the bind without it (and once with it).
+const BIND_TYPED: &str = "/var/tmp/concord-it/app/";
 
 fn env(k: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"))
@@ -139,10 +142,16 @@ async fn flow(
         "-c",
         &format!(
             "set -e; mkdir -p {BIND}; echo v1 >{BIND}/app.conf; ln -f {BIND}/app.conf {BIND}/app.link; \
-             chmod 0640 {BIND}/app.conf; chown -R 100000:100000 {DIR}; pct set {T} --mp0 {BIND},mp=/etc/app"
+             chmod 0640 {BIND}/app.conf; chown -R 100000:100000 {DIR}; pct set {T} --mp0 {BIND_TYPED},mp=/etc/app"
         ),
     ])?;
-    eprintln!("ok: bind {BIND} attached as mp0 (as root)");
+    eprintln!("ok: bind {BIND_TYPED} attached as mp0 (as root)");
+    let conf = send(h, node, Method::Get, &["lxc", &v, "config"], &[]).await?;
+    let mp0 = conf["mp0"].as_str().unwrap_or_default().to_string();
+    ensure(
+        mp0.starts_with(&format!("{BIND_TYPED},")),
+        &format!("PVE keeps the trailing slash ({mp0})"),
+    )?;
     send(h, node, Method::Post, &["lxc", &v, "status", "start"], &[]).await?;
     tokio::time::sleep(Duration::from_secs(5)).await;
     ensure(
@@ -205,6 +214,12 @@ async fn flow(
         "without an agent the update is refused",
     )?;
     o.agent = Some(agent.clone() as Arc<dyn BindAgent>);
+    let mut typed = o.clone();
+    typed.binds = vec![(BIND_TYPED.into(), BindClass::Configuration)];
+    update::preflight(h, reg, &typed)
+        .await
+        .map_err(|e| format!("named as typed: {e}"))?;
+    eprintln!("ok: the bind named as typed, {BIND_TYPED}, passes the preflight");
     let plan = update::preflight(h, reg, &o)
         .await
         .map_err(|e| e.to_string())?;

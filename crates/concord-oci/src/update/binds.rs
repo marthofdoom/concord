@@ -6,7 +6,7 @@
 //! Concord's own, chosen at plan time, so whatever a crash cut short can be
 //! found again and finished or removed.
 
-use concord_core::agent::{MountRef, SnapshotRequest};
+use concord_core::agent::{bind_source, MountRef, SnapshotRequest};
 use serde::{Deserialize, Serialize};
 
 use super::{now_secs, state, Ctx, UpdateError, UpdateOptions};
@@ -79,7 +79,7 @@ pub(super) async fn plan(
     for m in &mounts {
         match seen.binds.iter().find(|b| b.index == m.index) {
             None => why.push(format!("the host agent sees no bind mount at {}", m.key())),
-            Some(b) if b.source != m.source => why.push(format!(
+            Some(b) if bind_source(&b.source) != bind_source(&m.source) => why.push(format!(
                 "the host agent reads another source for {} than PVE reports",
                 m.key()
             )),

@@ -54,18 +54,21 @@ const FORBIDDEN_EXACT: &[&str] = &[
 
 /// Checks a bind source taken from a guest config and returns it as a path.
 /// It must be absolute and already canonical (no `.`, `..`, `//`, or
-/// symlink anywhere along it), a directory itself, outside the system trees
-/// and unrelated to the agent's own store.
-pub fn check_bind_dir(src: &str, store: &Path) -> Result<PathBuf, String> {
+/// symlink anywhere along it) apart from trailing slashes, a directory
+/// itself, outside the system trees and unrelated to the agent's own store.
+pub fn check_bind_dir(typed: &str, store: &Path) -> Result<PathBuf, String> {
+    // PVE keeps an mp source as typed, and `/srv/conf/` is a common way to
+    // type a directory; it is the same bind as `/srv/conf`. Everything else
+    // below is checked on the path without them, so `/` stays `/`.
+    let src = concord_core::agent::bind_source(typed);
     let p = Path::new(src);
     if !p.is_absolute() {
-        return Err(format!("{src}: not an absolute path"));
+        return Err(format!("{typed}: not an absolute path"));
     }
     if p.components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
         || src.contains("//")
         || src.contains("/./")
-        || (src.len() > 1 && src.ends_with('/'))
     {
         return Err(format!("{src}: not a plain path"));
     }

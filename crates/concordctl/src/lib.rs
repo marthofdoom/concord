@@ -777,6 +777,17 @@ fn check_node(given: Option<&str>, named: &str) -> Result<(), CtlError> {
     }
 }
 
+/// The operator's bind classes, each source in the one spelling Concord
+/// records: `--config-bind /x/` and `--config-bind /x` name the same bind,
+/// whichever of the two the guest's config was typed with.
+fn bind_classes(bulk: &[String], config: &[String]) -> Vec<(String, BindClass)> {
+    let named = |b: &String| concord_core::agent::bind_source(b).to_string();
+    bulk.iter()
+        .map(|b| (named(b), BindClass::Bulk))
+        .chain(config.iter().map(|b| (named(b), BindClass::Configuration)))
+        .collect()
+}
+
 async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions), CtlError> {
     let cfg = |e: &dyn std::fmt::Display| CtlError::Config(sanitize(&e.to_string()));
     if let Some(path) = &a.target_file {
@@ -923,15 +934,7 @@ async fn update_cmd(cmd: &OciCommand) -> Result<String, CtlError> {
                     })?);
             }
             o.backup_max_age = Duration::from_secs(backup_max_age_hours.saturating_mul(3600));
-            o.binds = bulk_bind
-                .iter()
-                .map(|b| (b.clone(), BindClass::Bulk))
-                .chain(
-                    config_bind
-                        .iter()
-                        .map(|b| (b.clone(), BindClass::Configuration)),
-                )
-                .collect();
+            o.binds = bind_classes(bulk_bind, config_bind);
             o.accept_image_defaults = *accept_image_defaults;
             o.faults.fail_verify = *force_rollback;
             if *dry_run {
@@ -1614,6 +1617,46 @@ mod tests {
         assert!(with(&["--harness", "h.toml"]).is_ok());
         assert!(with(&[]).is_err());
         assert!(with(&["--target", "t.toml", "--harness", "h.toml"]).is_err());
+    }
+
+    #[test]
+    fn bind_sources_are_named_without_trailing_slashes() {
+        let cli = Cli::try_parse_from([
+            "concordctl",
+            "oci",
+            "update",
+            "--record",
+            "r",
+            "--journal-dir",
+            "j",
+            "--vmid",
+            "120",
+            "--target",
+            "t.toml",
+            "--config-bind",
+            "/srv/conf/",
+            "--bulk-bind",
+            "/srv/media//",
+            "--config-bind",
+            "/srv/other",
+        ])
+        .unwrap();
+        let Command::Oci(OciCommand::Update {
+            bulk_bind,
+            config_bind,
+            ..
+        }) = cli.command
+        else {
+            panic!("not an update")
+        };
+        assert_eq!(
+            bind_classes(&bulk_bind, &config_bind),
+            [
+                ("/srv/media".to_string(), BindClass::Bulk),
+                ("/srv/conf".to_string(), BindClass::Configuration),
+                ("/srv/other".to_string(), BindClass::Configuration),
+            ]
+        );
     }
 
     #[tokio::test]
