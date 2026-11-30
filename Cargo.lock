@@ -415,6 +415,7 @@ dependencies = [
  "clap",
  "concord-config",
  "concord-core",
+ "concord-harness",
  "concord-inventory",
  "concord-oci",
  "concord-pve",

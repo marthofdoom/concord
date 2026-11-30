@@ -77,7 +77,7 @@ fn now_ms() -> u128 {
 
 /// `concord-<name>-<12 hex of the platform digest>-<ms>`: unique per call, as
 /// PVE refuses an existing name, and only characters PVE keeps as they are.
-fn template_name(image: &ImageRef, digest: &Digest) -> String {
+pub(crate) fn template_name(prefix: &str, image: &ImageRef, digest: &Digest) -> String {
     let leaf: String = image
         .repository
         .rsplit('/')
@@ -87,7 +87,7 @@ fn template_name(image: &ImageRef, digest: &Digest) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(40)
         .collect();
-    format!("concord-{leaf}-{}-{}", &digest.hex()[..12], now_ms())
+    format!("{prefix}{leaf}-{}-{}", &digest.hex()[..12], now_ms())
 }
 
 async fn await_task(
@@ -129,7 +129,7 @@ async fn delete_template(
 /// The OCI platform of a node, from `current-kernel.machine` of
 /// `GET /nodes/{node}/status` (the uname machine). PVE's skopeo takes no
 /// platform override, so the pulled template is always the node's own.
-async fn node_platform(api: &dyn PveApi, node: &str) -> Result<Platform, PullError> {
+pub(crate) async fn node_platform(api: &dyn PveApi, node: &str) -> Result<Platform, PullError> {
     let path = api_path(&["nodes", node, "status"])?;
     let status = api.request(Method::Get, &path, &[]).await?;
     let machine = status["current-kernel"]["machine"]
@@ -158,12 +158,63 @@ pub async fn pull_template(
     image: &ImageRef,
     opts: PullOptions,
 ) -> Result<PulledTemplate, PullError> {
-    let Some(reference) = image.pve_reference().filter(|_| image.digest.is_none()) else {
+    if image.pve_reference().is_none() || image.digest.is_some() {
+        return Err(PullError::DigestReference);
+    }
+    let platform = node_platform(api, node).await?;
+    let before = resolver.resolve(image, &platform).await?;
+    let name = template_name("concord-", image, &before.platform_digest);
+    pull_resolved(
+        api, resolver, node, storage, image, &platform, before, name, opts,
+    )
+    .await
+}
+
+/// [`pull_template`] under a name the caller chose (and journaled) before the
+/// pull, so a crash mid-pull leaves a name to clean up. `name` gets `.tar`.
+pub(crate) async fn pull_template_named(
+    api: &dyn PveApi,
+    resolver: &dyn ImageResolver,
+    node: &str,
+    storage: &str,
+    image: &ImageRef,
+    name: &str,
+    opts: PullOptions,
+) -> Result<PulledTemplate, PullError> {
+    if image.pve_reference().is_none() || image.digest.is_some() {
+        return Err(PullError::DigestReference);
+    }
+    let platform = node_platform(api, node).await?;
+    let before = resolver.resolve(image, &platform).await?;
+    pull_resolved(
+        api,
+        resolver,
+        node,
+        storage,
+        image,
+        &platform,
+        before,
+        name.to_string(),
+        opts,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_resolved(
+    api: &dyn PveApi,
+    resolver: &dyn ImageResolver,
+    node: &str,
+    storage: &str,
+    image: &ImageRef,
+    platform: &Platform,
+    before: Resolved,
+    name: String,
+    opts: PullOptions,
+) -> Result<PulledTemplate, PullError> {
+    let Some(reference) = image.pve_reference() else {
         return Err(PullError::DigestReference);
     };
-    let platform = &node_platform(api, node).await?;
-    let before = resolver.resolve(image, platform).await?;
-    let name = template_name(image, &before.platform_digest);
     let volid = format!("{storage}:vztmpl/{name}.tar");
 
     let pull_path = api_path(&["nodes", node, "storage", storage, "oci-registry-pull"])?;

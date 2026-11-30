@@ -28,6 +28,7 @@ mod reference;
 mod refusal;
 mod registry;
 mod secret;
+pub mod update;
 
 pub use keys::{NotCarried, NotCarriedKey, NOT_CARRIED};
 pub use layout::{
