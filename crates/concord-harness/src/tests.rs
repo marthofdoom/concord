@@ -375,11 +375,7 @@ fn targets_pool_and_flags_are_checked() {
         refused(
             Method::Post,
             "/nodes/node1/lxc",
-            &[
-                ("vmid", "9180"),
-                ("ostemplate", CT),
-                ("pool", "other-pool")
-            ]
+            &[("vmid", "9180"), ("ostemplate", CT), ("pool", "other-pool")]
         ),
         Refusal::PoolNotInScope(_)
     ));
@@ -438,7 +434,7 @@ fn unknown_write_paths_are_refused() {
 
 #[test]
 fn task_stop_only_for_our_tasks() {
-    let ours = "UPID:node1:000ABCDE:0012A3F4:6744C0DE:vzstart:9180:concord-it@pve!harness:";
+    let ours = "UPID:node1:000ABCDE:0012A3F4:6744C0DE:vzstart:9180:user1@pve!token-1:";
     let theirs = "UPID:node1:000ABCDF:0012A3F4:6744C0DE:vzstart:9112:root@pam:";
     let path = |u: &str| concord_pve::api_path(&["nodes", "node1", "tasks", u]).unwrap();
     let started: HashSet<String> = [ours.to_string()].into();
@@ -449,7 +445,7 @@ fn task_stop_only_for_our_tasks() {
         Err(Refusal::TaskNotOurs(_))
     ));
     // Right UPID, wrong node in the path.
-    let other = "UPID:node1:000ABCDE:0012A3F4:6744C0DE:vzstart:9180:x@pve:";
+    let other = "UPID:node1:000ABCDE:0012A3F4:6744C0DE:vzstart:9180:user2@pve:";
     let started2: HashSet<String> = [other.to_string()].into();
     let mut s2 = scope();
     s2.nodes.insert("node2".into());
@@ -528,7 +524,7 @@ async fn refusals_never_reach_the_client_and_are_recorded() {
         .on(
             Method::Post,
             "/nodes/node1/lxc/9180/status/start",
-            json!("UPID:node1:000ABCDE:0012A3F4:6744C0DE:vzstart:9180:x@pve:"),
+            json!("UPID:node1:000ABCDE:0012A3F4:6744C0DE:vzstart:9180:user2@pve:"),
         );
     let h = Confined::new(mock, scope());
     // A read of an out-of-range guest passes...
@@ -541,7 +537,7 @@ async fn refusals_never_reach_the_client_and_are_recorded() {
         .await
         .unwrap_err();
     assert!(matches!(err, PveError::Refused(_)), "{err}");
-    assert_eq!(h.inner().calls().len(), 1);
+    assert_eq!(h.forwarded(), 1);
     assert_eq!(h.refusals().len(), 1);
     // A started task's UPID becomes stoppable.
     let upid = h
@@ -570,7 +566,7 @@ template = "scratch:vztmpl/alpine.tar.xz"
 [[nodes]]
 name = "node1"
 api = "node1.invalid:8006"
-fingerprint = "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00"
+fingerprint = "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F"
 "#;
 
 #[test]

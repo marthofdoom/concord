@@ -19,6 +19,7 @@ mod policy;
 use std::collections::{BTreeSet, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -175,8 +176,48 @@ fn read_token(path: &Path) -> Result<ApiToken, HarnessError> {
 }
 
 /// A [`PveApi`] that sends only what its [`Scope`] allows.
+///
+/// There is deliberately no way to reach the wrapped client: no accessor, no
+/// public field, no public constructor. [`connect`] is the only public way to
+/// get one, so code holding a `Confined` can only send through the guard.
+/// (Code that reads the token file and builds its own client is outside what
+/// an in-process guard can stop; the PVE ACLs are the line there.)
+///
+/// ```
+/// fn sent<A: concord_pve::PveApi>(h: &concord_harness::Confined<A>) -> usize {
+///     h.forwarded()
+/// }
+/// ```
+///
+/// None of these compile: the wrapped client cannot be borrowed...
+///
+/// ```compile_fail,E0599
+/// fn raw<A: concord_pve::PveApi>(h: &concord_harness::Confined<A>) -> &A {
+///     h.inner()
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn raw<A: concord_pve::PveApi>(h: &concord_harness::Confined<A>) -> &A {
+///     &h.inner
+/// }
+/// ```
+///
+/// ...and a guard cannot be built around a client outside this crate.
+///
+/// ```compile_fail,E0624
+/// fn wrap<A: concord_pve::PveApi>(
+///     a: A,
+///     s: concord_harness::Scope,
+/// ) -> concord_harness::Confined<A> {
+///     concord_harness::Confined::new(a, s)
+/// }
+/// ```
 pub struct Confined<A> {
     inner: A,
+    /// Requests handed to `inner`: what tests use to show a refusal never
+    /// reached the network.
+    forwarded: AtomicUsize,
     scope: Scope,
     /// UPIDs returned by writes this wrapper let through: the only tasks it
     /// may stop.
@@ -185,9 +226,10 @@ pub struct Confined<A> {
 }
 
 impl<A: PveApi> Confined<A> {
-    pub fn new(inner: A, scope: Scope) -> Self {
+    pub(crate) fn new(inner: A, scope: Scope) -> Self {
         Confined {
             inner,
+            forwarded: AtomicUsize::new(0),
             scope,
             started: Mutex::default(),
             refusals: Mutex::default(),
@@ -198,8 +240,9 @@ impl<A: PveApi> Confined<A> {
         &self.scope
     }
 
-    pub fn inner(&self) -> &A {
-        &self.inner
+    /// How many requests passed the check and were handed to the client.
+    pub fn forwarded(&self) -> usize {
+        self.forwarded.load(Ordering::SeqCst)
     }
 
     /// Every refusal so far, oldest first.
@@ -236,6 +279,7 @@ impl<A: PveApi> PveApi for Confined<A> {
             lock(&self.refusals).push(r.clone());
             return Err(PveError::Refused(r.to_string()));
         }
+        self.forwarded.fetch_add(1, Ordering::SeqCst);
         let out = self.inner.request(method, path, params).await?;
         if method != Method::Get {
             if let Value::String(s) = &out {

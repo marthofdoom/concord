@@ -4,10 +4,8 @@
 //! reach a host. With `CONCORD_IT=1` a missing or bad config fails loudly.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use concord_harness::{connect, Confined, HarnessConfig};
 use concord_pve::{api_path, wait_for_task, HttpPveClient, Method, PveApi, PveError, TaskOutcome};
 use serde_json::Value;
@@ -181,38 +179,23 @@ async fn ct_lifecycle_in_scratch() {
     assert!(h.refusals().is_empty(), "{:?}", h.refusals());
 }
 
-/// Counts what reaches the real client, to show a refusal never does.
-struct Counting<'a>(&'a H, AtomicUsize);
-
-#[async_trait]
-impl PveApi for Counting<'_> {
-    async fn request(&self, m: Method, p: &str, q: &[(&str, String)]) -> Result<Value, PveError> {
-        self.1.fetch_add(1, Ordering::SeqCst);
-        self.0.inner().request(m, p, q).await
-    }
-}
-
 #[tokio::test]
 async fn live_refusal_of_out_of_range_stop() {
     let Some(cfg) = gate() else { return };
     let h = connect(&cfg).await.unwrap_or_else(|e| panic!("{e}"));
     // Just below the range: a VMID the harness must never act on.
     let outside = (cfg.vmid_first - 1).to_string();
-    let counted = Confined::new(Counting(&h, AtomicUsize::new(0)), h.scope().clone());
+    let before = h.forwarded();
     let read = api_path(&["nodes", &cfg.endpoint, "lxc", &outside, "status", "current"]).unwrap();
     // The read is allowed through; PVE itself then decides (403 or 500 for
     // this token, or data if it can see the guest).
-    let r = counted.request(Method::Get, &read, &[]).await;
+    let r = h.request(Method::Get, &read, &[]).await;
     assert!(!matches!(r, Err(PveError::Refused(_))), "{r:?}");
-    assert_eq!(counted.inner().1.load(Ordering::SeqCst), 1);
+    assert_eq!(h.forwarded(), before + 1, "the read was not sent");
     let stop = api_path(&["nodes", &cfg.endpoint, "lxc", &outside, "status", "stop"]).unwrap();
-    let r = counted.request(Method::Post, &stop, &[]).await;
+    let r = h.request(Method::Post, &stop, &[]).await;
     assert!(matches!(r, Err(PveError::Refused(_))), "{r:?}");
-    assert_eq!(
-        counted.inner().1.load(Ordering::SeqCst),
-        1,
-        "the stop reached the client"
-    );
+    assert_eq!(h.forwarded(), before + 1, "the stop reached the client");
     if let Err(e) = r {
         eprintln!("read of CT {outside} reached PVE; stop refused before sending: {e}");
     }
