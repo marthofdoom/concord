@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "sha256:77a4afeb99e02e0b067b4cb9c21e59eb8d9265d61289ab5a87510706ace581b5",
+    "size": 9084
+  },
+  "layers": [
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861",
+      "size": 29842182
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:6ceef181c6145b27e864df5db732bcd9c1158bac884a90edda00be8d3b198923",
+      "size": 33764572
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:2aa14e7b2c461a6bbcbc9129ec499c564291b64972e680ef7f94d57a0c07ed8e",
+      "size": 629
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:ee1d33bfeafb03647646c943d303ca3962d66353876f36cc60a279074e586b29",
+      "size": 965
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:3228aab0b81dbbfdf28db9cc1d3b74c85dedf6290d8d2f3bb7ca21170d1380b2",
+      "size": 404
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:6666119ed60630ef702be4ba4ecf472fa7479206fec559d9f360376214f3dbe7",
+      "size": 1210
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:8dca759e8d6f162ae92b15c3298cc79da8c841f3c75f8484bd6f1cccb6c0984a",
+      "size": 1398
+    }
+  ],
+  "annotations": {
+    "com.docker.official-images.bashbrew.arch": "amd64",
+    "org.opencontainers.image.base.digest": "sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d",
+    "org.opencontainers.image.base.name": "debian:trixie-slim",
+    "org.opencontainers.image.created": "2026-11-24T04:17:35Z",
+    "org.opencontainers.image.revision": "d6e8ee84e5fa87b7279a3a25b0b6de7d55c24f3e",
+    "org.opencontainers.image.source": "https://github.com/nginx/docker-nginx.git#d6e8ee84e5fa87b7279a3a25b0b6de7d55c24f3e:stable/debian",
+    "org.opencontainers.image.url": "https://hub.docker.com/_/nginx",
+    "org.opencontainers.image.version": "1.30.8"
+  }
+}

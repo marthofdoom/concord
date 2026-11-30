@@ -8,8 +8,33 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Recording and replay of registry exchanges as fixtures. Dev tooling, not part
+# of the client proper.
+capture = []
+
+[[example]]
+name = "capture"
+required-features = ["capture"]
+
 [dependencies]
 concord-core = { path = "../concord-core" }
+concord-pve = { path = "../concord-pve" }
+async-trait = "0.1"
+libc = "0.2"
+# Roots are explicit (Mozilla's, compiled in) so a registry is verified the same
+# on every host and never against the host's own trust store or a PVE pin.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
+webpki-roots = "1"
 zeroize = "1"
+
+[dev-dependencies]
+concord-oci = { path = ".", features = ["capture"] }
+concord-pve = { path = "../concord-pve", features = ["mock"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt"] }
