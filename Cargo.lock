@@ -300,6 +300,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-harness"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "concord-pve",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "concord-inventory"
 version = "0.1.1"
 dependencies = [

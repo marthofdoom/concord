@@ -9,6 +9,7 @@ members = [
     "crates/concord-inventory",
     "crates/concord-oci",
     "crates/concordctl",
+    "crates/concord-harness",
     "testbed/nestview",
 ]
 
