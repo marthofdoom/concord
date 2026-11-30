@@ -272,7 +272,16 @@ the tokens. A host enrolled by hand with the steps below is recognised: if a
 target config for its token is found in the user's `~/.config/concord`, all
 of it is kept as it is; if none is, the run stops, because PVE cannot give the
 secret back, and `--rotate` replaces the token (and the agent's) on request.
-It never replaces a secret without `--rotate`.
+The same holds for a host agent that is installed while no config written by
+`--enroll` holds its token: the agent keeps only a hash, so the run stops and
+names `--rotate`. It never replaces a secret without `--rotate`.
+
+A token made before the update role carried `Pool.Audit` (by `--update-token`
+of 0.2.x, or by hand) cannot read its pool's members, and `concordctl oci
+adopt` then refuses and prints `sudo bash ./deploy.sh --enroll`. A rerun adds
+`Pool.Audit` to the `ConcordUpdate` role, says so, and changes nothing else: no
+token or secret is replaced. It refuses if anyone else holds that role, or if
+the role has privileges `--update-token` does not give it.
 
 **Adding a guest.** Only guests in the pool can be updated, and putting a guest
 there takes root, once per guest:
@@ -280,8 +289,11 @@ there takes root, once per guest:
     sudo bash ./deploy.sh --enroll --add-guest 120
 
 (It may be given on the first run too.) It takes containers on this node that
-are in no other pool. `concordctl oci adopt` checks for this and prints that
-command when the guest is not in the pool. The update token cannot do it
+are in no other pool. `concordctl oci adopt` reads the pool's members from PVE
+(`GET /pools?poolid=P`, which needs `Pool.Audit` on the pool, and nothing
+else; the update role has it) and prints that command when the guest is not
+one of them. Seeing the guest is not taken as proof: the token may see a guest
+through other grants. The update token cannot do it
 itself: PVE's `PUT /pools` needs `Pool.Allocate` on the pool and `VM.Allocate`
 (or `Permissions.Modify`) on `/vms/{vmid}` of each guest it adds, and a guest
 outside the pool gives the token nothing there. Granting that would let the
@@ -293,9 +305,20 @@ pool is not Concord's), deletes the update user with its token and grants, the
 `ConcordUpdate*` roles, and the pool if Concord made it, removes the agent as
 `concord-agent-install.sh --remove` does, and removes `concordctl` and the
 target config with its two secret files if `--enroll` installed and wrote
-them. Image records and journals in `~/.config/concord` are kept. It refuses
-while the agent holds bind snapshots, or a scratch container is in the pool
-(an update in progress), unless `--force`. Plain `--unenroll` does the same on
+them. Image records and journals in `~/.config/concord` are kept.
+
+Unless `--force`, it refuses while an update is in progress or awaits commit,
+however the host was enrolled and whether or not a target config is found. It
+looks at what root can see, never at values in the user's files: the agent's
+bind snapshots; in PVE, a member of the pool in the scratch VMID range
+`--enroll` recorded in its root-only state (for a hand enrolment, the range of
+the hand config, checked as digits when `--enroll` reads it), a member that
+carries the marker every update's scratch container is created with, or a
+member with a lock (a backup or create running); and any `update-*.json`
+journal in the user's `~/.config/concord` or one directory below it. A host
+never run through `--enroll` has no recorded range; the marker and locks still
+show a running update there, and a journal kept elsewhere (`--journal-dir`) is
+not seen. Plain `--unenroll` does the same on
 a host that has only this enrolment; on a host that a Concord container
 watches as well, it asks which to undo (`--install ID` for the container's
 token).
@@ -315,7 +338,8 @@ This creates the user `concord-update` (realm `pve`) and four roles, and grants 
 the pool (created if absent), on each `--storage` (the guests' root volumes and
 their backups), on `--template-storage` (where images are pulled), and on the
 node (`Sys.AccessNetwork` only, which `oci-registry-pull` needs; not
-`Sys.Audit`, so the target config states the node's platform). It grants
+`Sys.Audit`, so the target config states the node's platform). The pool's
+role carries `Pool.Audit`, so that `oci adopt` can read the pool's members. It grants
 nothing on `/` or `/vms`, and it refuses if the user ends up with any
 privilege on either. It refuses a `ConcordUpdate*` role that already exists,
 because PVE roles carry no mark to tell whose they are. Each privilege, and the API call that needs it,

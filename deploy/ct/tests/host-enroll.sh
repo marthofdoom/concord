@@ -60,7 +60,9 @@ pvesh) case "$2" in
 	/nodes/node1/storage) def='[{"storage":"local","content":"iso,vztmpl,backup","active":1,"enabled":1},{"storage":"local-lvm","content":"rootdir,images","active":1,"enabled":1},{"storage":"tank","content":"rootdir","active":0,"enabled":1}]'
 		echo "${STORAGES:-$def}" ;;
 	/cluster/resources) o=; while read -r v t n; do p=$(pool_of "$v"); o+=",{\"vmid\":$v,\"type\":\"$t\",\"node\":\"$n\"${p:+,\"pool\":\"$p\"}}"; done <"$D/guests"; echo "[${o#,}]" ;;
-	/pools/*) p=${2#/pools/}; o=; while read -r v; do [[ -n $v ]] && o+=",{\"vmid\":$v}"; done < <(cat "$D/members-$p" 2>/dev/null); echo "{\"members\":[${o#,}]}" ;;
+	/pools/*) p=${2#/pools/}; o=; while read -r v; do [[ -n $v ]] && o+=",{\"vmid\":$v,\"type\":\"$(awk -v v="$v" '$1 == v { print $2 }' "$D/guests")\",\"node\":\"node1\"}"; done < <(cat "$D/members-$p" 2>/dev/null); echo "{\"members\":[${o#,}]}" ;;
+	/nodes/node1/lxc/*/config) v=${2#/nodes/node1/lxc/}; v=${v%/config}
+		printf '{"hostname":"ct%s","description":"%s","lock":"%s"}\n' "$v" "$(cat "$D/desc-$v" 2>/dev/null)" "$(cat "$D/lock-$v" 2>/dev/null)" ;;
 	esac ;;
 pveum) case "$*" in
 	'user list'*) list "$D/users" userid comment ;;
@@ -69,6 +71,8 @@ pveum) case "$*" in
 	'role list'*) list "$D/roles" roleid privs ;;
 	'role add'*) [[ ! -e $D/roles/$3 ]] || exit 1; echo "$5" >"$D/roles/$3" ;;
 	'role delete'*) rm "$D/roles/$3" ;;
+	'role modify'*) [[ -e $D/roles/$3 ]] || exit 1
+		if [[ "$*" == *'--append 1'* ]]; then echo "$(cat "$D/roles/$3"),$5" >"$D/roles/$3"; else echo "$5" >"$D/roles/$3"; fi ;;
 	'pool list'*) list "$D/pools" poolid comment ;;
 	'pool add'*) [[ ! -e $D/pools/$3 ]] || exit 1; echo "$5" >"$D/pools/$3" ;;
 	'pool delete'*) [[ ! -s $D/members-$3 ]] || exit 1; rm "$D/pools/$3" ;;
@@ -188,6 +192,8 @@ D --enroll || fail "rerun: $(cat "$T/err")"
 grep -q '^already enrolled; nothing changed$' "$T/out" || fail "rerun changed something: $(cat "$T/out")"
 ! grep -Eq 'token add|token delete|acl modify|role add' "$T/log" || fail "rerun touched PVE"
 diff -r "$C" "$T/c.before" >/dev/null || fail "rerun changed the client files"
+D --enroll --dry-run || fail "dry rerun: $(cat "$T/err")"
+! grep -q "DRY-RUN: write $C/node1.toml" "$T/out" || fail "a dry rerun shows the config rewritten: $(cat "$T/out")"
 no_secret_shown; ok "a rerun reports already enrolled and changes nothing"
 
 D --enroll --pool other && fail "changed the pool of an enrolled host"
@@ -211,10 +217,12 @@ D --enroll --add-guest 99995 && fail "added a guest that does not exist"
 ok "--add-guest puts a container in the pool as root; refuses VMs and guests of other pools"
 
 echo '{}' >"$C/node1.images.json"; echo '{}' >"$C/node1.journal/update-node1-120.json"
-D --unenroll --dry-run || fail "unenroll dry run: $(cat "$T/err")"
+D --unenroll --dry-run && fail "unenrolled with an update journal open"
+grep -q 'update journal ~/.config/concord/node1.journal/update-node1-120.json' "$T/err" || fail "journal refusal: $(cat "$T/err")"
+D --unenroll --dry-run --force || fail "unenroll dry run: $(cat "$T/err")"
 [[ -e $T/db/users/$U && -e $C/node1.toml ]] || fail "dry unenroll removed something"
 grep -q 'pool delete concord-update' "$T/out" || fail "dry unenroll does not show the pool going: $(cat "$T/out")"
-D --unenroll || fail "unenroll: $(cat "$T/err")"
+D --unenroll --force || fail "unenroll: $(cat "$T/err")"
 [[ -z $(cat "$T/db/members-concord-update") ]] || fail "guest left in the pool"
 [[ -e $C/node1.images.json && -e $C/node1.journal/update-node1-120.json ]] || fail "image records or journals removed"
 rm -r "$C/node1.images.json" "$C/node1.journal" "$T/db/members-concord-update"
@@ -249,6 +257,100 @@ no_secret_shown
 D --unenroll --updates || fail "unenroll after rotate: $(cat "$T/err")"
 nothing
 ok "a hand enrolment is kept with its config, refused without one, replaced only with --rotate"
+
+# Root never evaluates what the user's config says: a crafted scratch range,
+# backup storage or agent token is refused, and nothing in it runs.
+reset
+D --enroll --add-guest 120 || fail "enroll: $(cat "$T/err")"
+grep -qx 'scratch=99990-99999' "$R/var/lib/concord-enroll/state" || fail "scratch range not in root's state"
+cp "$C/node1.toml" "$T/good.toml"
+x='dry[$(touch '"$T"'/pwned)]'
+sed -i -e "s|^scratch_vmid_first = .*|scratch_vmid_first = \"$x\"|" -e "s|^scratch_vmid_last = .*|scratch_vmid_last = \"$x\"|" "$C/node1.toml"
+D --unenroll --dry-run || fail "crafted config: dry unenroll: $(cat "$T/err")"
+D --enroll || fail "crafted range: the rerun takes root's record: $(cat "$T/err")"
+sed -i '/^scratch=/d' "$R/var/lib/concord-enroll/state"
+cp "$T/good.toml" "$C/node1.toml"
+sed -i -e "s|^scratch_vmid_first = .*|scratch_vmid_first = \"$x\"|" "$C/node1.toml"
+D --enroll && fail "took a crafted scratch range"
+grep -q 'are not FIRST-LAST' "$T/err" || fail "crafted range message: $(cat "$T/err")"
+cp "$T/good.toml" "$C/node1.toml"; sed -i "s|^backup_storage = .*|backup_storage = \"$x\"|" "$C/node1.toml"
+D --enroll && fail "took a crafted backup storage"
+grep -q 'is not a storage name' "$T/err" || fail "crafted backup storage message: $(cat "$T/err")"
+cp "$T/good.toml" "$C/node1.toml"; cp "$C/node1.agent.token" "$T/good.tok"
+printf '%s"\nurl = "file:///etc/shadow' "$(cat "$T/good.tok")" >"$C/node1.agent.token"
+D --enroll && fail "sent a crafted agent token"
+grep -q 'does not hold an agent token' "$T/err" || fail "crafted token message: $(cat "$T/err")"
+cp "$T/good.tok" "$C/node1.agent.token"
+[[ ! -e $T/pwned ]] || fail "a value from the user's config was run as root"
+D --enroll || fail "rerun after the crafted configs: $(cat "$T/err")"
+grep -qx 'scratch=99990-99999' "$R/var/lib/concord-enroll/state" || fail "scratch range not recorded again"
+D --unenroll --updates || fail "unenroll: $(cat "$T/err")"
+nothing
+ok "a crafted scratch range, backup storage or agent token in the user's config is refused and never run"
+
+# An update in progress is seen in PVE, whatever the config says.
+reset
+D --enroll --add-guest 120 || fail "enroll: $(cat "$T/err")"
+echo '99991 lxc node1' >>"$T/db/guests"; echo 99991 >>"$T/db/members-concord-update"
+rm "$C/node1.toml"
+D --unenroll --updates && fail "unenrolled with a scratch guest in the pool"
+grep -q 'scratch guest 99991 is in pool concord-update' "$T/err" || fail "scratch refusal: $(cat "$T/err")"
+grep -vx 99991 "$T/db/members-concord-update" >"$T/m" && mv "$T/m" "$T/db/members-concord-update"
+echo backup >"$T/db/lock-120"
+D --unenroll --updates && fail "unenrolled while a member is locked"
+grep -q 'guest 120 of pool concord-update is locked (backup)' "$T/err" || fail "lock refusal: $(cat "$T/err")"
+rm "$T/db/lock-120"
+[[ -e $T/db/users/$U ]] || fail "removed the token while refusing"
+D --unenroll --updates || fail "unenroll: $(cat "$T/err")"
+[[ ! -e $T/db/users/$U ]] || fail "token left"
+ok "--unenroll refuses while PVE shows a scratch guest or a lock in the pool, with or without a config"
+
+# Enrolled by hand as on a 0.2 host: the hand config is NODE.toml itself, and
+# the role has no Pool.Audit. --enroll tops it up and rotates nothing.
+reset
+bash "$REL/deploy.sh" --update-token --pool concord-update --storage local-lvm --storage local --template-storage local >"$T/hand.secret" 2>/dev/null || fail "hand token"
+bash "$REL/concord-agent-install.sh" --binary "$REL/concord-agent" --listen 127.0.0.1:8017 >/dev/null || fail "hand agent"
+echo 'VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt' >"$T/db/roles/ConcordUpdate"
+mkdir -p "$C"; printf 'node = "node1"\ntoken_id = "%s!update"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\n' "$U" >"$C/node1.toml"
+cp "$C/node1.toml" "$T/hand.toml"; cp "$T/db/secret" "$T/hand.dbsecret"; cp "$T/agenttok" "$T/hand.agenttok"
+D --enroll --dry-run || fail "hand dry run: $(cat "$T/err")"
+grep -q 'DRY-RUN: pveum role modify ConcordUpdate --privs Pool.Audit --append 1' "$T/out" || fail "dry run shows no top-up: $(cat "$T/out")"
+grep -q '^VM.Allocate' "$T/db/roles/ConcordUpdate" || fail "dry run changed the role"
+FAIL="pool modify" D --enroll --add-guest 120 && fail "add-guest failure"
+[[ $(cat "$T/db/roles/ConcordUpdate") == VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt ]] || fail "a failed run left the top-up: $(cat "$T/db/roles/ConcordUpdate")"
+D --enroll || fail "hand top-up: $(cat "$T/err")"
+grep -q 'added Pool.Audit to role ConcordUpdate' "$T/out" || fail "top-up not reported: $(cat "$T/out")"
+[[ $(cat "$T/db/roles/ConcordUpdate") == *,Pool.Audit ]] || fail "role not topped up"
+cmp -s "$C/node1.toml" "$T/hand.toml" && cmp -s "$T/db/secret" "$T/hand.dbsecret" && cmp -s "$T/agenttok" "$T/hand.agenttok" || fail "the top-up rotated or rewrote something"
+grep -qx 'scratch=9180-9189' "$R/var/lib/concord-enroll/state" || fail "the hand config's scratch range not recorded"
+D --enroll && grep -q '^already enrolled; nothing changed$' "$T/out" || fail "second run: $(cat "$T/out") $(cat "$T/err")"
+echo '9185 lxc node1' >>"$T/db/guests"; echo 9185 >>"$T/db/members-concord-update"
+D --unenroll --updates && fail "hand host: unenrolled with a scratch guest in the pool"
+grep -q 'scratch guest 9185 is in pool concord-update' "$T/err" || fail "hand scratch refusal: $(cat "$T/err")"
+rm -r "$R/var/lib/concord-enroll"   # never run through --enroll: no range known
+echo 'concord-oci-update scratch for node1/120' >"$T/db/desc-9185"
+D --unenroll --updates && fail "hand host without state: unenrolled with a scratch container in the pool"
+grep -q 'guest 9185 of pool concord-update is the scratch container of a Concord update' "$T/err" || fail "marker refusal: $(cat "$T/err")"
+[[ -e $T/db/users/$U ]] || fail "removed the token while refusing"
+: >"$T/db/members-concord-update"
+D --unenroll --updates || fail "hand unenroll: $(cat "$T/err")"
+cmp -s "$C/node1.toml" "$T/hand.toml" || fail "the hand config was touched"
+[[ -e $R/usr/local/bin/concordctl ]] || fail "removed a concordctl it has no record of"
+rm "$C/node1.toml" "$R/usr/local/bin/concordctl"; nothing
+ok "a hand enrolment: Pool.Audit topped up without rotating; its scratch range and the scratch marker guard --unenroll"
+
+# An agent whose token no --enroll config holds is not given a new one unasked.
+reset
+bash "$REL/concord-agent-install.sh" --binary "$REL/concord-agent" --listen 127.0.0.1:8017 >/dev/null || fail "hand agent"
+cp "$T/agenttok" "$T/hand.agenttok"
+D --enroll && fail "replaced the agent token without --rotate"
+grep -q 'no config written by --enroll holds its token' "$T/err" || fail "agent refusal: $(cat "$T/err")"
+cmp -s "$T/agenttok" "$T/hand.agenttok" && [[ ! -e $T/db/users/$U ]] || fail "changed something while refusing"
+D --enroll --rotate || fail "agent --rotate: $(cat "$T/err")"
+grep -q 'replaced the agent token' "$T/out" || fail "rotate output: $(cat "$T/out")"
+D --unenroll --updates || fail "unenroll: $(cat "$T/err")"
+nothing
+ok "an installed agent without an --enroll config keeps its token unless --rotate"
 
 # A host that is also watched by a Concord container: --unenroll must be told which.
 reset

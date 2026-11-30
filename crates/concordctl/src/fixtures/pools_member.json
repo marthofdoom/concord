@@ -1,0 +1,1 @@
+[{"poolid":"concord-update","members":[{"memhost":0,"vmid":120,"status":"stopped","netout":0,"id":"lxc/120","uptime":0,"node":"node1","mem":0,"disk":0,"name":"web","maxdisk":1073741824,"diskwrite":0,"maxmem":536870912,"maxcpu":2,"cpu":0,"type":"lxc","diskread":0,"netin":0,"template":0}],"comment":"Concord update pool"}]

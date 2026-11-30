@@ -901,34 +901,50 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
 /// RPCEnvironment::check_perm_modify), and a guest outside the pool gives the
 /// token nothing on its /vms path. Granting that would widen the token to every
 /// guest, so root adds it, once, and this says how.
+///
+/// Membership is read from the pool itself, `GET /pools?poolid=P`, which needs
+/// Pool.Audit on /pool/P (API2/Pool.pm index). Seeing the guest is no proof:
+/// VM.Audit on it can come from other ACLs, groups or pools. A token made
+/// before the update role carried Pool.Audit gets a 403, and `deploy.sh
+/// --enroll` adds that privilege.
 async fn require_in_pool(api: &dyn PveApi, vmid: u32, pool: &str) -> Result<(), CtlError> {
-    let seen = api
+    let pools = match api
         .request(
             concord_pve::Method::Get,
-            "/cluster/resources",
-            &[("type", "vm".into())],
+            "/pools",
+            &[("poolid", pool.to_string())],
         )
         .await
-        .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
-    // The token sees guests only through its pool, and PVE leaves `pool` out
-    // of what it shows a user without Pool.Audit on it (pve-manager
-    // API2/Cluster.pm, resources), as the token has none. So a
-    // guest it sees at all is one in the pool, unless it names another pool.
-    let in_pool = seen.as_array().is_some_and(|rows| {
-        rows.iter().any(|r| {
-            r.get("vmid").and_then(Value::as_u64) == Some(u64::from(vmid))
-                && r.get("pool")
-                    .and_then(Value::as_str)
-                    .is_none_or(|p| p == pool)
-        })
-    });
+    {
+        Ok(v) => v,
+        Err(concord_pve::PveError::Http { status: 403, .. }) => {
+            return Err(CtlError::Refused(
+                "oci adopt".into(),
+                sanitize_lines(&[
+                    format!("the update token cannot read the members of pool {pool} (it has no Pool.Audit there, as a token made before Concord gave it that privilege)."),
+                    "Add it as root, once: on the host, in the release directory, run".into(),
+                    "  sudo bash ./deploy.sh --enroll".into(),
+                    "which adds Pool.Audit to the ConcordUpdate role and replaces no token; then adopt again.".into(),
+                ]),
+            ))
+        }
+        Err(e) => return Err(CtlError::Config(sanitize(&format!("reading pool {pool}: {e}")))),
+    };
+    let in_pool = pools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("poolid").and_then(Value::as_str) == Some(pool))
+        .filter_map(|p| p.get("members").and_then(Value::as_array))
+        .flatten()
+        .any(|m| m.get("vmid").and_then(Value::as_u64) == Some(u64::from(vmid)));
     if in_pool {
         return Ok(());
     }
     Err(CtlError::Refused(
         "oci adopt".into(),
         sanitize_lines(&[
-            format!("guest {vmid} is not in pool {pool}, so the update token cannot see it (or there is no guest {vmid} on this host)."),
+            format!("guest {vmid} is not in pool {pool}, so the update token cannot update it (or there is no guest {vmid} on this host)."),
             "Putting a guest in the pool needs root, once: on the host, in the release directory, run".into(),
             format!("  sudo bash ./deploy.sh --enroll --add-guest {vmid}"),
             "then adopt again.".into(),
@@ -1825,18 +1841,35 @@ mod tests {
         assert!(TargetConfig::load(&target_file(d.path(), &badfp)).is_err());
     }
 
+    // GET /pools?poolid=P as the update token answered on a PVE 9.2 node
+    // (names and IDs replaced): with Pool.Audit on the pool, with the guest
+    // in it and with the pool empty.
+    const POOLS_MEMBER: &str = include_str!("fixtures/pools_member.json");
+    const POOLS_EMPTY: &str = include_str!("fixtures/pools_empty.json");
+
+    fn pools(body: &str) -> MockPve {
+        MockPve::new().on(
+            concord_pve::Method::Get,
+            "/pools",
+            serde_json::from_str(body).unwrap(),
+        )
+    }
+
     #[tokio::test]
-    async fn adopt_names_the_root_command_for_a_guest_outside_the_pool() {
-        let rows = serde_json::json!([
-            {"vmid": 120, "type": "lxc", "node": "node1", "pool": "concord-update"},
-            // As PVE shows the update token a guest of its pool: no `pool`.
-            {"vmid": 121, "type": "lxc", "node": "node1"},
-            {"vmid": 122, "type": "lxc", "node": "node1", "pool": "other"}
-        ]);
-        let api = MockPve::new().on(concord_pve::Method::Get, "/cluster/resources", rows);
+    async fn adopt_requires_the_guest_in_the_pool_as_pve_lists_it() {
+        let api = pools(POOLS_MEMBER);
         require_in_pool(&api, 120, "concord-update").await.unwrap();
-        require_in_pool(&api, 121, "concord-update").await.unwrap();
-        for vmid in [122, 123] {
+        assert_eq!(
+            api.calls()[0].params,
+            vec![("poolid".to_string(), "concord-update".to_string())]
+        );
+        // A guest in another pool or none, or no guest at all, is not in it;
+        // nor is any guest when the pool PVE answers for is another one.
+        for (api, vmid) in [
+            (pools(POOLS_MEMBER), 121),
+            (pools(POOLS_EMPTY), 120),
+            (pools(&POOLS_MEMBER.replace("concord-update", "other")), 120),
+        ] {
             match require_in_pool(&api, vmid, "concord-update").await {
                 Err(CtlError::Refused(_, why)) => {
                     assert!(
@@ -1847,6 +1880,37 @@ mod tests {
                 other => panic!("{vmid}: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn adopt_names_the_top_up_when_the_token_cannot_read_the_pool() {
+        // As PVE answers a token whose role on the pool lacks Pool.Audit.
+        let api = MockPve::new().on_err(
+            concord_pve::Method::Get,
+            "/pools",
+            concord_pve::PveError::Http {
+                status: 403,
+                message: "Permission check failed (/pool/concord-update, Pool.Audit)\n".into(),
+                errors: None,
+            },
+        );
+        match require_in_pool(&api, 120, "concord-update").await {
+            Err(CtlError::Refused(_, why)) => {
+                assert!(why.contains("sudo bash ./deploy.sh --enroll\n"), "{why}");
+                assert!(!why.contains("--add-guest"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Anything else is reported as it is, with no command to run.
+        let api = MockPve::new().on_err(
+            concord_pve::Method::Get,
+            "/pools",
+            concord_pve::PveError::Timeout,
+        );
+        assert!(matches!(
+            require_in_pool(&api, 120, "concord-update").await,
+            Err(CtlError::Config(_))
+        ));
     }
 
     #[test]

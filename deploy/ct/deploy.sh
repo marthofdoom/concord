@@ -244,6 +244,9 @@ acl_state() {
 #   VM.PowerMgmt       status/start, /stop, /reboot
 #   VM.Backup          POST /nodes/{n}/vzdump of the guest (each update backs it
 #                      up first); listing its backups
+#   Pool.Audit         GET /pools?poolid={pool}: concordctl oci adopt reads the
+#                      pool's members (pve-access-control API2/Pool.pm index);
+#                      only meaningful on /pool/{pool}, where this role is granted
 # On each --storage (root volumes and backups; the target config's
 # backup_storage must be one of them):
 #   Datastore.AllocateSpace  the scratch rootfs; vzdump's archive (API2/VZDump.pm);
@@ -265,7 +268,10 @@ UPD_USER=concord-update
 UPD_USERID=$UPD_USER@$PVE_REALM
 UPD_TOKEN=update
 UPD_ROLE=ConcordUpdate
-UPD_PRIVS=VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt
+UPD_PRIVS=Pool.Audit,VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt
+# The role as 0.2.x made it, before adopt read pool membership: --enroll tops it
+# up with Pool.Audit and nothing else.
+UPD_PRIVS_OLD=VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt
 UPD_STORE_ROLE=ConcordUpdateStore
 UPD_STORE_PRIVS=Datastore.AllocateSpace,Datastore.Audit
 UPD_TMPL_ROLE=ConcordUpdateTemplate
@@ -1057,8 +1063,45 @@ agent_token_works() { # token; 401 is a wrong token, anything else from the agen
 	return 1
 }
 
-conf_get() { # key; from $cfg_text
-	sed -n -e "s/^$1 = \"\\(.*\\)\"\$/\\1/p" -e "s/^$1 = \\([0-9][0-9]*\\)\$/\\1/p" <<<"$cfg_text" | head -n1
+# The value of a key in a config the user owns ($cfg_text, or the text given).
+# Untrusted: check it against a pattern before using it, and never in (( )),
+# [[ -eq ]] or an array index, where bash evaluates it as an expression.
+conf_get() { # key [text]
+	sed -n -e "s/^$1 = \"\\(.*\\)\"\$/\\1/p" -e "s/^$1 = \\([0-9][0-9]*\\)\$/\\1/p" <<<"${2-$cfg_text}" | head -n1
+}
+SCRATCH_RE='^([1-9][0-9]{2,8})-([1-9][0-9]{2,8})$'
+AGENT_TOKEN_RE='^[A-Za-z0-9._~+/=-]{16,256}$'
+
+# What shows that an update is running, read from PVE itself, one reason per
+# line. concord-oci creates its scratch container in the pool with its marker
+# as the description, and keeps it there until the swap; a lock on a member is
+# a backup or create in progress. Values from PVE are compared in perl, never
+# in bash arithmetic.
+SCRATCH_MARK_RE='\A\s*concord-oci-update scratch for '
+running_updates() { # first last pool...; first and last may be empty
+	local first=$1 last=$2 p j v t n c
+	shift 2
+	for p; do
+		[[ $(pool_state "$p") != absent ]] || continue
+		j=$(pvesh get "/pools/$p" --output-format json </dev/null) || return 1
+		j=$(printf '%s' "$j" | json '
+			for (@{$d->{members} // []}) {
+				my ($v, $t, $n) = ($_->{vmid}, $_->{type} // "", $_->{node} // "");
+				next unless defined $v && $v =~ /\A[1-9][0-9]{0,8}\z/;
+				print "$v in-range -\n" if length $ARGV[0] && $v >= $ARGV[0] && $v <= $ARGV[1];
+				print "$v ", ($t eq "lxc" ? "lxc" : "other"), " ", ($n =~ /\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z/ ? $n : "-"), "\n" }' "$first" "$last") || return 1
+		while read -r v t n; do
+			case $t in
+			in-range) echo "scratch guest $v is in pool $p (scratch VMIDs $first-$last)" ;;
+			lxc)
+				if [[ $n == - ]]; then echo "PVE names no node for guest $v of pool $p"; continue; fi
+				c=$(pvesh get "/nodes/$n/lxc/$v/config" --output-format json </dev/null) || { echo "cannot read the config of guest $v of pool $p"; continue; }
+				printf '%s' "$c" | json '
+					print "guest $ARGV[0] of pool $ARGV[1] is the scratch container of a Concord update\n" if ($d->{description} // "") =~ /$ARGV[2]/;
+					print "guest $ARGV[0] of pool $ARGV[1] is locked ($1)\n" if ($d->{lock} // "") =~ /\A([a-z-]{1,32})\z/' "$v" "$p" "$SCRATCH_MARK_RE" || return 1 ;;
+			esac
+		done <<<"$j"
+	done
 }
 
 state_get() { # key -> values, one per line
@@ -1067,12 +1110,13 @@ state_get() { # key -> values, one per line
 }
 
 # Run as the last thing done; nothing to undo once it is set.
+role_topup=0 enr_role_topped=0
 enr_done=0 enr_agent_new=0 enr_ctl_new=0 enr_tok_new=0 enr_guest_new= enr_files=() enr_state_new=0 enr_jdir_new=0
 enroll_undo() {
 	trap '' HUP INT TERM PIPE
 	set +e
 	((enr_done)) && return 0
-	if ((upd_created_user || ${#upd_created_roles[@]} || enr_agent_new || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || ${#enr_files[@]})) ||
+	if ((upd_created_user || ${#upd_created_roles[@]} || enr_role_topped || enr_agent_new || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || ${#enr_files[@]})) ||
 		[[ -n $upd_created_pool$enr_guest_new ]]; then
 		say "failed; undoing what this run did"
 	fi
@@ -1085,6 +1129,9 @@ enroll_undo() {
 	((enr_ctl_new)) && { rm -f -- "$CTL_BIN" || echo "could not remove $CTL_BIN" >&2; }
 	if ((enr_agent_new)); then
 		bash "$workdir/rel/concord-agent-install.sh" --remove >/dev/null 8>&- 9>&- || echo "could not remove the agent; run concord-agent-install.sh --remove" >&2
+	fi
+	if ((enr_role_topped)); then
+		pveum role modify "$UPD_ROLE" --privs "$UPD_PRIVS_OLD" </dev/null >/dev/null 2>&1 || echo "could not take Pool.Audit off role $UPD_ROLE" >&2
 	fi
 	if ((enr_tok_new)); then
 		pveum user token delete "$UPD_USERID" "$UPD_TOKEN" </dev/null >/dev/null 2>&1 || echo "could not remove token $UPD_USERID!$UPD_TOKEN" >&2
@@ -1150,6 +1197,8 @@ if [[ $mode == host_enroll ]]; then
 	fi
 	if ((!cfg_ours)); then
 		hand=$(as_user sh -c 'for f in "$1"/*.toml; do [ -f "$f" ] && grep -Eq "^token_id *= *\"$2\"" "$f" && echo "$f"; done; true' sh "$cfgdir" "$UPD_USERID!$UPD_TOKEN" | head -n1)
+		# A name the user chose is shown and read back; only a plain one is.
+		[[ -z $hand || ( $hand == "$cfgdir"/* && ${hand#"$cfgdir"/} =~ ^[A-Za-z0-9._-]+\.toml$ ) ]] || hand=
 	fi
 
 	# ---- the update token and its pool
@@ -1171,6 +1220,18 @@ if [[ $mode == host_enroll ]]; then
 			die "already enrolled with storages ${gs[*]}; --unenroll --updates first to change them"
 		fi
 		pool=$gp tmpl_storage=$gt storages=("${gs[@]}")
+		# A role made by 0.2.x has no Pool.Audit, which concordctl oci adopt
+		# needs to read the pool's members. The role is this script's (creation
+		# never adopts one), so it gains that one privilege; nothing is rotated.
+		have=$(role_privs "$UPD_ROLE") || die "cannot list roles with pveum"
+		case $have in
+		"$(tr , '\n' <<<"$UPD_PRIVS" | sort | paste -sd,)") ;;
+		"$(tr , '\n' <<<"$UPD_PRIVS_OLD" | sort | paste -sd,)")
+			used=$(role_used_elsewhere "$UPD_ROLE") || die "cannot list permissions with pveum"
+			[[ $used == no ]] || die "role $UPD_ROLE lacks Pool.Audit, which concordctl oci adopt needs, and is granted to someone besides $UPD_USERID: adding it would widen them too. Add it by hand if that is meant: pveum role modify $UPD_ROLE --privs Pool.Audit --append 1"
+			role_topup=1 ;;
+		*) die "role $UPD_ROLE has privileges --update-token does not give it ($have); not changing it. --unenroll --updates, then --enroll, makes it anew" ;;
+		esac
 		if ((rotate_all)); then
 			tok_state=rotate
 		elif [[ -n $hand ]]; then
@@ -1201,9 +1262,26 @@ if [[ $mode == host_enroll ]]; then
 		die "$cfg was not written by --enroll; move it away first"
 	fi
 
+	# ---- the host agent's token: PVE-like, the agent keeps only its hash, so
+	# an agent whose token is in no config --enroll wrote is never given a new
+	# one without --rotate (whatever holds the old one would stop working)
+	agent_present=0
+	[[ -f $AGENT_CONF && -f $AGENT_BIN ]] && agent_present=1
+	agent_rotate=0
+	if ((agent_present)) && [[ $tok_state != hand ]]; then
+		if ((rotate_all)); then
+			agent_rotate=1
+		elif ((!cfg_ours)); then
+			die "the host agent is installed, but no config written by --enroll holds its token, and the agent keeps only a hash of it. Rerun with --rotate to give it a new token (whatever uses the old one stops working)"
+		elif ! user_has "$tok_file"; then
+			die "the agent's token file $tok_file is gone, and the agent keeps only a hash; rerun with --rotate"
+		fi
+	fi
+
 	# ---- where each update's own backup goes: one of the token's storages
 	# that holds backups, as the config this wrote says, or as named
 	if [[ -z $backup_storage && $tok_state != hand ]] && ((cfg_ours)); then backup_storage=$(conf_get backup_storage); fi
+	[[ -z $backup_storage || $backup_storage =~ ^$NAME_RE$ ]] || die "the backup storage (--backup-storage, or backup_storage in $cfg) is not a storage name"
 	if [[ $tok_state != hand ]]; then
 		if [[ -n $backup_storage ]]; then
 			[[ " ${storages[*]} " == *" $backup_storage "* ]] ||
@@ -1218,22 +1296,43 @@ if [[ $mode == host_enroll ]]; then
 		fi
 	fi
 
-	# ---- scratch VMIDs: from the config this wrote, or free ones
-	if ((cfg_ours)) && [[ -z $scratch ]]; then
-		scratch=$(conf_get scratch_vmid_first)-$(conf_get scratch_vmid_last)
-	fi
-	scratch=${scratch:-$DEFAULT_SCRATCH}
-	[[ $scratch =~ ^([1-9][0-9]{2,8})-([1-9][0-9]{2,8})$ ]] || die "--scratch-vmids FIRST-LAST"
-	s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}
-	((s_first <= s_last && s_last - s_first < 100)) || die "--scratch-vmids: ascending, at most 100 wide"
-	if ((!cfg_ours)); then
-		used=$(pvesh get /cluster/resources --type vm --output-format json </dev/null |
-			json 'print join " ", grep { $_ >= $ARGV[0] && $_ <= $ARGV[1] } map { $_->{vmid} } @$d' "$s_first" "$s_last") ||
-			die "cannot list guests"
-		[[ -z $used ]] || die "guests $used are in the scratch range $scratch; pass --scratch-vmids FIRST-LAST of free VMIDs"
+	# ---- scratch VMIDs: as root's state recorded them, else from the config
+	# this wrote, else free ones; a hand config keeps its own. Values from the
+	# user's files match SCRATCH_RE before any arithmetic.
+	s_first= s_last=
+	if [[ $tok_state == hand ]]; then
+		[[ -z $scratch ]] || die "this host was enrolled by hand; its scratch VMIDs are the ones in $hand, which --enroll leaves as it is"
+		hand_text=$(as_user cat -- "$hand") || die "cannot read $hand"
+		scratch=$(conf_get scratch_vmid_first "$hand_text")-$(conf_get scratch_vmid_last "$hand_text")
+		hand_text=
+		if [[ $scratch =~ $SCRATCH_RE ]]; then
+			s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}
+			((s_first <= s_last)) || s_first= s_last=
+		fi
+		[[ -n $s_first ]] || say "$hand names no scratch VMID range; --unenroll will find a running update by its scratch container's marker and PVE's locks only"
+	else
+		if [[ -z $scratch ]] && ((cfg_ours)); then
+			scratch=$(state_get scratch | head -n1)
+			[[ -n $scratch ]] || scratch=$(conf_get scratch_vmid_first)-$(conf_get scratch_vmid_last)
+		fi
+		scratch=${scratch:-$DEFAULT_SCRATCH}
+		[[ $scratch =~ $SCRATCH_RE ]] || die "the scratch VMIDs (--scratch-vmids, or $cfg) are not FIRST-LAST"
+		s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}
+		((s_first <= s_last && s_last - s_first < 100)) || die "--scratch-vmids: ascending, at most 100 wide"
+		if ((!cfg_ours)); then
+			used=$(pvesh get /cluster/resources --type vm --output-format json </dev/null |
+				json 'print join " ", grep { $_ >= $ARGV[0] && $_ <= $ARGV[1] } map { $_->{vmid} } @$d' "$s_first" "$s_last") ||
+				die "cannot list guests"
+			[[ -z $used ]] || die "guests $used are in the scratch range $scratch; pass --scratch-vmids FIRST-LAST of free VMIDs"
+		fi
 	fi
 
 	changes=()
+	if ((role_topup)); then
+		run pveum role modify "$UPD_ROLE" --privs Pool.Audit --append 1 </dev/null || die "could not add Pool.Audit to role $UPD_ROLE"
+		((dry)) || enr_role_topped=1
+		changes+=("added Pool.Audit to role $UPD_ROLE, so that concordctl oci adopt can read the pool's members")
+	fi
 	case $tok_state in
 	new)
 		say "update token: user $UPD_USERID, pool $pool, storages ${storages[*]}, template storage $tmpl_storage, node $node"
@@ -1256,16 +1355,7 @@ if [[ $mode == host_enroll ]]; then
 	fi
 
 	# ---- the host agent, installed from the checked copy
-	agent_present=0
-	[[ -f $AGENT_CONF && -f $AGENT_BIN ]] && agent_present=1
-	agent_token= agent_rotate=0
-	if ((agent_present)) && [[ $tok_state != hand ]]; then
-		if ((rotate_all)) || ! ((cfg_ours)) || ! user_has "$tok_file"; then
-			((rotate_all)) || ((!cfg_ours)) ||
-				die "the agent's token file $tok_file is gone, and the agent keeps only a hash; rerun with --rotate"
-			agent_rotate=1
-		fi
-	fi
+	agent_token=
 	iargs=(--binary "$workdir/rel/concord-agent")
 	((agent_present)) || iargs+=(--listen 127.0.0.1:8017)
 	((agent_rotate)) && iargs+=(--rotate-token)
@@ -1278,11 +1368,17 @@ if [[ $mode == host_enroll ]]; then
 	out=$(bash "$workdir/rel/concord-agent-install.sh" "${iargs[@]}" 8>&- 9>&-) || die "the agent installer failed"
 	if ((dry)); then
 		printf '%s\n' "$out" | sed 's/^/DRY-RUN: agent: /'
+		# Only to compare the config a dry run would write: an upgrade keeps
+		# the agent's certificate, so the one written before stands.
+		if ((agent_present && cfg_ours)); then
+			agent_fp=$(conf_get agent_fingerprint)
+			[[ $agent_fp =~ ^$FP_RE$ ]] || agent_fp=
+		fi
 	else
 		agent_fp=$(sed -n 's/^fingerprint: //p' <<<"$out")
 		agent_token=$(sed -n 's/^token (shown once, store it now): //p' <<<"$out")
 		[[ $agent_fp =~ ^$FP_RE$ ]] || die "the agent installer printed no fingerprint"
-		[[ -z $agent_token || $agent_token =~ ^[A-Za-z0-9._~+/=-]{16,256}$ ]] || die "the agent installer printed an odd token"
+		[[ -z $agent_token || $agent_token =~ $AGENT_TOKEN_RE ]] || die "the agent installer printed an odd token"
 	fi
 	unset out
 	case $agent_was in
@@ -1302,6 +1398,7 @@ if [[ $mode == host_enroll ]]; then
 			agent_token_works "$agent_token" || die "the agent does not accept its new token"
 		else
 			t=$(as_user cat -- "$tok_file") || die "cannot read $tok_file"
+			[[ $t =~ $AGENT_TOKEN_RE ]] || die "$tok_file does not hold an agent token; rerun with --rotate"
 			agent_token_works "$t" || die "the agent does not accept the token in $tok_file; rerun with --rotate"
 			t=
 		fi
@@ -1370,6 +1467,7 @@ if [[ $mode == host_enroll ]]; then
 	guests=$(state_get guest)
 	new_state=$(printf 'concord-enroll 1\nuser=%s\nconfig=%s\npool=%s\n' "$for_user" "$( [[ $tok_state == hand ]] || echo "$cfg")" "$pool"
 		[[ -z $ctl_hash ]] || echo "concordctl=$ctl_hash"
+		[[ -z $s_first ]] || echo "scratch=$s_first-$s_last"
 		[[ -z $guests ]] || printf 'guest=%s\n' $guests)
 
 	# ---- a guest for the pool: root's to do, since the token cannot
@@ -1381,7 +1479,7 @@ if [[ $mode == host_enroll ]]; then
 		read -r gtype gnode gpool <<<"$row"
 		[[ $gtype == lxc ]] || die "guest $add_guest is not a container; only containers have OCI updates"
 		[[ $gnode == "$node" ]] || die "guest $add_guest is on node $gnode, not $node"
-		((add_guest < s_first || add_guest > s_last)) || die "guest $add_guest is in the scratch range $scratch"
+		[[ -z $s_first ]] || ((add_guest < s_first || add_guest > s_last)) || die "guest $add_guest is in the scratch range $s_first-$s_last"
 		if [[ $gpool == "$pool" ]]; then
 			say "guest $add_guest is in pool $pool already"
 		elif [[ $gpool != - ]]; then
@@ -1437,7 +1535,7 @@ if [[ $mode == host_unenroll ]]; then
 	s_user=$(state_get user) s_cfg=$(state_get config) s_ctl=$(state_get concordctl) s_pool=$(state_get pool)
 	s_guests=$(state_get guest)
 	for_user=${for_user:-${s_user:-${SUDO_USER:-}}}
-	cfg_text= cfg=
+	cfg_text= cfg= cfgdir= home=
 	if [[ -n $for_user ]]; then
 		resolve_user
 		cfg=${s_cfg:-$cfgdir/$(uname -n | cut -d. -f1).toml}
@@ -1467,13 +1565,25 @@ if [[ $mode == host_unenroll ]]; then
 			die "the agent holds bind snapshots in $store/snapshots (updates not committed or rolled back); finish those, or pass --force"
 		fi
 	fi
-	if [[ -n $cfg_text ]] && ((!force)); then
-		a=$(conf_get scratch_vmid_first) b=$(conf_get scratch_vmid_last)
-		for p in $pools; do
-			for v in $(pool_members "$p" 2>/dev/null); do
-				((v < a || v > b)) || die "scratch guest $v is in pool $p: an update is in progress; finish it (oci recover), or pass --force"
-			done
-		done
+	# Whatever enrolled the host, and whether or not a config is found: the
+	# pool's members as PVE shows them, the scratch range root recorded at
+	# enrolment (never one read from the user's files), and the user's update
+	# journals, which exist until an update is committed or rolled back.
+	if ((!force)); then
+		s_scratch=$(state_get scratch | head -n1) s_first= s_last=
+		if [[ $s_scratch =~ $SCRATCH_RE ]]; then s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}; fi
+		# shellcheck disable=SC2086 # pool names match NAME_RE
+		busy=$(running_updates "$s_first" "$s_last" $pools) || die "cannot read the pools' guests from PVE"
+		if [[ -n $cfgdir ]]; then
+			jr=$(as_user find "$cfgdir" -maxdepth 2 -type f -name 'update-*.json' 2>/dev/null | head -n 20 || true)
+			while IFS= read -r f; do
+				[[ -z $f ]] || busy+=${busy:+$'\n'}"update journal ~/$(printf '%q' "${f#"$home"/}") (an update not yet committed or rolled back)"
+			done <<<"$jr"
+		fi
+		if [[ -n $busy ]]; then
+			printf '%s\n' "$busy" | sed 's/^/  /' >&2
+			die "an update is in progress or awaiting commit; finish it (concordctl oci recover, commit or rollback), or pass --force"
+		fi
 	fi
 
 	for p in $pools; do

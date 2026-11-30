@@ -16,8 +16,12 @@ reference.
   reports `already enrolled` and changes nothing; with a newer release it
   upgrades the agent and keeps the tokens. A host enrolled by hand is
   recognised and kept as it is when its target config is found. If none is
-  found, the run stops: secrets are replaced only with `--rotate`. A failed
-  run undoes what it made.
+  found, the run stops: secrets are replaced only with `--rotate`, the host
+  agent's token included. A failed run undoes what it made.
+- The update role gains `Pool.Audit` on its pool, and `concordctl oci adopt`
+  requires the guest to be one of the pool's members as PVE lists them. On a
+  host enrolled before, `deploy.sh --enroll` adds that one privilege to the
+  role and replaces nothing; `oci adopt` prints that command until it has.
 - `deploy.sh --enroll --add-guest N` puts a container in the update pool. The
   update token cannot do that itself: PVE needs `Pool.Allocate` on the pool and
   `VM.Allocate` on the guest's `/vms` path, and granting that would cover every
@@ -26,7 +30,10 @@ reference.
 - `deploy.sh --unenroll --updates` removes it all: the pool's guests (only
   those it added, from a pool it did not make), the token, its user, roles and
   pool, the agent, and the `concordctl` and target config it installed and
-  wrote. Image records and journals are kept. On a host with only this
+  wrote. Image records and journals are kept. It refuses while an update is
+  in progress or awaits commit, as seen in PVE (a scratch VMID recorded at
+  enrolment, the scratch container's marker, a lock) and in the user's update
+  journals, whichever way the host was enrolled. On a host with only this
   enrolment, plain `--unenroll` does the same. On a host a Concord container
   also watches, plain `--unenroll` asks which enrolment to undo.
 - The config `--enroll` writes sets `backup_storage` (below): the update
