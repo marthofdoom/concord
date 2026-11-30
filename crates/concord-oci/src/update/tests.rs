@@ -59,6 +59,18 @@ struct State {
     stop_ignored: bool,
     /// A vzdump of the guest shows in the token's active task list.
     vzdump_active: bool,
+    /// The token's active task list as given, in place of the above, and
+    /// which of its tasks still run.
+    active_tasks: Option<Value>,
+    running: BTreeSet<String>,
+    /// vzdump writes its archive unprotected whatever it was asked.
+    vzdump_unprotected: bool,
+    /// A stopped vzdump runs on for this many status reads, then writes
+    /// its archive.
+    stop_polls: u32,
+    stopping: bool,
+    /// Unprotecting answers as usual but changes nothing.
+    put_ignored: bool,
     /// The token holds Datastore.Allocate on the backup storage.
     allocate: bool,
     /// The backup storage's `max-protected-backups`.
@@ -94,6 +106,11 @@ fn decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap()
+}
+
+/// The upid of the vzdump the token's active list shows for `vmid`.
+fn active_upid(vmid: &str) -> String {
+    format!("UPID:{NODE}:002F8EC1:0376A89B:6B0DD050:vzdump:{vmid}:user1@pve!token-1:")
 }
 
 fn upid(kind: &str) -> Value {
@@ -185,13 +202,23 @@ impl State {
                 };
                 Ok(json!([{"storage": "tank", "type": "lvmthin"}, bk]))
             }
-            (Get, ["nodes", _, "tasks"]) => Ok(if self.vzdump_active {
-                fixture(TASKS_ACTIVE)
+            (Get, ["nodes", _, "tasks"]) => Ok(if let Some(l) = &self.active_tasks {
+                l.clone()
+            } else if self.vzdump_active {
+                // PVE filters by VMID; the captured entry, for this guest.
+                let mut t = fixture(TASKS_ACTIVE);
+                t[0]["id"] = json!(arg("vmid"));
+                t[0]["upid"] = json!(active_upid(&arg("vmid")));
+                t
             } else {
                 fixture(TASKS_NONE)
             }),
             (Delete, ["nodes", _, "tasks", u]) if u.contains(":vzdump:") => {
                 if self.stop_ignored {
+                    return Ok(fixture(TASK_DELETE));
+                }
+                if self.stop_polls > 0 {
+                    self.stopping = true;
                     return Ok(fixture(TASK_DELETE));
                 }
                 if let Some(b) = self.hung_backup.take() {
@@ -208,7 +235,8 @@ impl State {
                     .find(|b| b["volid"] == *volid)
                     .ok_or_else(|| http(500, "no such volume"))?;
                 let o = b.as_object_mut().unwrap();
-                if arg("protected") == "1" {
+                if self.put_ignored {
+                } else if arg("protected") == "1" {
                     o.insert("protected".into(), json!(1));
                 } else {
                     o.remove("protected");
@@ -216,7 +244,32 @@ impl State {
                 Ok(fixture(CONTENT_PUT_PROTECTED))
             }
             (Get, ["nodes", _, "status"]) => Ok(json!({"current-kernel": {"machine": "x86_64"}})),
+            (Get, ["nodes", _, "tasks", u, "status"]) if self.active_tasks.is_some() => {
+                Ok(if self.running.contains(*u) {
+                    json!({"upid": u, "status": "running"})
+                } else {
+                    json!({"upid": u, "status": "stopped", "exitstatus": "OK"})
+                })
+            }
+            (Get, ["nodes", _, "tasks", u, "status"])
+                if self.vzdump_active && u.contains(":vzdump:") =>
+            {
+                Ok(fixture(VZ_STOP_STATUS_RUNNING))
+            }
             (Get, ["nodes", _, "tasks", u, "status"]) if u.contains(":vzdump:") => {
+                // A stopped task that has not ended yet.
+                if self.stopping {
+                    self.stop_polls -= 1;
+                    if self.stop_polls == 0 {
+                        self.stopping = false;
+                        if let Some(b) = self.hung_backup.take() {
+                            self.backups.push(b);
+                        }
+                        self.vzdump_hangs = false;
+                        self.vzdump_result = Some((VZ_STOP_STATUS_AFTER, VZ_STOP_LOG));
+                    }
+                    return Ok(fixture(VZ_STOP_STATUS_RUNNING));
+                }
                 Ok(if self.vzdump_hangs {
                     fixture(VZ_STOP_STATUS_RUNNING)
                 } else {
@@ -281,8 +334,14 @@ impl State {
                         arg("storage"),
                         self.clock
                     ));
-                    e["notes"] = json!(arg("notes-template").replace("{{guestname}}", "web"));
-                    if !protected {
+                    // VZDump/LXC.pm: the hostname, or CT<vmid>.
+                    let name = self
+                        .guests
+                        .get(&vmid)
+                        .and_then(|g| g.conf.get("hostname")?.as_str().map(str::to_string))
+                        .unwrap_or_else(|| format!("CT{vmid}"));
+                    e["notes"] = json!(arg("notes-template").replace("{{guestname}}", &name));
+                    if !protected || self.vzdump_unprotected {
                         e.as_object_mut().unwrap().remove("protected");
                     }
                     if self.vzdump_hangs {

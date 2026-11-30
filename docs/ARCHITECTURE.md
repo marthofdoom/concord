@@ -439,7 +439,11 @@ guest's latest restore point, and so a guest already at its retention limit can
 still be backed up without pruning anything. Concord keeps one such protection
 per guest: once the next update's backup is found, the previous one is
 unprotected and falls back under retention. Concord unprotects only backups its
-own record says it protected, never one the owner protected; and it refuses,
+own record says it protected, and only while the storage still lists it as
+recorded (time, size, and notes naming the guest), never one the owner
+protected. Where its own protection fills the cap, it unprotects that one just
+before the new backup and protects it again if no new backup comes of the run;
+and it refuses,
 naming them, when the owner's protections alone fill the storage's cap on
 protected backups per guest. An operator who would rather
 rely on their own schedule can let a backup newer than a given age stand in for

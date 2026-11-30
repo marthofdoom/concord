@@ -93,6 +93,9 @@ pub struct Faults {
     pub edit_env_before_swap: bool,
     /// Stop dead at this point of the bind copy or restore.
     pub crash_bind: Option<BindPoint>,
+    /// Stop dead just before vzdump is sent, after any room was made under
+    /// the protected-backup cap.
+    pub crash_before_backup: bool,
 }
 
 /// Where the update reports what it is doing while a step takes long.
@@ -784,7 +787,8 @@ pub async fn preflight(
                 }
             }
         }
-        backup_plan = backup::plan(&p, o, &list, &mut why, &mut notes).await;
+        let guest = backup::guest_name(&cfg, o.vmid);
+        backup_plan = backup::plan(&p, o, &list, &guest, &mut why, &mut notes).await;
     }
 
     let mut new: Option<Resolved> = None;

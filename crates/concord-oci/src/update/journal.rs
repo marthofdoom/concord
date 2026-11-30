@@ -317,6 +317,23 @@ pub struct ProtectedBackup {
     /// The reference the update that took it followed.
     pub reference: String,
     pub since: u64,
+    /// What the storage listed for the backup when it went on the list.
+    /// Before anything is unprotected the listing must still match, so a
+    /// name PVE reused, notes edited to keep the backup, or another guest
+    /// given the same VMID is left protected. Lists from before 0.3 lack
+    /// it, and are checked against `since` and the notes alone.
+    #[serde(default)]
+    pub stamp: Option<BackupStamp>,
+}
+
+/// A backup as its storage listed it: `ctime` and `size` from the content
+/// listing, and the notes PVE rendered from the update's template (which
+/// name the guest and the reference).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupStamp {
+    pub ctime: Option<u64>,
+    pub size: Option<u64>,
+    pub notes: String,
 }
 
 pub fn protected_path(dir: &Path, node: &str, vmid: u32) -> PathBuf {

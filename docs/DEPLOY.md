@@ -331,7 +331,13 @@ interruption, `oci recover` finishes or undoes the update.
   previous one (`protected=0` on that volume), and the retention applies to it
   again. Concord keeps the list of the backups it protected in the journal
   directory (`protected-NODE-VMID.json`) and unprotects only those. A backup you
-  protected yourself is never touched. To release Concord's protection by hand:
+  protected yourself is never touched. The list also records each backup's
+  creation time, size and notes (which name the guest); if the storage no
+  longer lists the same, because you edited the notes, the guest was renamed,
+  or the VMID now belongs to another guest, the backup stays protected and the
+  output says so. A backup on such a list for another node, which this storage
+  also lists (a moved guest on shared storage), is only reported. To release
+  Concord's protection by hand:
   `pvesh set /nodes/NODE/storage/STORAGE/content/VOLID --protected 0`.
 - **The protected cap.** PVE allows at most `max-protected-backups` protected
   backups per guest on a storage. If the storage does not set it, the limit is 5
@@ -341,7 +347,11 @@ interruption, `oci recover` finishes or undoes the update.
   `max-protected-backups` (`pvesm set STORAGE --max-protected-backups N`), or
   name another backup storage. If Concord's own protected backup is what fills
   it, that backup is unprotected just before the new one is taken, and the dry
-  run says so.
+  run says so. If the new backup then fails, times out without an archive, or
+  the run is interrupted, undo (or `oci recover`) protects the earlier one
+  again and puts it back on the list. If that cannot be done (for example you
+  protected another backup meanwhile, so the cap is full), the journal is
+  kept and recover says which backup to protect by hand.
 - **The backup is yours.** Rollback, recover and commit never delete it. It is
   journaled and shown by `oci update`, `oci rollback` and `oci commit`. It is
   kept even when the update is undone. If an update is interrupted while its
