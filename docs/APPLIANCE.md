@@ -61,8 +61,8 @@ The appliance is that third vote.
   stay on full hosts. It keeps only what its vote needs: membership, terms and
   its own guests' expected state.
 - **Running with no third vote is a required mode, not a degraded one.** Every
-  estate without an appliance, and every estate whose appliance is down, runs on
-  the two-host rules in ARCHITECTURE: self-fencing on a deadline, no voting. That
+  two-host estate without an appliance, or whose appliance is down, runs on the
+  two-host rules in ARCHITECTURE: self-fencing on a deadline, no voting. That
   mode is complete on its own, is tested on its own, and is shown in the GUI as
   the mode in use, not as a fault. No feature may require the appliance.
 - The appliance can be flagged unreliable like any member. An unreliable member
@@ -75,17 +75,13 @@ than the fence deadline, whatever the vote says.
 ## Guests
 
 - **LXC** through the standard LXC tools. Unprivileged by default.
-- **VMs** through QEMU: with KVM when the board's firmware starts the kernel
-  with virtualization available, and otherwise emulated.
-- **Guests of another CPU architecture run emulated**: a container through
-  user-mode emulation of its binaries, a VM through full system emulation. A
-  critical service can therefore move onto the appliance as it is, disk
-  included, and be rebuilt for the native architecture later or never.
-- Emulation is a supported mode, not a fallback that is hidden. Every guest
-  shows how it runs (native, KVM, emulated), and the cost is measured on the
-  board and shown with it, so the operator can see what a rebuild would gain.
-  Where even emulation is impossible for a guest, the answer is `NotSupported`
-  with the reason.
+- **VMs** through QEMU with KVM when the board's firmware starts the kernel with
+  virtualization available. Where it does not, VMs are not offered:
+  `NotSupported` with that reason, not slow emulation pretending to be support.
+- Guests must match the appliance's CPU architecture. A guest image built for
+  another architecture is refused at creation; moving a critical service onto
+  the appliance therefore usually means rebuilding it for that architecture, and
+  carrying over its configuration and data, not its disk.
 - Hardware is passed to a guest explicitly (a USB device, a block device, a
   dataset path), and that passthrough is what marks the guest as critical.
 - Concord's normal features apply where they make sense: inventory, expected
