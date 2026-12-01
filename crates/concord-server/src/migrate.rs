@@ -1,0 +1,257 @@
+//! `GET /api/v1/guests/{host}/{vmid}/migrate/preflight?target=H`: whether a
+//! guest could be moved to another host, how, and what stops it (CON-11).
+//!
+//! Read-only, so admins and read-only users may both run it. Nothing is kept:
+//! the answer is built from live reads each time, because a stored one would
+//! be stale by the time anyone acted on it.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use concord_config::{migrate_env_var, Config, ConfigError, Secrets};
+use concord_core::agent::{HostFacts, PathCheck};
+use concord_inventory::{EstateSnapshot, InventoryHandle};
+use concord_migrate::{AgentFault, Endpoint, HostAgent, Request};
+use concord_oci::update::HttpAgent;
+use concord_placement::{Rule, Source};
+use concord_pve::{ApiToken, HttpPveClient, PveApi};
+use concord_store::Store;
+use serde::Deserialize;
+
+use crate::{error, placement};
+
+/// Per PVE read. Longer than the inventory's: a permission or content listing
+/// can wait on the host's own storage.
+const PVE_TIMEOUT: Duration = Duration::from_secs(15);
+const AGENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a preflight needs of one host; the node name comes from the inventory
+/// at request time.
+pub struct MigHost {
+    pub name: String,
+    /// The inventory's read-only token.
+    pub api: Arc<dyn PveApi>,
+    /// The migration token, or why there is none.
+    pub migrate: Result<Arc<dyn PveApi>, String>,
+    pub agent: Option<Arc<dyn HostAgent>>,
+    pub api_ip: Option<IpAddr>,
+}
+
+/// The agent as a preflight asks it: only the two read-only routes.
+struct HttpHostAgent(HttpAgent);
+
+#[async_trait]
+impl HostAgent for HttpHostAgent {
+    async fn host_report(&self) -> Result<HostFacts, String> {
+        self.0.host_report().await.map_err(|e| e.to_string())
+    }
+
+    async fn path_check(&self, vmid: u32, index: u16) -> Result<PathCheck, AgentFault> {
+        self.0
+            .path_check(vmid, index)
+            .await
+            .map_err(|e| match e.status {
+                Some(422) => AgentFault::NotUsable(e.message),
+                Some(404) => AgentFault::Unknown(e.message),
+                _ => AgentFault::Failed(e.message),
+            })
+    }
+}
+
+/// Every configured host's clients. A host with no migration token (or no
+/// secret for it) still takes part: its privilege check fails with the reason.
+pub fn hosts(config: &Config, secrets: &Secrets) -> Result<Vec<MigHost>, ConfigError> {
+    let mut out = Vec::new();
+    for h in &config.hosts {
+        let client_err = |source| ConfigError::Client {
+            host: h.name.clone(),
+            source,
+        };
+        let client = |token_id: &str, secret: &concord_pve::Secret| {
+            let (user, id) = ApiToken::parse_full_id(token_id).map_err(client_err)?;
+            let token = ApiToken::new(user, id, secret.clone());
+            HttpPveClient::new(h.api_url.clone(), token, h.fingerprint, PVE_TIMEOUT)
+                .map(|c| Arc::new(c) as Arc<dyn PveApi>)
+                .map_err(client_err)
+        };
+        let read = secrets
+            .get(&h.name)
+            .ok_or_else(|| ConfigError::MissingSecret {
+                host: h.name.clone(),
+                env: concord_config::token_env_var(&h.name),
+            })?;
+        let api = client(&h.token_id, read)?;
+        let migrate = match (&h.migrate, secrets.migrate(&h.name)) {
+            (Some(m), Some(s)) => Ok(client(&m.token_id, s)?),
+            (Some(_), None) => Err(format!(
+                "no migration token secret for host {0}: add \"{0}/migrate\" to the secrets file or set {1}",
+                h.name,
+                migrate_env_var(&h.name)
+            )),
+            (None, _) => Err(format!(
+                "no migration token is configured for host {}: add a [hosts.migrate] section (docs/DEPLOY.md)",
+                h.name
+            )),
+        };
+        // The agent is the one OCI updates use; a host without updates has none.
+        let agent = match &h.updates {
+            Some(u) => match (&u.agent_url, &u.agent_fingerprint, secrets.agent(&h.name)) {
+                (Some(url), Some(fp), Some(t)) => {
+                    HttpAgent::new(url.as_str(), *fp, t.expose().to_string(), AGENT_TIMEOUT)
+                        .ok()
+                        .map(|a| Arc::new(HttpHostAgent(a)) as Arc<dyn HostAgent>)
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let api_ip = match h.api_url.host() {
+            Some(url::Host::Ipv4(a)) => Some(IpAddr::V4(a)),
+            Some(url::Host::Ipv6(a)) => Some(IpAddr::V6(a)),
+            _ => None,
+        };
+        out.push(MigHost {
+            name: h.name.clone(),
+            api,
+            migrate,
+            agent,
+            api_ip,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+pub struct MigrateState {
+    pub store: Arc<Store>,
+    pub inventory: InventoryHandle,
+    pub hosts: Arc<Vec<MigHost>>,
+}
+
+pub fn routes(state: MigrateState) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/guests/{host}/{vmid}/migrate/preflight",
+            get(preflight),
+        )
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct TargetQuery {
+    target: Option<String>,
+}
+
+fn endpoint(
+    snap: &EstateSnapshot,
+    hosts: &[MigHost],
+    name: &str,
+) -> Result<Endpoint, Box<Response>> {
+    let h = snap.hosts.iter().find(|h| h.name == name).ok_or_else(|| {
+        Box::new(error(
+            StatusCode::NOT_FOUND,
+            format!("no such host: {name}"),
+        ))
+    })?;
+    let node = h.node.clone().ok_or_else(|| {
+        Box::new(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("host {name} has not answered yet, so its node name is not known"),
+        ))
+    })?;
+    let m = hosts.iter().find(|m| m.name == name).ok_or_else(|| {
+        Box::new(error(
+            StatusCode::NOT_FOUND,
+            format!("no such host: {name}"),
+        ))
+    })?;
+    Ok(Endpoint {
+        host: name.to_string(),
+        node,
+        api: m.api.clone(),
+        migrate: m.migrate.clone(),
+        agent: m.agent.clone(),
+        api_ip: m.api_ip,
+    })
+}
+
+async fn preflight(
+    State(s): State<MigrateState>,
+    Path((host, vmid)): Path<(String, String)>,
+    Query(q): Query<TargetQuery>,
+) -> Response {
+    let Some(vmid) = vmid.parse::<u32>().ok().filter(|v| *v > 0) else {
+        return error(StatusCode::BAD_REQUEST, "the VMID must be a number");
+    };
+    let Some(target) = q.target.filter(|t| !t.is_empty()) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "name the target host: ?target=HOST",
+        );
+    };
+    let Some(snap) = s.inventory.current() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inventory has not completed its first cycle",
+        );
+    };
+    let Some(guest) = snap
+        .hosts
+        .iter()
+        .find(|h| h.name == host)
+        .and_then(|h| h.guests.iter().find(|g| g.vmid == vmid))
+    else {
+        return error(StatusCode::NOT_FOUND, "no such guest");
+    };
+    let (source, target) = match (
+        endpoint(&snap, &s.hosts, &host),
+        endpoint(&snap, &s.hosts, &target),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(r), _) | (_, Err(r)) => return *r,
+    };
+    let rules = match s.store.placement_rules_versioned(&host, vmid) {
+        Ok((r, _)) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "migrate preflight: placement rules unreadable");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the placement rules could not be read",
+            );
+        }
+    };
+    let user_rules: Vec<Rule> = rules
+        .into_iter()
+        .filter(|r| r.source == Source::User)
+        .collect();
+    let groups: Vec<String> = user_rules.iter().filter_map(|r| r.group.clone()).collect();
+    let occupancy = match placement::occupancy(&s.store, (&host, vmid), &groups) {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::error!(error = %e, "migrate preflight: anti-affinity members unreadable");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the placement rules could not be read",
+            );
+        }
+    };
+    let report = concord_migrate::preflight(&Request {
+        source: &source,
+        target: &target,
+        guest,
+        user_rules: &user_rules,
+        occupancy: &occupancy,
+        // The unreliable-host flag does not exist yet (design section 3);
+        // this is where its reason for the target goes.
+        target_flag: None,
+    })
+    .await;
+    Json(report).into_response()
+}

@@ -11,6 +11,7 @@ use clap::Parser;
 use concord_config::{Config, Secrets};
 use concord_inventory::{InventoryConfig, Poller};
 use concord_server::cli::{self, Cli};
+use concord_server::migrate::{self, MigrateState};
 use concord_server::oci::{self, EnrolSetup, Oci, OciHost, Settings};
 use concord_server::placement;
 use concord_server::pressure;
@@ -58,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(%host, reason = %why, "OCI updates are off on this host");
     }
     let sampler_hosts = pressure::hosts(&config, &secrets, &hosts);
+    let migrate_hosts = std::sync::Arc::new(migrate::hosts(&config, &secrets)?);
     drop(secrets);
 
     let addr = config.listen;
@@ -97,6 +99,11 @@ async fn main() -> anyhow::Result<()> {
     let pins = placement::PlacementState {
         store: store.clone(),
         inventory: inventory.clone(),
+    };
+    let moves = MigrateState {
+        store: store.clone(),
+        inventory: inventory.clone(),
+        hosts: migrate_hosts,
     };
     let _pin_sync = placement::spawn_sync(store.clone(), inventory.clone());
     // The pressure history is its own file and must never keep OCI updates
@@ -140,7 +147,8 @@ async fn main() -> anyhow::Result<()> {
             auth,
             oci::routes(oci.clone())
                 .merge(placement::routes(pins))
-                .merge(pressure_routes),
+                .merge(pressure_routes)
+                .merge(migrate::routes(moves)),
             oci::public_routes(oci),
         ),
         addr,

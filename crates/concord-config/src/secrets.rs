@@ -18,6 +18,7 @@ pub struct Secrets {
     hosts: BTreeMap<String, Secret>,
     update: BTreeMap<String, Secret>,
     agent: BTreeMap<String, AgentToken>,
+    migrate: BTreeMap<String, Secret>,
 }
 
 /// A host agent's bearer token. Unlike a PVE token it is sent by another
@@ -51,6 +52,12 @@ pub fn token_env_var(host: &str) -> String {
 /// the key `"<host>/update"`.
 pub fn update_env_var(host: &str) -> String {
     format!("CONCORD_UPDATE_TOKEN_{}", env_name(host))
+}
+
+/// The variable that overrides one host's migration token secret; in the file,
+/// the key `"<host>/migrate"`.
+pub fn migrate_env_var(host: &str) -> String {
+    format!("CONCORD_MIGRATE_TOKEN_{}", env_name(host))
 }
 
 /// The variable that overrides one host's agent token; in the file, the key
@@ -102,6 +109,7 @@ impl Secrets {
             hosts: BTreeMap::new(),
             update: BTreeMap::new(),
             agent: BTreeMap::new(),
+            migrate: BTreeMap::new(),
         };
         for h in &cfg.hosts {
             let from_env = lookup(env, &token_env_var(&h.name))?.map(Secret::new);
@@ -111,6 +119,15 @@ impl Secrets {
             out.hosts.insert(h.name.clone(), secret);
             // Missing ones are not an error here: updates are then off on
             // that host, and say why, while the rest of Concord runs.
+            // Also optional: without it the migration preflight says so.
+            if h.migrate.is_some() {
+                let migrate = lookup(env, &migrate_env_var(&h.name))?
+                    .map(Secret::new)
+                    .or_else(|| raw.remove(&format!("{}/migrate", h.name)).map(take));
+                if let Some(s) = migrate {
+                    out.migrate.insert(h.name.clone(), s);
+                }
+            }
             if h.updates.is_some() {
                 let keyed = |kind: &str| format!("{}/{kind}", h.name);
                 let update = lookup(env, &update_env_var(&h.name))?
@@ -138,6 +155,11 @@ impl Secrets {
     /// The update token's secret of a host with updates configured.
     pub fn update(&self, host: &str) -> Option<&Secret> {
         self.update.get(host)
+    }
+
+    /// The migration token's secret of a host with `[hosts.migrate]`.
+    pub fn migrate(&self, host: &str) -> Option<&Secret> {
+        self.migrate.get(host)
     }
 
     /// The host agent's token of a host with updates configured.

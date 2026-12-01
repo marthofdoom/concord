@@ -117,7 +117,7 @@ const UNRECOGNISED: &str = "(unrecognised)";
 
 /// Splits a `/config` body into what may be shown and the names of what was
 /// left out, sorted.
-pub(crate) fn filter(raw: Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
+pub fn filter(raw: Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
     let mut omitted = Vec::new();
     let mut kept = Map::new();
     for (k, v) in raw {
@@ -142,7 +142,7 @@ pub(crate) fn filter(raw: Map<String, Value>) -> (Map<String, Value>, Vec<String
 /// `[key, value]` pairs in PVE's GET). Only names come out, and only ones
 /// shaped like LXC's own, so neither a value nor a stray string reaches the
 /// snapshot.
-pub(crate) fn lxc_keys(raw: &Map<String, Value>) -> Vec<String> {
+pub fn lxc_keys(raw: &Map<String, Value>) -> Vec<String> {
     let mut keys: Vec<String> = raw
         .get("lxc")
         .and_then(Value::as_array)

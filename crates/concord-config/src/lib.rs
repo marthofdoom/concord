@@ -23,10 +23,11 @@ use std::time::Duration;
 use concord_pve::{ApiToken, HttpPveClient, PveApi, PveError, RootLogin};
 
 pub use budget::Budget;
-pub use config::{Config, HostConfig, HostUpdates};
+pub use config::{Config, HostConfig, HostMigrate, HostUpdates};
 pub use private::{lock_beside, read_private, unsafe_for_root, write_private, DirLock};
 pub use secrets::{
-    agent_env_var, token_env_var, update_env_var, AgentToken, Secrets, SECRETS_FILE_ENV,
+    agent_env_var, migrate_env_var, token_env_var, update_env_var, AgentToken, Secrets,
+    SECRETS_FILE_ENV,
 };
 
 #[derive(Debug, thiserror::Error)]

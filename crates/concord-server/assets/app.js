@@ -9,6 +9,7 @@ import {
 } from "/ui/logic.js";
 import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 import { DEFAULT_WINDOW, pressureCard, pressureOutcome } from "/ui/pressure.js";
+import { createMovePanel } from "/ui/migrate.js";
 
 const REFRESH_MS = 5000;
 const root = document.getElementById("app");
@@ -617,6 +618,11 @@ function guestView(host, vmid) {
     user: () => S.user,
     hosts: () => (S.estate ? S.estate.hosts.map((x) => x.name) : []),
   });
+  // Only asks when the operator does; a preflight is dozens of reads of two hosts.
+  const move = createMovePanel({
+    h, replace, api, json, host, vmid,
+    hosts: () => (S.estate ? S.estate.hosts.map((x) => x.name) : []),
+  });
   return { title: "Guest " + vmid, el: h("div", {}, h("p", { class: "crumb" }, link("#/guests", "Guests"), " / ", link("#/hosts/" + encodeURIComponent(host), host), " / " + vmid), box), update() {
     const d = S.guest && S.guest.key === key ? S.guest : null;
     const fromEstate = S.estate && (S.estate.hosts.find((x) => x.name === host) || { guests: [] }).guests.find((g) => String(g.vmid) === vmid);
@@ -626,6 +632,7 @@ function guestView(host, vmid) {
       return;
     }
     placement.update();
+    move.repaint();
     const t = now();
     const hostObj = S.estate && S.estate.hosts.find((x) => x.name === host);
     const memPct = pct(g.mem, g.maxmem);
@@ -646,6 +653,7 @@ function guestView(host, vmid) {
           ["Memory limit", g.maxmem !== null && g.maxmem !== undefined ? fmtBytes(g.maxmem) : "n/a"],
           ["Memory use", memPct === null ? "n/a" : [h("meter", { min: 0, max: 100, value: memPct, "aria-label": "Memory use" }), " " + memPct + "%"]]]))),
       placement.el,
+      move.el,
       h("section", { class: "card" }, h("h2", { text: "Configuration" }),
         g.config ? h("dl", { class: "kv cfg" }, cfg.flatMap((k) => [h("dt", { class: "mono", text: k }), h("dd", { class: "mono", text: cfgValue(g.config[k]) })]))
           : g.config_restricted ? h("p", { class: "muted", text: "Configuration hidden: Proxmox refuses it to read-only tokens when the container sets environment variables." })

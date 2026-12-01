@@ -85,6 +85,22 @@ pub struct HostConfig {
     /// OCI updates on this host; without it they are off here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updates: Option<HostUpdates>,
+    /// Migration preflight and (later) moves from and to this host; without
+    /// it the preflight reports the missing token as a failed check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrate: Option<HostMigrate>,
+}
+
+/// What a host needs to be the source or the target of a migration: a
+/// token of its own, kept apart from the read-only inventory token because
+/// it holds write privileges. Its secret is in the secrets file under
+/// `"<host>/migrate"` (or `CONCORD_MIGRATE_TOKEN_<HOST>`). Concord does not
+/// create it; `docs/DEPLOY.md` lists the privileges it needs.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct HostMigrate {
+    /// `USER@REALM!TOKENID`.
+    pub token_id: String,
 }
 
 /// What OCI updates on one host need, as `deploy.sh --enroll` sets it up. The
@@ -157,6 +173,13 @@ struct RawHost {
     fingerprint: Option<String>,
     token_id: Option<String>,
     updates: Option<RawUpdates>,
+    migrate: Option<RawMigrate>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMigrate {
+    token_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -444,12 +467,22 @@ fn check_host(at: &str, raw: RawHost) -> Result<HostConfig, ConfigError> {
         None => None,
     };
 
+    let migrate = match raw.migrate {
+        Some(m) => {
+            let token_id = need(m.token_id, "migrate.token_id")?;
+            ApiToken::parse_full_id(&token_id).map_err(|e| from_pve("migrate.token_id", e))?;
+            Some(HostMigrate { token_id })
+        }
+        None => None,
+    };
+
     Ok(HostConfig {
         name,
         api_url,
         fingerprint,
         token_id,
         updates,
+        migrate,
     })
 }
 

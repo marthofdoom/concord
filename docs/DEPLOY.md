@@ -895,6 +895,158 @@ and keeps the rules; so does a VM created with the same `meta: ctime`.
 Removing a VM's `meta` sends its rules to `concordctl pin orphans`, where they
 can be reviewed and re-applied.
 
+## Checking whether a guest can move
+
+`concordctl migrate check --guest HOST/VMID --target HOST2 [--json]` (and the
+**Move…** section of the guest page, and
+`GET /api/v1/guests/HOST/VMID/migrate/preflight?target=HOST2`) says whether
+Proxmox's remote migration could move a guest from one standalone host to
+another, how it would run, and, for each thing that stops it, why and what
+fixes it. It only reads: nothing on either host changes and nothing is stored.
+Admins and read-only users may both run it. The command exits non-zero when
+the move cannot run.
+
+It checks, for every volume (including `unusedN`, `efidisk0`, `tpmstate0` and
+cloud-init) a target storage with the right content type and 10% more free
+space than the volumes' provisioned size (thin pools count what a disk may
+grow to, not what it uses); that a disk on shared storage lands on a local
+storage of the target (Proxmox copies those too); that every bridge exists on
+the target and whether its VLAN, MTU and firewall setting differ; `cpu: host`
+against the target's CPU (a difference means an offline move); the target's
+QEMU against the machine version the VM runs; bind mounts and local hardware;
+free memory on the target (a headroom test only: the full capacity model
+belongs to balancing); the PVE version floor (9.2) and refusal across major
+versions; the migration tokens' privileges; the guest's lock, HA, replication,
+snapshots and VMID on the target; and your pins. A running container can only
+move in restart mode, since Proxmox has no live container migration. The plan
+shows the storage and bridge maps as Proxmox's parameters, the address the
+stream would use, and the mode.
+
+Limits to know:
+
+- **A container with a bind or device mount point cannot move yet.** Proxmox's
+  source side refuses one that is not `shared=1`, and its target applies the
+  incoming config as the migration token, which Proxmox lets only `root@pam`
+  give a bind or device mount point, `shared=1` or not. Concord's answer is its
+  root agent: it detaches the binds before the move and re-attaches them on the
+  target (a local bind from its replica; a bind on shared storage re-bound to
+  the same folder through the target's mount of the same share). That path is
+  not built yet, so preflight fails the guest with `bind:mpN` until it is, and
+  the fix is to leave the bind as it is.
+- **Keys only `root@pam` may set stop a move for good**: on a VM `args`,
+  `hookscript`, `affinity`, `hugepages`, a PCI or USB device that is not a
+  resource mapping and a real serial device; on a container `devN`, a
+  `hookscript`, and feature flags other than `nesting` on an unprivileged one.
+  Preflight fails each with its key named. A config key that Concord's own
+  allowlist does not know yet is failed as `config:(unrecognised)` on a VM,
+  because PVE makes every key outside its known groups root-only and Concord
+  cannot tell which group the key is in: update Concord so its allowlist
+  knows the key (its name is withheld from the report), or compare the
+  guest's config with the PVE 9.2 schema.
+- A **live** move of a `cpu: host` VM needs both hosts' agents (their CPU flags
+  must match, not only the model), and the target's QEMU machine list must be
+  readable; without them the plan is an offline move, and says why.
+- Which target storages share one pool is read from the target's storage
+  config (ZFS pool, LVM volume group and thin pool, NFS/CIFS server and export,
+  RBD pool, a directory's path); a directory has no field naming what is under it, so it
+  is merged with another storage that has no named backing store when their
+  free space agrees (to 16 MiB), whatever their totals say. That is how
+  `local` (a directory on a dataset of `rpool`) and `local-zfs` on a default
+  ZFS install are one pool. Two different disks with the same free space are
+  counted as one pool too, which errs towards refusing. The unsafe case runs
+  the other way: a ZFS `quota`, `refquota` or `reservation` on one dataset
+  makes its free figure differ from its siblings on the same zpool (for
+  example `local` on `rpool/ROOT/pve-1` next to `local-zfs` on a quota'd
+  `rpool/data`), so the pool is counted twice and the preflight can pass a move
+  that runs out of space part way (the copy then fails on the target and the
+  source keeps the guest). PVE's installer sets no such quotas. Mapping a
+  directory to its dataset and zpool needs the host agent, and a pool lookup
+  through the agent is the follow-up.
+- It stores nothing: there is no audit table of past checks. The move engine
+  (CON-12) will record what it does, and **must take the guest's lease**
+  (CON-16 does not exist yet, so the preflight cannot check for one; when it
+  lands, an in-flight Concord OCI job on the guest will count as busy).
+- **Tags.** For a tagged guest whose target token lacks `Sys.Modify` on `/`,
+  the target's `GET /cluster/options` (`Sys.Audit` on `/`) is read: a tag in
+  `registered-tags` fails; `user-allow` absent or `free` passes; `list` passes
+  only if every tag is in `user-allow-list`; `existing` is decided by the
+  `allowed-tags` list in the same answer (PVE's own set for that token: the
+  allow list plus the tags of the guests it can see) and warns only when the
+  answer has none; `none` fails; an unreadable answer warns. `cicustom`
+  snippets are not carried by the move, and the guest's next start on the
+  target reads each file. The check needs, for each snippet, its storage on the
+  target with `snippets` content and `Datastore.AllocateSpace` or
+  `Datastore.Allocate` for the migration token on it. Whether the file itself is
+  there cannot be proven with the documented roles: Proxmox answers a snippet
+  listing (`GET /nodes/{node}/storage/{id}/content`, `content=snippets`) with
+  the snippets removed unless the caller holds `Datastore.Allocate` on the
+  storage, and that privilege also lets a token delete volumes, so the role does
+  not get it. The check reads the listing with the inventory token, passes when
+  every file is listed, and otherwise warns, naming the files, that they could
+  not be checked: make sure they exist on the target, in the same storage under
+  the same names, before the guest's next start. The guest's `cicustom` value is read with the
+  inventory token (`VM.Audit` on `/`), because the documented migration role
+  has no `VM.Audit` on the guest; the migration token is only the fallback.
+
+### The migration token
+
+Moving a guest, and checking that it can be moved, use a token of its own on
+each host, apart from the read-only inventory token because it holds write
+privileges. **Concord does not create it**; host setup for it will follow the
+`--enroll` pattern in a later release. Until then create it by hand, on each
+host that may be a source or a target, with a role holding the privileges
+below. Proxmox applies the incoming config on the target as the token, so the
+set is the one that *setting each of the guest's config keys by hand* needs;
+the preflight derives it from the guest's own keys and names what is missing
+and where. (The set below is read from the PVE source and the live checks
+only prove it fails as described; it has not yet been exercised by an actual
+move, which belongs to CON-12 on the nest.)
+
+| Privilege | ACL path | Used for (Proxmox's own code, pve-manager 9.2.21, qemu-server 9.2.11, pve-container 6.1.14) |
+|---|---|---|
+| `VM.Migrate` | `/vms/{vmid}` | the source: starting `remote_migrate` (`API2/Qemu.pm` 5709, `API2/LXC.pm` 1320) |
+| `Sys.Audit` | `/` | the target: the source calls its `GET /cluster/status` with the token before anything starts (`API2/Qemu.pm` 5875, `API2/LXC.pm` 1459; guarded at `API2/Cluster.pm` 871-873) |
+| `Sys.Incoming` | `/` | the target: accepting an incoming migration (`mtunnel`, `API2/Qemu.pm` 6679, `API2/LXC.pm` 3086) |
+| `VM.Allocate` | `/vms/{vmid}` | the target: creating the guest (`mtunnel`) |
+| `Datastore.AllocateSpace` | `/storage/{id}` | the target: each storage disks land on (`$check_storage_access_migrate`, `API2/Qemu.pm` 334-344); the `vmstatestorage` storage (`$check_storage_access`, `API2/Qemu.pm` 274-278) |
+| `Datastore.AllocateSpace` or `Datastore.Allocate` | `/storage/{id}` | the target: each storage a `cicustom` snippet is on (`check_volume_access` for `snippets`, `Storage.pm` 619-656; `API2/Qemu.pm` 280-287) |
+| `SDN.Use` | `/sdn/zones/{zone}/{bridge}/{tag}` for a tagged NIC, one path per `trunks=` VLAN, `/sdn/zones/{zone}/{bridge}` for an untagged one | the target, for every NIC, **enforced**: the `config` step runs `check_bridge_access` (`API2/Qemu.pm` 2226 via `$update_vm_api`, `PVE/LXC.pm` 1707) and `PVE::GuestHelpers::check_vnet_access` (`GuestHelpers.pm` 397-421). `{zone}` is the vnet's zone, or `localnetwork` for a plain bridge. The bridge is the target's, after the bridge map. |
+| `VM.Config.CPU` | `/vms/{vmid}` | `cores`, `cpu`, `sockets`, `numa`, ... (VM: `$cpuoptions`, `API2/Qemu.pm` 798; CT: `cores`, `cpuunits`, `cpulimit`) |
+| `VM.Config.Memory` | `/vms/{vmid}` | `memory`, `balloon`, `shares` (CT: `memory`, `swap`) |
+| `VM.Config.Disk` | `/vms/{vmid}` | a disk, `boot`, `bootdisk`, `virtiofsN`; CT `rootfs`, `mpN`, `unusedN` |
+| `VM.Config.Network` | `/vms/{vmid}` | `netN` (CT also `hostname`, `nameserver`, `searchdomain`) |
+| `VM.Config.Options` | `/vms/{vmid}` | `name`, `onboot`, `ostype`, `startup`, `tags`, `description`, ...; for a CT every key not listed elsewhere |
+| `VM.Config.HWType` | `/vms/{vmid}` | `machine`, `vga`, `scsihw`, `smbios1`, `serialN` as `socket`, mapped `usbN`/`hostpciN`, `rng0`, `audio0` |
+| `VM.Config.Cloudinit`, `VM.Config.CDROM` | `/vms/{vmid}` | a cloud-init drive needs both; a CD drive with no image needs `CDROM`; cloud-init keys (`ciuser`, `sshkeys`, `ipconfigN`, ...) need `Cloudinit`; `nameserver`/`searchdomain` need `Cloudinit` or `Network` |
+| `VM.PowerMgmt` | `/vms/{vmid}` | `freeze` |
+| `Sys.Modify` | `/` | a **privileged** container (`API2/LXC.pm` 3275), or a VM with `startup` (`API2/Qemu.pm` 1033); also lets a tag through whatever the target's tag rules say |
+| `Mapping.Use` | `/mapping/{pci,usb,dir,cpu}/{name}`, `/mapping/hwrng` | a mapped PCI/USB device, a virtiofs directory, a `custom-` CPU model, an RNG fed from `/dev/hwrng` (`rng0: /dev/hwrng` or `source=/dev/hwrng`) |
+
+`VM.Config.*` are in the `PVEVMAdmin` role. The preflight asks only for what
+the guest's keys need, so a plain VM or container needs a subset (most need
+CPU, Memory, Disk, Network and Options); a role with the whole row set is
+always enough. Nothing in this table is a way round the root-only keys above.
+
+Add the token to the
+configuration and its secret to the secrets file:
+
+```toml
+[[hosts]]
+name = "pve1"
+# ...
+[hosts.migrate]
+token_id = "user3@pve!token-3"
+```
+
+```toml
+# secrets file
+"pve1/migrate" = "the token's secret"       # or CONCORD_MIGRATE_TOKEN_PVE1
+```
+
+A host without it is still checked; its token check fails and names this
+section. The target's host agent (for CPU flags) is the
+one `[hosts.updates]` configures; a host without one is checked without it.
+
 ## Removal
 
     pct stop 9100 && pct destroy 9100 --purge
