@@ -4,6 +4,9 @@
 //! allowlist: a key PVE adds later stays out until someone has looked at it.
 //! The names are those of the PVE 9.2 schema (`PVE::QemuServer`,
 //! `PVE::LXC::Config`), plus the few its GET adds (`digest`, `meta`, `parent`).
+//! `vmstate`, `runningmachine`, `runningcpu` and `running-nets-host-mtu` are
+//! schema keys that `json_config_properties` hides, yet PVE writes them into the
+//! main config of a VM suspended to disk, and its GET returns them.
 
 use serde_json::{Map, Value};
 
@@ -54,6 +57,9 @@ const PLAIN: &[&str] = &[
     "protection",
     "reboot",
     "rootfs",
+    "running-nets-host-mtu",
+    "runningcpu",
+    "runningmachine",
     "scsihw",
     "searchdomain",
     "shares",
@@ -72,6 +78,7 @@ const PLAIN: &[&str] = &[
     "vcpus",
     "vga",
     "vmgenid",
+    "vmstate",
     "vmstatestorage",
     "watchdog",
 ];
@@ -240,6 +247,17 @@ mod tests {
             Value::Object(m) => m,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn the_keys_of_a_vm_suspended_to_disk_are_known() {
+        let (kept, omitted) = run(json!({
+            "vmstate": "local:100/vm-100-state-suspend-2026.raw", "lock": "suspended",
+            "runningmachine": "pc-i440fx-9.2+pve1", "runningcpu": "kvm64,+lahf_lm",
+            "running-nets-host-mtu": "net0=1500",
+        }));
+        assert_eq!(kept.len(), 5);
+        assert!(omitted.is_empty(), "{omitted:?}");
     }
 
     #[test]

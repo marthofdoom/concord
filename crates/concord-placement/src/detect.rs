@@ -51,7 +51,10 @@ pub enum Profile {
     /// Concord cannot tell: PVE withholds the config, or the guest carries
     /// settings whose values it cannot see (raw LXC network, hooks and
     /// includes; QEMU `args` and `hookscript`) and which may hide a host
-    /// device. Never moved automatically and never restarted blind: recovery
+    /// device, a config key this Concord version does not know (where a new
+    /// passthrough family would turn up), or a VM suspended to disk (`vmstate`:
+    /// it resumes only from a saved state that may be on this host's storage
+    /// alone). Never moved automatically and never restarted blind: recovery
     /// reads the backup's config first.
     Unknown { reasons: Vec<Tie> },
 }
@@ -249,6 +252,16 @@ pub fn profile(f: &GuestFacts<'_>) -> Profile {
             qemu_cpu_feature_ties(f.omitted, &mut ties);
         }
         opaque(f, &mut unknown);
+        if f.kind == GuestKind::Qemu && cfg.contains_key("vmstate") {
+            // `qm suspend --todisk` leaves `vmstate` in the main config until
+            // the resume. Restarting elsewhere would be a cold boot that
+            // throws the saved memory away, and the state volume may or may
+            // not be on shared storage: Concord cannot tell which.
+            unknown.push(tie(
+                "vmstate",
+                "suspended to disk: it resumes only from its saved state, which may be on storage of this host only",
+            ));
+        }
     } else {
         if f.kind == GuestKind::Lxc {
             // The raw keys are read apart from the config.

@@ -135,6 +135,10 @@ pub const MAX_PROGRESS: usize = 2000;
 /// Longer messages are cut: they come from PVE, registries and the agent.
 const MAX_TEXT: usize = 4000;
 
+/// Seconds a VM's creation time may lie after the moment Concord first saw it
+/// and still be taken as that same VM: PVE's clock and Concord's differ.
+const SKEW: u64 = 120;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("state store {path}: {reason}")]
@@ -724,19 +728,31 @@ impl Store {
     }
 
     /// Notes that the guest at (`host`, `vmid`) was seen at `now`. `ctime` is
-    /// its creation time where PVE shows one (QEMU `meta`); containers have
-    /// none, so those are known by when Concord first saw them. Returns how
-    /// many rules were orphaned.
+    /// its creation time where PVE shows one (QEMU `meta: ctime=`; containers
+    /// have none, so those are known by when Concord first saw them).
+    /// `config_known` says whether PVE showed the config at all: a withheld
+    /// config has no `ctime` either, which proves nothing. Returns how many
+    /// rules were orphaned.
     ///
-    /// A guest that is not the one the rules were made for (its creation time
-    /// differs, or it vanished and came back as a container) leaves them
-    /// orphaned rather than inheriting a pin it never had. The same guest
-    /// coming back (a creation time that matches) takes its rules back.
+    /// A guest that is not the one the rules were made for leaves them
+    /// orphaned rather than inheriting a pin it never had:
+    /// - its creation time differs;
+    /// - the stored identity is a creation time and the config is visible
+    ///   without one (PVE sets `meta` when it creates a VM, and the API cannot
+    ///   remove it, so only a different VM lacks it);
+    /// - the stored identity is "first seen at T" and a creation time later
+    ///   than T shows up (the same guest had its `meta` from the start, so
+    ///   its creation predates T; `SKEW` allows for the clocks of PVE and
+    ///   Concord differing).
+    ///
+    /// The same guest coming back (a creation time that matches) takes its
+    /// rules back.
     pub fn observe_guest(
         &self,
         host: &str,
         vmid: u32,
         ctime: Option<u64>,
+        config_known: bool,
         now: u64,
     ) -> Result<usize, StoreError> {
         let mut conn = self.conn();
@@ -748,19 +764,27 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        let seen_at = row
+            .as_deref()
+            .and_then(|e| e.strip_prefix("seen:"))
+            .and_then(|t| t.parse::<u64>().ok());
         let was_seen = row.as_deref().is_some_and(|e| e.starts_with("seen:"));
         let ident = match (ctime, row.as_deref()) {
             (Some(c), _) => format!("ctime:{c}"),
+            (None, Some(e)) if e.starts_with("ctime:") && config_known => format!("seen:{now}"),
             (None, Some(e)) if !e.is_empty() => e.to_string(),
             (None, _) => format!("seen:{now}"),
         };
+        // `seen:` gaining a creation time: the same guest, unless it was
+        // created after Concord first saw the old one.
+        let rekey = was_seen && ctime.is_none_or(|c| seen_at.is_none_or(|t| c <= t + SKEW));
         let mut orphaned = 0;
         match row.as_deref() {
             Some(e) if e == ident => {}
             // First sight, a rule-less row made by a write, or a guest whose
-            // creation time has become visible: the same guest.
+            // creation time has become visible (see `rekey`): the same guest.
             None | Some("") => {}
-            Some(old) if was_seen => {
+            Some(old) if rekey => {
                 tx.execute(
                     "UPDATE placement_rule SET guest_ident = ?3
                      WHERE host = ?1 AND vmid = ?2 AND guest_ident = ?4",

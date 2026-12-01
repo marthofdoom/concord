@@ -501,16 +501,25 @@ page of the console) and removed only when an admin discards them. A new guest
 that reuses a VMID never inherits them. Only a QEMU guest with a matching
 creation time that comes back takes its rules back; a container that vanished
 and returned is a new guest. A host that is down says nothing about its guests.
-Limits, both of which hand the old guest's rules to its replacement: (1) a
+A QEMU guest whose config is visible and has no `meta` is a different guest
+from one stored under a creation time: PVE writes `meta` when it creates a VM
+(`API2/Qemu.pm`, `new_meta_info_string`) and no API call removes it, so its
+rules are orphaned and the guest is known by when it was first seen. A guest
+first seen without a creation time that later shows one is the same guest
+only if the creation time is not later than the first sight (plus 120 s for
+differing clocks); a later one is a new guest and orphans the rules. A
+withheld config shows no creation time and proves nothing, so it changes no
+identity.
+
+Limits, each of which hands the old guest's rules to its replacement: (1) a
 container deleted and recreated under the same VMID while Concord is not
 observing it, that is between two inventory cycles and for as long as Concord
 is not running (a restart, an upgrade, an outage), is indistinguishable from
-the original; (2) a QEMU guest without `meta: ctime` (made before PVE wrote
-one) is identified like a container, by when it was first seen, so a new VM
-without `meta` that replaces it is taken as the same guest. A QEMU guest that
-has a creation time is not affected. A guest without `meta` already gets the
-container's first-seen identity (`observe_guest`), so there was no code to
-change for it.
+the original, because a container has no creation time; (2) the same holds
+for a QEMU guest identified by when it was first seen (one made before PVE
+wrote `meta`, or restored from a backup that has none); (3) a replacement VM
+that carries the same `meta: ctime` is the same guest as far as Concord can
+tell, which a remote migration preserves on purpose.
 
 **Profile.** A guest is `Floating` (nothing ties it to a host),
 `HardwareTied { reasons }` or `Unknown { reasons }`. The detectors read the guest's config as the
@@ -522,7 +531,9 @@ not evidence the cause is gone). The keys are PVE 9.2's own:
 
 - QEMU: `hostpciN` (host= or mapping=), `usbN` (any but `host=spice`, which
   is a redirection device), `serialN` unless it is `socket`, `parallelN`,
-  `virtiofsN` (a host directory), and a disk (`ideN`, `sataN`, `scsiN`,
+  `virtiofsN` (a host directory), `rngN` whose source is `/dev/hwrng` (the
+  other sources, `/dev/urandom` and `/dev/random`, are not ties), `amd-sev`
+  and `intel-tdx` (a host CPU feature; present means on), and a disk (`ideN`, `sataN`, `scsiN`,
   `virtioN`, `efidisk0`, `tpmstate0`) whose backing volume is an absolute path.
 - LXC: `devN`; `rootfs` or `mpN` whose volume begins with `/` (a host path or
   device, PVE's `classify_mountpoint`) without `shared=1`; raw settings
@@ -545,8 +556,15 @@ fails, so the rule does not flap.
 "floating": PVE withholds the config (the `env` 403, §7, or a first-cycle
 failure), or the guest carries settings whose values are unseen and that may
 hide a host device: raw `lxc.net.*`, `lxc.include` and `lxc.hook.*`, and a
-QEMU `args` or `hookscript` (either kind's `hookscript`). A known hardware tie
-wins over an unknown. `Unknown` is **denied for automatic placement**
+QEMU `args` or `hookscript` (either kind's `hookscript`). A config key that
+this Concord version does not know (the inventory names it only as
+`(unrecognised)`) makes the guest unknown too, because a new passthrough
+family would first show up that way. So does a QEMU guest suspended to disk
+(`qm suspend --todisk`): PVE writes `vmstate` (and `runningmachine`,
+`runningcpu`, `running-nets-host-mtu`) into its config until it resumes, the
+guest can resume only from that saved state, which may sit on this host's
+storage alone, and restarting it elsewhere would be a cold boot that discards
+its memory. A known hardware tie wins over an unknown. `Unknown` is **denied for automatic placement**
 (proposals, balancing, drain: `allowed`, `allowed_with`); it is allowed only by
 an operator-initiated preflight (`allowed_preflight`), and **the preflight must
 first re-read the guest's config with the migration token** (which has the

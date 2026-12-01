@@ -682,7 +682,8 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
 ## Pinning guests to hosts
 
 Concord works out which guests cannot leave their host (a passthrough PCI or
-USB device, a serial or parallel port, a virtiofs share, a disk that is a host
+USB device, a serial or parallel port, a virtiofs share, the host's hardware
+random number generator (`/dev/hwrng`), AMD SEV or Intel TDX, a disk that is a host
 path or the host's CD-ROM drive, a container device or a bind mount that is not marked `shared=1`, raw
 `lxc.mount.*` / `lxc.cgroup2.devices.*` settings) and shows
 each reason; those rules are Concord's and cannot be edited. You add your own
@@ -704,12 +705,23 @@ command prints what the guest has afterwards. A floating guest restarts on
 another host as soon as its host is lost, whatever it prefers; a guest under
 your `hard` pin waits for its host unless you pass `--recovery-override`;
 a hardware-tied guest always waits. A guest whose ties Concord cannot see
-(Proxmox hides its config, or it has raw LXC network or hook settings, or QEMU
-`args`) is shown as unknown and is never moved automatically. HA-managed and
+(Proxmox hides its config, it has raw LXC network or hook settings, QEMU
+`args` or a hookscript, a setting this Concord version does not know, or it is
+a VM suspended to disk, whose saved state may live on its host's storage only)
+is shown as unknown and is never moved automatically. HA-managed and
 replicated guests cannot be migrated but are restored elsewhere like any other.
 A change that someone else made first is refused (`concordctl` retries once on
 the fresh rules). Read-only users can `show`. The same is
 on the guest's page in the web console.
+
+Your rules belong to the guest, not to its VMID. A VM is known by its creation
+time (Proxmox's `meta: ctime`), a container by when Concord first saw it. When
+the guest is gone, or a different one has taken its VMID, the rules move to
+`pin orphans`, apply to nothing, and wait for you to `pin discard` them. The
+limits: a container (or a VM that has no `meta`, such as one restored from an
+old backup) that is deleted and recreated under the same VMID within one
+inventory cycle, or while Concord is not running, is taken for the same guest
+and keeps the rules; so does a VM created with the same `meta: ctime`.
 
 ## Removal
 

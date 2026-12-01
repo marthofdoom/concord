@@ -106,7 +106,9 @@ pub fn sync_all(store: &Store, snap: &EstateSnapshot) -> Result<usize, StoreErro
             }
             // A different guest under a known key must not inherit its
             // predecessor's pins: see `Store::observe_guest`.
-            if store.observe_guest(&h.name, g.vmid, ctime(g), snap.taken_at)? > 0 {
+            if store.observe_guest(&h.name, g.vmid, ctime(g), g.config.is_some(), snap.taken_at)?
+                > 0
+            {
                 changed += 1;
             }
             let (_, rules) = derive(&h.name, g);
@@ -240,7 +242,7 @@ fn occupancy(store: &Store, me: (&str, u32), groups: &[String]) -> Result<Occupa
 
 fn view(store: &Store, snap: &EstateSnapshot, host: &str, g: &Guest) -> Result<View, StoreError> {
     let (p, auto) = derive(host, g);
-    store.observe_guest(host, g.vmid, ctime(g), snap.taken_at)?;
+    store.observe_guest(host, g.vmid, ctime(g), g.config.is_some(), snap.taken_at)?;
     store.sync_auto_placement(host, g.vmid, &auto, snap.taken_at)?;
     let (rules, rules_version) = store.placement_rules_versioned(host, g.vmid)?;
     let groups: Vec<String> = rules.iter().filter_map(|r| r.group.clone()).collect();
@@ -367,7 +369,10 @@ async fn set(
     };
     // The guest is known to the store before its rules are written, so the
     // rules are filed under who it is.
-    if let Err(e) = s.store.observe_guest(&host, vmid, ctime(g), snap.taken_at) {
+    if let Err(e) = s
+        .store
+        .observe_guest(&host, vmid, ctime(g), g.config.is_some(), snap.taken_at)
+    {
         return internal(e);
     }
     match s

@@ -532,7 +532,7 @@ fn anti_membership_is_by_host_and_vmid_with_duplicate_vmids_across_hosts() {
 #[test]
 fn rules_follow_the_guest_when_it_moves() {
     let s = Store::in_memory().unwrap();
-    s.observe_guest("a", 100, Some(5), 1).unwrap();
+    s.observe_guest("a", 100, Some(5), true, 1).unwrap();
     let mut pin = stamped(
         rule(RuleKind::Hard, &["a"], Source::User, "nas"),
         "alice",
@@ -558,7 +558,7 @@ fn rules_follow_the_guest_when_it_moves() {
     assert!(s.placement_version("a", 100).unwrap() > v);
     assert!(s.placement_version("b", 7).unwrap() > 0);
     // The guest turning up at its new place is the same guest: not orphaned.
-    assert_eq!(s.observe_guest("b", 7, Some(5), 2).unwrap(), 0);
+    assert_eq!(s.observe_guest("b", 7, Some(5), true, 2).unwrap(), 0);
     assert_eq!(s.placement_rules("b", 7).unwrap().len(), 2);
     assert!(s.placement_orphans().unwrap().is_empty());
 }
@@ -581,7 +581,7 @@ fn a_move_onto_a_guest_with_rules_of_its_own_is_refused_and_changes_nothing() {
 fn a_new_guest_under_a_known_key_does_not_inherit_the_old_guests_pins() {
     let s = Store::in_memory().unwrap();
     // A container, known by when it was first seen.
-    s.observe_guest("a", 100, None, 10).unwrap();
+    s.observe_guest("a", 100, None, true, 10).unwrap();
     let mut pin = rule(RuleKind::Hard, &["a"], Source::User, "nas");
     pin.recovery_override = true;
     put(&s, "a", 100, &[pin], &event("pin", 1)).unwrap();
@@ -600,7 +600,7 @@ fn a_new_guest_under_a_known_key_does_not_inherit_the_old_guests_pins() {
     assert!(o[0].rules[0].recovery_override);
 
     // Another guest is created as 100: it has no rules and gets none.
-    s.observe_guest("a", 100, None, 40).unwrap();
+    s.observe_guest("a", 100, None, true, 40).unwrap();
     assert!(s.placement_rules("a", 100).unwrap().is_empty());
     assert_eq!(s.placement_orphans().unwrap().len(), 1);
     // Its own rules and the orphans are separate sets.
@@ -612,11 +612,11 @@ fn a_new_guest_under_a_known_key_does_not_inherit_the_old_guests_pins() {
 #[test]
 fn a_replacement_that_appears_before_the_absence_is_seen_is_told_by_its_creation_time() {
     let s = Store::in_memory().unwrap();
-    s.observe_guest("a", 100, Some(111), 10).unwrap();
+    s.observe_guest("a", 100, Some(111), true, 10).unwrap();
     put(&s, "a", 100, &[anti("g")], &event("pin", 1)).unwrap();
-    assert_eq!(s.observe_guest("a", 100, Some(111), 20).unwrap(), 0);
+    assert_eq!(s.observe_guest("a", 100, Some(111), true, 20).unwrap(), 0);
     // Deleted and recreated between two cycles: another creation time.
-    assert_eq!(s.observe_guest("a", 100, Some(222), 30).unwrap(), 1);
+    assert_eq!(s.observe_guest("a", 100, Some(222), true, 30).unwrap(), 1);
     assert!(s.placement_rules("a", 100).unwrap().is_empty());
     assert_eq!(s.placement_orphans().unwrap().len(), 1);
 }
@@ -624,19 +624,81 @@ fn a_replacement_that_appears_before_the_absence_is_seen_is_told_by_its_creation
 #[test]
 fn the_same_guest_coming_back_takes_its_rules_back() {
     let s = Store::in_memory().unwrap();
-    s.observe_guest("a", 100, Some(111), 10).unwrap();
+    s.observe_guest("a", 100, Some(111), true, 10).unwrap();
     put(&s, "a", 100, &[anti("g")], &event("pin", 1)).unwrap();
     s.orphan_absent(&[], &["a".to_string()], 20).unwrap();
     assert_eq!(s.placement_orphans().unwrap().len(), 1);
-    s.observe_guest("a", 100, Some(111), 30).unwrap();
+    s.observe_guest("a", 100, Some(111), true, 30).unwrap();
     assert_eq!(s.placement_rules("a", 100).unwrap().len(), 1);
     assert!(s.placement_orphans().unwrap().is_empty());
 }
 
 #[test]
+fn a_vm_without_meta_replacing_one_with_it_does_not_inherit_its_pins() {
+    let s = Store::in_memory().unwrap();
+    s.observe_guest("a", 100, Some(111), true, 10).unwrap();
+    put(&s, "a", 100, &[anti("g")], &event("pin", 1)).unwrap();
+    // A withheld config shows no creation time, which says nothing.
+    assert_eq!(s.observe_guest("a", 100, None, false, 20).unwrap(), 0);
+    assert_eq!(s.placement_rules("a", 100).unwrap().len(), 1);
+    // A visible config without `meta`: another VM.
+    assert_eq!(s.observe_guest("a", 100, None, true, 30).unwrap(), 1);
+    assert!(s.placement_rules("a", 100).unwrap().is_empty());
+    assert_eq!(s.placement_orphans().unwrap().len(), 1);
+    // Now known by when it was first seen, and stays so across cycles.
+    assert_eq!(s.observe_guest("a", 100, None, true, 40).unwrap(), 0);
+    assert_eq!(s.observe_guest("a", 100, None, false, 50).unwrap(), 0);
+    put(&s, "a", 100, &[anti("h")], &event("pin", 2)).unwrap();
+    assert_eq!(s.observe_guest("a", 100, None, true, 60).unwrap(), 0);
+    assert_eq!(s.placement_rules("a", 100).unwrap().len(), 1);
+}
+
+#[test]
+fn a_guest_first_seen_without_a_creation_time_keeps_its_rules_when_one_shows_up_if_it_predates_the_sight(
+) {
+    let s = Store::in_memory().unwrap();
+    // First seen with the config withheld.
+    s.observe_guest("a", 100, None, false, 1000).unwrap();
+    put(&s, "a", 100, &[anti("g")], &event("pin", 1)).unwrap();
+    // The config turns visible: the creation time is long before (or within
+    // clock skew of) the first sight, so it is the same guest.
+    assert_eq!(s.observe_guest("a", 100, Some(500), true, 1010).unwrap(), 0);
+    assert_eq!(s.placement_rules("a", 100).unwrap().len(), 1);
+    assert!(s.placement_orphans().unwrap().is_empty());
+    assert_eq!(s.observe_guest("a", 100, Some(500), true, 1020).unwrap(), 0);
+
+    s.observe_guest("b", 200, None, false, 1000).unwrap();
+    put(&s, "b", 200, &[anti("g")], &event("pin", 1)).unwrap();
+    assert_eq!(
+        s.observe_guest("b", 200, Some(1100), true, 1010).unwrap(),
+        0
+    );
+    assert_eq!(s.placement_rules("b", 200).unwrap().len(), 1);
+}
+
+#[test]
+fn a_creation_time_after_the_first_sight_is_a_new_guest() {
+    let s = Store::in_memory().unwrap();
+    s.observe_guest("a", 100, None, true, 1000).unwrap();
+    put(&s, "a", 100, &[anti("g")], &event("pin", 1)).unwrap();
+    // Created well after Concord first saw the old guest: not the same one.
+    assert_eq!(
+        s.observe_guest("a", 100, Some(5000), true, 5100).unwrap(),
+        1
+    );
+    assert!(s.placement_rules("a", 100).unwrap().is_empty());
+    assert_eq!(s.placement_orphans().unwrap().len(), 1);
+    // And that guest is now known by its creation time.
+    assert_eq!(
+        s.observe_guest("a", 100, Some(5000), true, 5200).unwrap(),
+        0
+    );
+}
+
+#[test]
 fn a_host_that_did_not_answer_orphans_nothing_and_orphans_can_be_discarded() {
     let s = Store::in_memory().unwrap();
-    s.observe_guest("a", 100, None, 10).unwrap();
+    s.observe_guest("a", 100, None, true, 10).unwrap();
     put(&s, "a", 100, &[anti("g")], &event("pin", 1)).unwrap();
     assert_eq!(s.orphan_absent(&[], &["b".to_string()], 20).unwrap(), 0);
     assert_eq!(s.placement_rules("a", 100).unwrap().len(), 1);
@@ -653,7 +715,7 @@ fn a_host_that_did_not_answer_orphans_nothing_and_orphans_can_be_discarded() {
 #[test]
 fn a_version_never_goes_back_so_a_stale_write_cannot_slip_in_after_an_orphaning() {
     let s = Store::in_memory().unwrap();
-    s.observe_guest("a", 100, None, 10).unwrap();
+    s.observe_guest("a", 100, None, true, 10).unwrap();
     put(&s, "a", 100, &[anti("g")], &event("pin", 1)).unwrap();
     let v = s.placement_version("a", 100).unwrap();
     s.orphan_absent(&[], &["a".to_string()], 20).unwrap();
@@ -687,6 +749,7 @@ fn rules_and_version_are_read_together() {
     while !writer.is_finished() {
         let (r, v) = s.placement_rules_versioned("h1", 7).unwrap();
         assert_eq!(r.len() as u64, v % 2, "version {v}");
+        std::thread::yield_now();
     }
     writer.join().unwrap();
 }

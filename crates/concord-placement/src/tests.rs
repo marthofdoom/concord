@@ -368,6 +368,24 @@ fn an_unrecognised_key_makes_the_guest_unknown() {
 }
 
 #[test]
+fn a_vm_suspended_to_disk_is_unknown_with_its_own_reason() {
+    let c = json!({"memory": "1024", "vmstate": "local:100/vm-100-state-suspend-1.raw",
+        "runningmachine": "pc-i440fx-9.2+pve1", "lock": "suspended"});
+    let p = prof(GuestKind::Qemu, c.clone());
+    assert!(p.is_unknown());
+    assert_eq!(keys(&p), ["vmstate"]);
+    match p {
+        Profile::Unknown { reasons } => assert!(reasons[0].reason.contains("suspended to disk")),
+        _ => unreachable!(),
+    }
+    // Not a container setting, and a hardware tie still outranks it.
+    assert_eq!(prof(GuestKind::Lxc, c.clone()), Profile::Floating);
+    let mut tied = c;
+    tied["hostpci0"] = json!("0000:01:00.0");
+    assert_eq!(keys(&prof(GuestKind::Qemu, tied)), ["hostpci0"]);
+}
+
+#[test]
 fn unknown_is_denied_for_automatic_placement_and_open_to_a_preflight() {
     let p = Profile::Unknown {
         reasons: vec![Tie {
