@@ -8,6 +8,7 @@ import {
   ACTION_TIMEOUT_MS, importConfirmText, importFits, importTooLarge, pollDelay,
 } from "/ui/logic.js";
 import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
+import { DEFAULT_WINDOW, pressureCard, pressureOutcome } from "/ui/pressure.js";
 
 const REFRESH_MS = 5000;
 const root = document.getElementById("app");
@@ -27,6 +28,8 @@ const S = {
   job: null,           // {key, id, action, state, progress, error} latest job for a guest
   plan: null,          // {key, ok, refusals, steps, opts}: the last plan, valid for planKey only; opts is the body it was made with
   adopt: null,         // {key, ...adopt answer}: what the last adopt recorded, shown on that guest's page
+  pressure: null,      // {host, window, data, error}: the host page's pressure section
+  pressureWindow: DEFAULT_WINDOW,
 };
 const sessions = epochs();
 const now = () => Math.floor(Date.now() / 1000);
@@ -110,6 +113,7 @@ async function refresh(force) {
     if (o.kind === "ok") { S.estate = body; S.fetchedAt = now(); }
     await refreshGuest(current);
     await refreshOci(current);
+    await refreshPressure(current);
   } catch (e) {
     if (e instanceof Unauthorized || !current()) return;
     S.waiting = false;
@@ -145,6 +149,26 @@ async function refreshGuest(current) {
     // says the detail could not be loaded, rather than showing it as current.
     S.guest = { key, ...guestResult(0, null) };
   }
+}
+
+// Pressure history has its own endpoint; a failure there is shown in that
+// section only. The last good answer is kept while a refresh fails, with the
+// error beside it, so it never looks current.
+async function refreshPressure(current) {
+  const { path } = parseHash(location.hash);
+  if (path[0] !== "hosts" || !path[1]) { S.pressure = null; return; }
+  const host = path[1], window_ = S.pressureWindow;
+  let o;
+  try {
+    const r = await api(`/api/v1/hosts/${encodeURIComponent(host)}/pressure?window=${window_}`);
+    o = pressureOutcome(r.status, await json(r));
+  } catch (e) {
+    if (e instanceof Unauthorized) throw e;
+    o = { kind: "failed", error: "no answer from the controller" };
+  }
+  if (!current()) return;
+  const same = S.pressure && S.pressure.host === host && S.pressure.window === window_;
+  S.pressure = { host, window: window_, data: o.kind === "ok" ? o.data : (same ? S.pressure.data : null), error: o.kind === "ok" ? null : o.error };
 }
 
 // The updates pages have their own endpoints; a failure there is shown on
@@ -344,6 +368,7 @@ function route(first) {
   if (!first) { window.scrollTo(0, 0); els.main.focus({ preventScroll: true }); }
   paint();
   if ((a === "guests" || a === "updates") && b && c) refresh();
+  else if (a === "hosts" && b) refresh();
   else if (a === "updates") refresh();
 }
 
@@ -434,9 +459,20 @@ function hostView(name) {
         ["Last good poll", fmtAgo(x.last_success ?? undefined, t)],
         ["Guests", x.guests.length + (stale ? ", " + stale + " with stale data" : "")]])),
       x.status === "unreachable" ? h("p", { class: "banner bad" }, "This host did not answer. The guests below are the last known values, not current state.") : null,
+      pressureSection(name),
       h("h2", { text: "Guests on " + name }),
       guestTable(x.guests.map((g) => ({ ...g, host: x.name })), null));
   } };
+}
+
+function pressureSection(host) {
+  const p = S.pressure && S.pressure.host === host ? S.pressure : null;
+  const ctx = { window: S.pressureWindow, data: p ? p.data : null, error: p ? p.error : null };
+  // The data shown is for the window it was fetched with, which may lag a click.
+  if (p && p.data && p.window !== S.pressureWindow) ctx.error = "Loading " + S.pressureWindow + "…";
+  const card = pressureCard(h, ctx, (w) => { S.pressureWindow = w; S.pressure = null; refresh(true); paint(); }, when);
+  // The last good data stays on screen with its error beside it.
+  return p && p.data && p.error ? h("div", {}, h("p", { class: "banner warn" }, "Pressure history could not be refreshed: " + p.error + ". What follows is the last answer."), card) : card;
 }
 
 // ---- guests table ----

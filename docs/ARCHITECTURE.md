@@ -605,6 +605,111 @@ admin and are audited, and recorded on the guest's history),
 `concordctl pin` (`show`, `prefer`, `hard`, `anti`, `clear`, `orphans`,
 `discard`), and the placement panel on the guest page.
 
+### 5a. Pressure history (CON-35, with CON-15's persistence)
+
+Placement (§5) needs to tell a spike from sustained pressure, so Concord keeps
+what it saw. A sampler task in the server reads every host every 15 seconds
+(`sampler_interval_secs`, 5 to 60) and writes to **its own database file**,
+`samples.db` in the state directory, never to `concord.db`: a history that
+grows, or a disk that fills under it, must not be able to fail the OCI update
+journal and records. If `samples.db` cannot be opened Concord starts anyway,
+without pressure history.
+
+- `host_sample`: the host's PSI (`some`/`full`, `avg10` and `avg60`, for CPU,
+  memory and I/O), memory total and available, KSM, ZFS ARC size and ceiling,
+  thread count, uptime and boot id. PVE's node status has no PSI, so these come
+  from the host agent's `/v1/host/report`; PVE's node status fills in memory,
+  KSM and uptime when the agent cannot be asked. A host with no agent has no host
+  PSI, and the reason is recorded once as an event.
+- `guest_sample`: each running guest's CPU, memory, PSI and, for containers,
+  disk read and write byte deltas, from PVE's own guest lists. **QEMU's list
+  has no disk counters** (`diskread`/`diskwrite` exist only with `full=1`, which
+  asks every running VM's QEMU for block stats over QMP: too slow to do every
+  few seconds), so a VM's are absent, never zero.
+- `host_event`: a `reboot` (the boot id changed, or uptime went backwards by
+  more than the monotonic time since the last reading allows; one reboot is one
+  event, whichever source sees it first), `agent_down` and `agent_up` on the
+  edges only (never on a host with no agent), `no_agent`, and
+  `samples_paused`/`samples_resumed`.
+
+**Retention and size.** Raw samples are kept 7 days. Older ones are folded
+into **one-hour** rollups (p50, p90 and max per metric) kept 30 days; events are
+kept 90 days. Five-minute rollups would take several hundred MB for 30 days at
+60 guests, and nothing needs that resolution once a week of raw rows is there.
+The file is held to `samples_max_mb` (default 128): when it is over, the oldest
+rollups go, then the oldest raw rows, and freed pages go back to the filesystem.
+Retention runs every 10 minutes on its own task (never inside a sampling tick),
+rolls up before it deletes, takes the store lock per three-hour slice only, and
+a rerun is a no-op. A rollup bucket is written once, from all of its raw rows;
+rows that turn up for it later (the clock stepped back, a restored database) are
+ignored with the bucket kept, because merging fragments' percentiles would be
+wrong. **The sampler stops** when the state filesystem has less than
+`samples_min_free_mb` (default 100) available, records `samples_paused` on every
+host and logs it, and resumes (`samples_resumed`) at a quarter above the floor.
+Sizing is in DEPLOY.
+
+**What counts as pressure.** The rules live in `concord_core::pressure` as pure
+functions. Windows are fixed: 5 minutes (quick, reversible reactions) and 30
+minutes (anything that moves a guest). The statistic is the p90 of PSI `some`
+per resource, by nearest rank (no interpolation).
+
+- **Sustained** is entered only when pressure lasted the whole long window:
+  every one of the six 5-minute sub-windows of the last 30 minutes has its
+  median (p50) above 25%, that is a majority of the slice is hot, **and**
+  the window was observed (samples span at least 90% of it, and no gap,
+  including at the window's edges, is longer than 2 minutes; the interval is
+  therefore capped at 60 seconds). A periodic load therefore needs more than
+  half duty at 5 to 30 s sampling (about 40% at 60 s, when in step with the
+  ticks), and one hot sample per slice (a spike a
+  tick happened to land on) counts for nothing at any interval. The shortest
+  burst that can fill all six is about 25 minutes (four whole slices and half
+  of each end slice); anything shorter is never sustained, however hard it hits.
+- It is **left** when the 30-minute p90 is at or under 10%; between the lines
+  the state holds, so a reading at the line does not flap.
+- A p90 over 25% in the short window alone is a **spike**, which changes
+  nothing. The short window needs 4 samples, which the 60-second cap always
+  provides.
+- Because "sustained" has memory, the verdict is replayed minute by minute over
+  the **last six hours** of history, always, so it is the same whatever
+  `?window=` was asked for.
+
+Commitment is the sum of running guests' `maxmem` over usable RAM (RAM less the
+ARC ceiling) and the sum of their vCPUs over host threads, computed from the
+inventory and the latest sample when asked.
+
+Surfaces: `GET /api/v1/hosts/{host}/pressure?window=5m|30m|24h` and
+`GET /api/v1/guests/{host}/{vmid}/pressure` (series, figures for the window,
+verdicts, commitment, the newest 50 events with the count of all, and notes
+saying why anything is missing), `concordctl pressure host|guest`, and a
+pressure section on the console's host page. All are read-only and open to
+read-only users.
+If `samples.db` cannot be opened, Concord runs without history and these routes
+answer 503 with code `pressure_unavailable` and the reason, which `concordctl`
+and the console show.
+
+**Assumptions and limits.**
+- PVE cost: three calls per host per tick (the qemu list, the lxc list, node
+  status) plus the agent's. PVE forwards the QEMU list to `pvedaemon`, which
+  loads every VM's config, so this is on top of the inventory poller's own two
+  list calls every 10 seconds. The poller keeps neither CPU nor pressure fields,
+  so its lists cannot be reused; the interval is the lever.
+- PVE sends `0` for a running VM's pressure figures when it cannot read the
+  cgroup. PVE reads `memhost` (`memory.current`) and the pressure figures
+  (`{cpu,io,memory}.pressure`) from different files, and both are zero when the
+  whole cgroup scope is missing, so a running VM with `memhost` 0 is stored with
+  no pressure (absent), not zero. A host with PSI disabled (kernel `psi=0`, or
+  `cgroup.pressure` off) has no `.pressure` files but a readable `memory.current`:
+  its VMs report true zeros and read as quiet. Concord cannot tell that from a
+  quiet VM; the host's own PSI, from the agent, is the check.
+- KSM is stored as bytes saved: the agent sends `pages_sharing` times the
+  kernel's page size (`sysconf`), the counter PVE's node status reports (PVE
+  itself assumes 4096-byte pages). Agents older than this send only
+  `pages_shared`, which is not stored: the column stays empty until PVE's node
+  status fills it.
+- A host's reboot with no agent is detected from PVE's uptime and the monotonic
+  clock, so a step of the system clock is no reboot. Only the first reading
+  after a restart of Concord falls back to wall time.
+
 ### 6. Backups
 
 Concord owns every guest's backup schedule, driving PVE backup jobs into PBS,

@@ -38,6 +38,11 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../assets/placement.js"),
     },
     Asset {
+        path: "/ui/pressure.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../assets/pressure.js"),
+    },
+    Asset {
         path: "/ui/app.css",
         content_type: "text/css; charset=utf-8",
         body: include_str!("../assets/app.css"),

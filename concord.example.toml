@@ -19,11 +19,23 @@ poll_interval_secs = 10
 secrets_file = "concord-secrets.toml"
 
 # Where Concord keeps its own state: its generated certificate, the state store
-# (concord.db) and the OCI update journals (oci-journal/).
+# (concord.db), the pressure history (samples.db) and the OCI update journals
+# (oci-journal/).
 # state_dir = "/var/lib/concord"
 
 # Seconds between registry checks of every adopted guest, 300 to 604800.
 # oci_check_interval_secs = 21600
+
+# Seconds between pressure samples of every host and guest, 5 to 60.
+# sampler_interval_secs = 15
+
+# The most the pressure history (samples.db) may hold, in MB, 16 to 8192. Over
+# it the oldest rollups, then the oldest raw samples, are dropped.
+# samples_max_mb = 128
+
+# Sampling pauses while the state filesystem has less than this free, in MB,
+# 16 to 102400.
+# samples_min_free_mb = 100
 
 # API users and tokens, managed by `concord user` and `concord token`. Mode 0600.
 # Defaults to users.toml in state_dir.

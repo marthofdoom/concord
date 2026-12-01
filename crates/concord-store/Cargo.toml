@@ -9,8 +9,10 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+concord-core = { path = "../concord-core" }
 concord-oci = { path = "../concord-oci" }
 concord-placement = { path = "../concord-placement" }
+libc = "0.2"
 # SQLite is compiled in: a static binary with no system library to match.
 # rusqlite is MIT, SQLite public domain; both fit AGPL-3.0-or-later.
 rusqlite = { version = "0.40", features = ["bundled"] }

@@ -22,7 +22,10 @@ use url::{Host, Url};
 use zeroize::Zeroizing;
 
 mod pin;
+mod pressure;
 mod server;
+
+pub use pressure::PressureCommand;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8010";
 
@@ -98,6 +101,9 @@ pub enum Command {
     /// Where a guest may run: pins, anti-affinity, and what ties it to a host.
     #[command(subcommand)]
     Pin(pin::PinCommand),
+    /// How loaded a host or guest has been, and how far a host is committed.
+    #[command(subcommand)]
+    Pressure(PressureCommand),
 }
 
 #[derive(Subcommand, Debug)]
@@ -240,6 +246,7 @@ fn report_text(r: &concord_core::agent::HostFacts) -> String {
             r.mem_total_bytes.map_or("-".into(), mib)
         ),
         format!("ksm pages shared: {}", hopt(&r.ksm_pages_shared)),
+        format!("ksm saved: {}", r.ksm_saved_bytes.map_or("-".into(), mib)),
         format!(
             "zfs arc: {}",
             r.zfs_arc.as_ref().map_or("none".into(), |z| format!(
@@ -784,6 +791,10 @@ pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
         }
         Command::Pin(cmd) => {
             let text = pin::pin(cli, cmd).await?;
+            return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
+        }
+        Command::Pressure(cmd) => {
+            let text = pressure::run(cli, cmd).await?;
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
         }
         Command::Oci(cmd) => {
@@ -1772,9 +1783,11 @@ struct GuestRow {
 fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
     Ok(match cmd {
         // Handled without the server.
-        Command::Layout { .. } | Command::Oci(_) | Command::Agent(_) | Command::Pin(_) => {
-            return Err(CtlError::Decode("no response".into()))
-        }
+        Command::Layout { .. }
+        | Command::Oci(_)
+        | Command::Agent(_)
+        | Command::Pin(_)
+        | Command::Pressure(_) => return Err(CtlError::Decode("no response".into())),
         Command::Version => body
             .get("version")
             .and_then(Value::as_str)

@@ -16,6 +16,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod samples;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -23,6 +25,10 @@ use concord_oci::{DeployedImage, Digest, ImageRecords, RecordError};
 use concord_placement::{Rule, RuleKind, Source};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+
+pub use samples::{
+    free_space, FsSpace, Pruned, Rollup, SampleStore, EVENT_KEEP_SECS, RAW_SECS, ROLLUP_KEEP_SECS,
+};
 
 /// Each entry moves the schema one version on, in order, and is never
 /// changed once released: a database records how far it got.

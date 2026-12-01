@@ -164,6 +164,16 @@ pub struct HostFactsSource {
     pub sys_dir: PathBuf,
     /// Kernel modules the host must have loaded (e.g. `bcachefs`).
     pub required_modules: Vec<String>,
+    /// Bytes in a kernel page, for turning KSM page counts into bytes.
+    pub page_size: u64,
+}
+
+/// The kernel's page size; 4096 where sysconf cannot say (it never fails on
+/// Linux, so this is only the type-level fallback).
+fn page_size() -> u64 {
+    // SAFETY: sysconf takes an integer constant and has no side effects.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(n).ok().filter(|n| *n > 0).unwrap_or(4096)
 }
 
 impl HostFactsSource {
@@ -172,6 +182,7 @@ impl HostFactsSource {
             proc_dir: "/proc".into(),
             sys_dir: "/sys".into(),
             required_modules,
+            page_size: page_size(),
         }
     }
 
@@ -219,6 +230,10 @@ impl HostFactsSource {
             ksm_pages_shared: self
                 .sys("kernel/mm/ksm/pages_shared")
                 .and_then(|t| t.trim().parse().ok()),
+            ksm_saved_bytes: self
+                .sys("kernel/mm/ksm/pages_sharing")
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .map(|p| p.saturating_mul(self.page_size)),
             zfs_arc: self
                 .proc("spl/kstat/zfs/arcstats")
                 .and_then(|t| parse_arc(&t)),
@@ -387,6 +402,7 @@ mod tests {
         w(&p, "uptime", "613790.24 3512224.85\n");
         w(&p, "sys/kernel/random/boot_id", "example-boot-id\n");
         w(&s, "kernel/mm/ksm/pages_shared", "0\n");
+        w(&s, "kernel/mm/ksm/pages_sharing", "25\n");
         w(
             &s,
             "fs/cgroup/io.cost.qos",
@@ -404,12 +420,15 @@ mod tests {
             proc_dir: p,
             sys_dir: s,
             required_modules: vec!["bcachefs".into()],
+            page_size: 16384,
         };
         let r = src.report();
         assert!(r.pressure.memory.is_none());
         assert!(r.pressure.io.unwrap().full.is_some());
         assert_eq!(r.mem_total_bytes, Some(65748808 * 1024));
         assert_eq!(r.ksm_pages_shared, Some(0));
+        // pages_sharing times the page size the source was given.
+        assert_eq!(r.ksm_saved_bytes, Some(25 * 16384));
         assert!(r.zfs_arc.is_none());
         assert_eq!(r.block_devices.len(), 1);
         assert_eq!(r.block_devices[0].scheduler.as_deref(), Some("none"));
@@ -426,11 +445,17 @@ mod tests {
             proc_dir: d.path().join("none"),
             sys_dir: d.path().join("none"),
             required_modules: vec!["bcachefs".into()],
+            page_size: 4096,
         };
         let r = empty.report();
         assert!(r.mem_total_bytes.is_none() && r.nics.is_empty() && r.boot_id.is_none());
         assert!(!r.storage_module_ok);
         assert!(!r.io_cost_supported);
         assert_eq!(r.missing_modules, ["bcachefs"]);
+        assert!(r.ksm_saved_bytes.is_none());
+
+        // The real source asks the kernel for its page size.
+        let n = HostFactsSource::new(Vec::new()).page_size;
+        assert!(n >= 4096 && n.is_power_of_two(), "{n}");
     }
 }

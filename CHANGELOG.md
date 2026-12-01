@@ -21,6 +21,28 @@ OCI updates run from the Concord server, through its API, so the web UI and
   prefer|hard|anti|clear|show|orphans|discard`, and a placement panel on the guest page.
   The inventory now also records `ha`, `replicated` and the names of a
   container's raw `lxc.*` settings.
+- Pressure history (CON-35, with CON-15's persistence): a sampler reads each
+  host every 15 seconds (`sampler_interval_secs`, 5 to 60) and keeps host and
+  guest samples, with reboot and agent-outage events, in `samples.db`, its own
+  SQLite file beside `concord.db`, so it can never fail OCI update records.
+  Raw samples are kept 7 days, then one-hour rollups (p50, p90, max) for 30
+  days; the file is held to `samples_max_mb` (default 128, oldest rollups then
+  oldest raw go first) and sampling pauses, with an event and a log line, when
+  the state filesystem has under `samples_min_free_mb` (default 100) free. Host
+  PSI, ARC and boot id come from the host agent, guest figures from PVE (QEMU
+  guests have no disk counters in PVE's list; they are absent, not zero); a host
+  without an agent has no host PSI and says why. Pressure is called sustained
+  only when it lasted the whole 30-minute window: every 5-minute sub-window has
+  its median over 25% (a majority of the slice; the shortest burst is about 25
+  minutes, and a periodic load needs over half duty at 5 to 30 s sampling,
+  about 40% at 60 s when in step with the ticks), with the window observed
+  end to end (90% covered, no gap over 2 minutes), until the 30-minute p90 is back under 10%; a burst is a spike and
+  counts for nothing. Verdicts are always judged over the same six hours,
+  whatever window was asked for. `GET /api/v1/hosts/{host}/pressure` and
+  `GET /api/v1/guests/{host}/{vmid}/pressure` (`?window=5m|30m|24h`),
+  `concordctl pressure host|guest`, and a pressure section on the console's host
+  page, all read-only. The host agent's report gains `ksm_saved_bytes`
+  (`pages_sharing` times the page size; older agents omit it).
 - State store: `concord.db` (SQLite, compiled in) in the server's state
   directory holds image records, bind classes, the last registry check, every
   guest's update history, and jobs with their progress. Schema migrations are
