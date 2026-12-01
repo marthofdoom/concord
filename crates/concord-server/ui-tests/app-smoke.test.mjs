@@ -191,6 +191,69 @@ test("a click while an action is in flight is ignored, and Commit is not enabled
   assert.match(text(t.main()), /Job: commit|done/);
 });
 
+test("Commit stays off while a refresh that started before the change lands, and follows the post-change fetch", async () => {
+  const awaiting = { ...fx("detail").body, state: "awaiting-commit", reference: "docker.io/library/app1:2" };
+  const t = await boot({
+    hash: "#/updates/h1/120",
+    routes: {
+      "GET /api/v1/oci/h1/120": { status: 200, body: awaiting },
+      "POST /api/v1/oci/h1/120/commit": { status: 202, body: { job: "j1" } },
+      "GET /api/v1/jobs/j1": { status: 200, body: { id: "j1", kind: "commit", state: "done", progress: [], result: "ok", error: null, host: "h1", vmid: 120 } },
+    },
+  });
+  const commit = () => button(t.main(), "Commit…");
+  assert.ok(!commit().disabled, "awaiting-commit enables Commit");
+  // Every guest fetch from here is held until released; both answer with the pre-change state.
+  const gates = [];
+  let k = 0;
+  t.table["GET /api/v1/oci/h1/120"] = async () => {
+    const i = k++;
+    await new Promise((r) => { gates[i] = r; });
+    return { status: 200, body: awaiting };
+  };
+  t.hide(true);
+  t.hide(false); // a refresh starts now and its guest fetch is held
+  await settle();
+  assert.equal(k, 1, "one guest fetch is in flight");
+  commit().click();
+  await settle(); // the POST ends and the job ends: the state changed after that fetch began
+  assert.equal(k, 1, "the follow-up round waits for the one in flight");
+  gates[0]();
+  await settle();
+  assert.equal(k, 2, "the follow-up round is now in flight");
+  assert.ok(commit().disabled && button(t.main(), "Roll back…").disabled, "the pre-change answer must not enable Commit or Roll back");
+  gates[1]();
+  await settle();
+  assert.ok(!commit().disabled, "the post-change fetch decides");
+});
+
+test("job poll answered 4xx or with an unknown state does not loop: a bounded number of requests per minute", async () => {
+  const cases = [
+    ["404", { status: 404, body: { error: "no such job" } }],
+    ["403", { status: 403, body: { error: "forbidden" } }],
+    ["unknown state", { status: 200, body: { id: "j9", kind: "check", state: "cancelled", progress: [] } }],
+  ];
+  for (const [name, answer] of cases) {
+    const t = await boot({
+      hash: "#/updates/h1/120",
+      routes: { "GET /api/v1/oci/h1/120": { status: 200, body: { ...fx("detail").body, job: "j9" } }, "GET /api/v1/jobs/j9": answer },
+    });
+    const polls = () => t.calls.filter((c) => c.path === "/api/v1/jobs/j9").length;
+    assert.match(text(t.main()), /state unknown/, name);
+    assert.ok(polls() <= 2, name + ": no tight loop at the start, got " + polls());
+    let elapsed = 0;
+    for (let i = 0; i < 50 && elapsed < 60000; i++) {
+      const due = t.timers.pending();
+      if (!due.length) break;
+      elapsed += Math.min(...due);
+      await t.timers.fire(); await settle();
+    }
+    assert.ok(elapsed >= 30000, name + ": retries are spread out over time (" + elapsed + " ms)");
+    assert.ok(polls() <= 8, name + ": " + polls() + " job polls in a minute");
+    assert.ok(t.calls.length <= 60, name + ": " + t.calls.length + " requests in a minute");
+  }
+});
+
 test("job polling: a failing poll is connection trouble, not a failed job, and recovers", async () => {
   const running = { id: "j2", kind: "check", state: "running", progress: [{ at: 1, msg: "asking the registry" }], result: null, error: null, host: "h1", vmid: 120 };
   let n = 0;

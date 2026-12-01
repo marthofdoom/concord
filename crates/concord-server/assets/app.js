@@ -171,8 +171,8 @@ async function refreshOci(current) {
     if (!current()) return;
     S.ociGuest = { key, ...d, stale: gen !== ociGen };
     const g = d.data;
-    // A job that ended its tracking without an answer (state unknown) is asked about again while the guest still names it.
-    if (g && g.job && (!S.job || S.job.key !== key || S.job.id !== String(g.job) || S.job.state === "unknown")) trackJob(key, String(g.job), "job");
+    // An "unknown" job is not re-tracked from here: its own end fires this refresh, which would loop. trackJob schedules its retry with a backoff.
+    if (g && g.job && (!S.job || S.job.key !== key || S.job.id !== String(g.job))) trackJob(key, String(g.job), "job");
   } else S.ociGuest = null;
 }
 
@@ -638,6 +638,8 @@ function ociView() {
 // One tracked job at a time, followed only while its guest's page is open and
 // the tab is visible; its progress lines are shown until the page is left.
 function stopJob() { S.job = null; }
+// How many times the same job has ended "unknown" in a row, so the retry delay keeps growing across re-tracks.
+let unknownRuns = { key: null, id: null, n: 0 };
 function trackJob(key, id, action) {
   const job = { key, id, action, state: "running", progress: [], error: null, note: null, resume: null };
   S.job = job;
@@ -645,6 +647,7 @@ function trackJob(key, id, action) {
   let timer = null;     // a poll is scheduled
   let polling = false;  // a poll is in the air
   let failures = 0;
+  if (unknownRuns.key !== key || unknownRuns.id !== id) unknownRuns = { key, id, n: 0 };
   const live = () => current() && S.job === job;
   const later = (ms) => { timer = setTimeout(step, ms); };
   async function step() {
@@ -674,8 +677,13 @@ function trackJob(key, id, action) {
       later(pollDelay(0));
     } else {
       job.note = null;
-      if (o.kind === "error") { job.state = "unknown"; job.error = o.error; }
-      else { job.state = o.kind === "done" ? "done" : "failed"; job.error = o.error || null; job.result = o.result || null; }
+      if (o.kind === "error") {
+        job.state = "unknown"; job.error = o.error;
+        // The guest may still name this job: ask again, but only after a growing delay (capped), and not from the refresh this end fires.
+        unknownRuns.n++;
+        setTimeout(() => { if (live()) { S.job = null; refresh(true); } }, pollDelay(unknownRuns.n));
+      } else {
+        unknownRuns = { key: null, id: null, n: 0 }; job.state = o.kind === "done" ? "done" : "failed"; job.error = o.error || null; job.result = o.result || null; }
       S.plan = null;
       changed();
     }

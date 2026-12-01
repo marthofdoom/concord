@@ -79,9 +79,17 @@ const mainText = () => run("document.getElementById('main') ? document.getElemen
 let failed = 0;
 const check = (ok, what) => { console.log((ok ? "ok   " : "FAIL ") + what); if (!ok) failed++; };
 try {
-  // A page error anywhere is a failure: collect them.
+  // A page error anywhere is a failure: a preload script runs in every document before the page's own scripts
+  // (so it survives reloads) and keeps what it sees in sessionStorage, which a reload does not clear. A rejected
+  // promise is how an exception in an async handler or in refresh code surfaces.
+  await bidi("script.addPreloadScript", {
+    functionDeclaration: `() => {
+      const note = (m) => { try { const a = JSON.parse(sessionStorage.getItem("__errs") || "[]"); a.push(String(m)); sessionStorage.setItem("__errs", JSON.stringify(a)); } catch (e) { /* storage blocked */ } };
+      window.addEventListener("error", (e) => note("error: " + e.message));
+      window.addEventListener("unhandledrejection", (e) => note("unhandledrejection: " + (e.reason && e.reason.message || e.reason)));
+    }`,
+  });
   await open("/updates");
-  await run("window.addEventListener('error', (e) => { window.__errs = (window.__errs || []).concat(String(e.message)); })");
   await until("!!document.querySelector('table')", "the Updates list");
   let t = await mainText();
   check(/hosts/i.test(t) && /app1/.test(t) && /update available/i.test(t), "Updates list renders hosts and the guest");
@@ -99,6 +107,8 @@ try {
   check(/plan refused/.test(await mainText()), "refusal is shown");
 
   // Re-adopt: ask, send, and show what it replaces.
+  // The plan's end marks the guest stale until a fresh fetch lands; Re-adopt is off until then.
+  await until("(() => { const b = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…'); return !!b && !b.disabled; })()", "Re-adopt to be enabled");
   await run("window.confirm = () => true; document.getElementById('ar').value = 'docker.io/library/app1:2'");
   await run("Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…').click()");
   await until("document.getElementById('main').innerText.includes('This replaces the earlier record')", "the adopt note");
@@ -107,13 +117,15 @@ try {
   // Read-only: no import panel, actions off.
   role = "readonly";
   await open("/updates");
-  await run("location.reload()");
-  await until("!!document.querySelector('table')", "the read-only list");
+  // A real reload, awaited to completion; then wait for something only the read-only session renders (the header's role).
+  await bidi("browsingContext.reload", { context, wait: "complete" });
+  await until("!!document.querySelector('.role') && document.querySelector('.role').textContent.includes('readonly') && !!document.querySelector('table')", "the read-only list");
   check(!/import records/i.test(await mainText()), "read-only user has no import panel");
   await open("/updates/h1/120");
   await until("!!Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Plan update')", "read-only detail");
   check(await run("Array.from(document.querySelectorAll('button')).filter((b) => /Plan update|Update…|Commit…|Re-adopt…/.test(b.textContent)).every((b) => b.disabled)"), "read-only: actions are disabled");
-  check(!(await run("(window.__errs || []).length")), "no page errors");
+  const errs = await run("sessionStorage.getItem('__errs') || '[]'");
+  check(errs === "[]", "no page errors" + (errs === "[]" ? "" : ": " + errs));
 } catch (e) { console.error(e); failed++; }
 cleanup();
 process.exit(failed ? 1 : 0);
