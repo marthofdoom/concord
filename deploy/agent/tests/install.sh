@@ -31,7 +31,7 @@ cat >"$T/agent" <<'S'
 printf 'agent %s\n' "$*" >>"$T/log"
 h=$CONCORD_AGENT_ROOT/etc/concord-agent/token.sha256
 echo "fingerprint $FP"
-if [[ ! -e $h || " $* " == *" --rotate-token "* ]]; then
+if [[ ! -e $h || " $* " == *" --rotate-token "* || " $* " == *" --add-token "* ]]; then
 	n=$(( $(cat "$T/n" 2>/dev/null || echo 0) + 1 )); echo $n >"$T/n"
 	echo hash >"$h"; echo "token tok$n"
 fi
@@ -87,8 +87,12 @@ run --binary "$T/agent" --listen 192.0.2.10:8017 || fail "listen back"
 ok "--listen and --allow change an installed agent in place, plain addresses only"
 
 run --binary "$T/agent" --rotate-token || fail "rotate"
-grep -q 'tok2$' "$T/out" && grep -q 'restart' "$T/log" || fail "rotation did not print a new token and restart"
-ok "--rotate-token prints a new token once and restarts"
+grep -q 'tok2$' "$T/out" || fail "rotation did not print a new token"
+! grep -q 'restart' "$T/log" || fail "a new token restarted the agent, which reads its hashes again by itself"
+run --binary "$T/agent" --add-token || fail "add token"
+grep -q 'tok3$' "$T/out" && grep -q -- 'init .*--add-token' "$T/log" && ! grep -q 'restart' "$T/log" || fail "--add-token: $(cat "$T/out" "$T/log")"
+run --binary "$T/agent" --add-token --rotate-token && fail "took --add-token with --rotate-token"
+ok "--rotate-token and --add-token print a new token once, without a restart"
 
 echo "# v2" >>"$T/agent"
 run --binary "$T/agent" || fail "upgrade"

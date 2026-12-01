@@ -3,14 +3,17 @@
 # installs it for you, and it never goes inside a guest.
 #
 #   install.sh [--dry-run] [--binary PATH] [--sums FILE] [--listen ADDR:PORT]
-#              [--allow ADDR[,ADDR...]|none] [--store DIR] [--rotate-token]
+#              [--allow ADDR[,ADDR...]|none] [--store DIR] [--rotate-token|--add-token]
 #   install.sh --remove [--dry-run] [--force]
 #
 # --listen and --allow also change an installed agent: --allow names the only
 # addresses it accepts connections from (none: any).
 # Idempotent: a rerun replaces only what changed and restarts only then. The
 # first run (or --rotate-token) prints the bearer token once; it is stored only
-# as a hash. Every run prints the certificate fingerprint callers pin.
+# as a hash. --add-token prints a new token and keeps the old ones working, for
+# a caller to be handed the new one before the old is retired (concord-agent
+# init --keep-token). The agent reads its token hashes again when they change,
+# so neither restarts it. Every run prints the certificate fingerprint callers pin.
 # --remove refuses while the store holds bind snapshots (they are restore
 # points of updates in progress) unless --force. It removes only what this
 # script made: the store is marked at install and must still carry the mark.
@@ -28,7 +31,7 @@ CONF=$ETC/agent.toml
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 MARK=.concord-agent-store
-dry=0 remove=0 force=0 rotate=0 store_given=0 listen_given=0 allow_given=0
+dry=0 remove=0 force=0 rotate=0 add=0 store_given=0 listen_given=0 allow_given=0
 binary="" sums="" listen="0.0.0.0:8017" store=/var/lib/concord-agent allow=""
 while (($#)); do
 	case $1 in
@@ -36,18 +39,20 @@ while (($#)); do
 	--remove) remove=1 ;;
 	--force) force=1 ;;
 	--rotate-token) rotate=1 ;;
+	--add-token) add=1 ;;
 	--binary) binary=${2:?}; shift ;;
 	--sums) sums=${2:?}; shift ;;
 	--listen) listen=${2:?}; listen_given=1; shift ;;
 	--allow) allow=${2:?}; allow_given=1; shift ;;
 	--store) store=${2:?}; store_given=1; shift ;;
-	-h | --help) sed -n '2,21p' "$0"; exit 0 ;;
+	-h | --help) sed -n '2,24p' "$0"; exit 0 ;;
 	*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 	shift
 done
 
 die() { echo "install.sh: $*" >&2; exit 1; }
+((rotate + add < 2)) || die "--rotate-token and --add-token do not go together"
 # Both go into agent.toml as they are, so only plain addresses pass.
 V4='[0-9]{1,3}(\.[0-9]{1,3}){3}'
 V6='[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*'
@@ -247,14 +252,14 @@ elif ((listen_given || allow_given)); then
 	fi
 fi
 if ((dry)); then
-	say "would: concord-agent init$( ((rotate)) && echo ' --rotate-token')"
+	say "would: concord-agent init$( ((rotate)) && echo ' --rotate-token')$( ((add)) && echo ' --add-token')"
 	say "would: systemctl enable concord-agent.service and (re)start it"
 	exit 0
 fi
 args=(--config "$CONF" init --name "$(hostname -f 2>/dev/null || hostname)")
 ((rotate)) && args+=(--rotate-token)
+((add)) && args+=(--add-token)
 out=$("$BIN" "${args[@]}")
-grep -q '^token ' <<<"$out" && changed=1
 systemctl enable --quiet concord-agent.service
 if ((changed)); then
 	systemctl restart concord-agent.service

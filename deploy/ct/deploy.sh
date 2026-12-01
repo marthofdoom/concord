@@ -6,7 +6,7 @@ unset SSLKEYLOGFILE
 # A variable the caller exported stays exported when it is assigned, and a local
 # one inherits that. These hold secrets or what comes with them.
 unset -v secret rec rest j out token_id tok old_tokens fp name api_address re BASH_REMATCH \
-	enrol_code srv_secret srv_agent srv_key
+	enrol_code srv_secret srv_agent srv_key old_sec old_atok
 # Create, upgrade or add hosts to a Concord container. Run as root on a Proxmox
 # host; see usage below and docs/DEPLOY.md.
 #
@@ -279,6 +279,10 @@ acl_state() {
 UPD_USER=concord-update
 UPD_USERID=$UPD_USER@$PVE_REALM
 UPD_TOKEN=update
+# A rotation makes the new token beside the old one, under the other of these
+# two names, and retires the old one only once whatever uses it has the new.
+UPD_TOKEN_ALT=update2
+upd_tok=$UPD_TOKEN
 UPD_ROLE=ConcordUpdate
 UPD_PRIVS=Pool.Audit,VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt
 # The role as 0.2.x made it, before adopt read pool membership: --enroll tops it
@@ -398,7 +402,7 @@ make_update_token() {
 	run pveum acl modify "/storage/$tmpl_storage" --users "$UPD_USERID" --roles "$UPD_TMPL_ROLE" </dev/null || die "could not grant on storage $tmpl_storage"
 	run pveum acl modify "/nodes/$node" --users "$UPD_USERID" --roles "$UPD_NODE_ROLE" </dev/null || die "could not grant on node $node"
 	if ((dry)); then
-		run pveum user token add "$UPD_USERID" "$UPD_TOKEN" --privsep 0 --comment "concord-deploy update run=NONCE"
+		run pveum user token add "$UPD_USERID" "$upd_tok" --privsep 0 --comment "concord-deploy update run=NONCE"
 		return 0
 	fi
 	# What the user can do at / and /vms is checked, not assumed: an ACL left
@@ -411,14 +415,21 @@ make_update_token() {
 	add_update_token
 }
 
-# The token of the (existing) update user; its secret is left in $secret.
+# The token $upd_tok of the (existing) update user; its secret is left in $secret.
 add_update_token() {
 	local j
-	j=$(pveum_json user token add "$UPD_USERID" "$UPD_TOKEN" --privsep 0 --comment "concord-deploy update run=$upd_nonce") ||
-		die "could not create the token"
+	j=$(pveum_json user token add "$UPD_USERID" "$upd_tok" --privsep 0 --comment "concord-deploy update run=$upd_nonce") ||
+		die "could not create the token $UPD_USERID!$upd_tok"
 	secret=$(printf '%s' "$j" | json 'print $d->{value} // ""' 2>/dev/null) || die "cannot read pveum's answer"
 	unset j
 	[[ $secret =~ ^$UUID_RE$ ]] || die "pveum returned no usable token"
+}
+
+# The update user's token names, one per line.
+upd_token_names() {
+	local j
+	j=$(pveum_json user token list "$UPD_USERID") || return 1
+	printf '%s' "$j" | json 'print "$_->{tokenid}\n" for @$d'
 }
 
 # Checks the storages and node named for the update token.
@@ -1057,7 +1068,7 @@ pinned_status() { # host:port fingerprint path
 pve_token_works() { # secret
 	local i c
 	for i in 1 2 3 4 5 6 7 8 9 10; do
-		c=$(printf 'PVEAPIToken=%s=%s\n' "$UPD_USERID!$UPD_TOKEN" "$1" | pinned_status 127.0.0.1:8006 "$fp" /api2/json/version) || c=
+		c=$(printf 'PVEAPIToken=%s=%s\n' "$UPD_USERID!$upd_tok" "$1" | pinned_status 127.0.0.1:8006 "$fp" /api2/json/version) || c=
 		[[ $c == 200 ]] && return 0
 		[[ $c != 401 ]] || return 1
 		sleep 1
@@ -1124,11 +1135,13 @@ state_get() { # key -> values, one per line
 # Run as the last thing done; nothing to undo once it is set.
 role_topup=0 enr_role_topped=0 enr_agent_reconf=0 enr_cfg_rewritten=0 agent_old_listen= agent_old_allow=
 enr_done=0 enr_agent_new=0 enr_ctl_new=0 enr_tok_new=0 enr_guest_new= enr_files=() enr_state_new=0 enr_jdir_new=0
+enr_atok_added= enr_sec_saved=0 enr_atok_saved=0 old_sec= old_atok=
 enroll_undo() {
 	trap '' HUP INT TERM PIPE
 	set +e
 	((enr_done)) && return 0
-	if ((upd_created_user || ${#upd_created_roles[@]} || enr_role_topped || enr_agent_new || enr_agent_reconf || enr_claimed || enr_cfg_rewritten || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || ${#enr_files[@]})) ||
+	if ((upd_created_user || ${#upd_created_roles[@]} || enr_role_topped || enr_agent_new || enr_agent_reconf || enr_claimed || enr_cfg_rewritten || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || enr_sec_saved || enr_atok_saved || ${#enr_files[@]})) ||
+		[[ -n $enr_atok_added ]] ||
 		[[ -n $upd_created_pool$enr_guest_new ]]; then
 		say "failed; undoing what this run did"
 	fi
@@ -1136,17 +1149,37 @@ enroll_undo() {
 		pveum pool modify "$pool" --vms "$enr_guest_new" --delete 1 </dev/null >/dev/null 2>&1 || echo "could not take guest $enr_guest_new out of pool $pool" >&2
 	fi
 	# The server's record was the last thing made, so it is the first undone:
-	# with the key this run sent, which it has not stored yet.
+	# by the key this run sent, which this host has not stored yet (the host
+	# the server took the code for is not known when the answer is lost). The
+	# claim may have been kept although its answer was lost, so this is tried
+	# whenever no refusal came back; a 401 means the server kept nothing.
+	# While it is unknown whether the server holds the new credentials, they
+	# are not removed: an update it runs with them would break.
+	local srv_unsure=0 ENR_KEY=$workdir/undo.key
 	if ((enr_claimed)); then
-		if [[ $srv_key =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$srv_key" >"$workdir/undo.key" &&
-			(ENR_KEY=$workdir/undo.key srv_release "$srv_name" 0 && [[ $srv_status == 200 ]]); then
-			echo "removed host $srv_name from the Concord server again" >&2
+		if [[ $srv_key =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$srv_key" >"$ENR_KEY" &&
+			srv_release "" 0 && [[ $srv_status == 200 || $srv_status == 401 ]]; then
+			if [[ $srv_status == 200 && -n $srv_name ]]; then
+				echo "removed host $srv_name from the Concord server again" >&2
+			elif [[ $srv_status == 200 ]]; then
+				echo "the Concord server had kept the enrolment although its answer was lost; removed it again" >&2
+			fi
+			[[ $srv_status != 200 || -z $s_server ]] || echo "the Concord server's updates of this host are off until it is enrolled again" >&2
 		else
-			echo "could not remove host $srv_name from the Concord server $server: remove it there (Hosts, or concordctl enrol remove $srv_name)" >&2
+			srv_unsure=1
+			echo "the Concord server $server may hold an enrolment of ${srv_name:-this host} with what this run sent, and could not be asked to remove it: remove it there (Hosts, or concordctl enrol remove ${srv_name:-HOST})" >&2
 		fi
 	fi
 	((enr_state_new)) && rm -rf -- "$ENR_DIR"
 	if ((${#enr_files[@]})); then as_user rm -f -- "${enr_files[@]}" || echo "could not remove ${enr_files[*]}" >&2; fi
+	# A rotation left the old credentials working, so the files go back to them.
+	if ((enr_sec_saved)); then
+		printf '%s\n' "$old_sec" | user_write "$sec_file" 600 || echo "could not put $sec_file back as it was" >&2
+	fi
+	if ((enr_atok_saved)); then
+		printf '%s' "$old_atok" | user_write "$tok_file" 600 || echo "could not put $tok_file back as it was" >&2
+	fi
+	old_sec= old_atok=
 	if ((enr_cfg_rewritten)); then
 		printf '%s\n' "$cfg_text" | user_write "$cfg" 600 || echo "could not put $cfg back as it was" >&2
 	fi
@@ -1154,7 +1187,13 @@ enroll_undo() {
 	((enr_ctl_new)) && { rm -f -- "$CTL_BIN" || echo "could not remove $CTL_BIN" >&2; }
 	if ((enr_agent_new)); then
 		bash "$workdir/rel/concord-agent-install.sh" --remove >/dev/null 8>&- 9>&- || echo "could not remove the agent; run concord-agent-install.sh --remove" >&2
-	elif ((enr_agent_reconf)); then
+	elif [[ -n $enr_atok_added ]] && ((srv_unsure)); then
+		echo "the agent's new token is kept beside its old one; once the server's record is settled, retire the one it does not use: $AGENT_BIN init --keep-token SHA256" >&2
+	elif [[ -n $enr_atok_added ]]; then
+		"$AGENT_BIN" --config "$AGENT_CONF" init --drop-token "$enr_atok_added" >/dev/null 8>&- 9>&- ||
+			echo "could not retire the agent token this run added; its old one still works. Retire it: $AGENT_BIN init --drop-token $enr_atok_added" >&2
+	fi
+	if ((!enr_agent_new && enr_agent_reconf)); then
 		bash "$workdir/rel/concord-agent-install.sh" --binary "$workdir/rel/concord-agent" --listen "$agent_old_listen" \
 			--allow "${agent_old_allow:-none}" >/dev/null 8>&- 9>&- ||
 			echo "could not put the agent back on $agent_old_listen; set listen in $AGENT_CONF and restart it" >&2
@@ -1162,9 +1201,10 @@ enroll_undo() {
 	if ((enr_role_topped)); then
 		pveum role modify "$UPD_ROLE" --privs "$UPD_PRIVS_OLD" </dev/null >/dev/null 2>&1 || echo "could not take Pool.Audit off role $UPD_ROLE" >&2
 	fi
-	if ((enr_tok_new)); then
-		pveum user token delete "$UPD_USERID" "$UPD_TOKEN" </dev/null >/dev/null 2>&1 || echo "could not remove token $UPD_USERID!$UPD_TOKEN" >&2
-		echo "the earlier token was already replaced; run --enroll --rotate again" >&2
+	if ((enr_tok_new && srv_unsure)); then
+		echo "the new update token $UPD_USERID!$upd_tok is kept beside the old one; once the server's record is settled, remove the one it does not use (pveum user token delete $UPD_USERID NAME)" >&2
+	elif ((enr_tok_new)); then
+		pveum user token delete "$UPD_USERID" "$upd_tok" </dev/null >/dev/null 2>&1 || echo "could not remove token $UPD_USERID!$upd_tok" >&2
 	fi
 	undo_update_token
 }
@@ -1244,12 +1284,15 @@ srv_post() { # path
 	[[ $srv_status =~ ^[1-5][0-9][0-9]$ ]] || { srv_status= srv_err="no answer from $server"; return 1; }
 }
 # Removes this host's record from the server, with the key it kept.
+# Without a name (a first claim whose answer was lost), the server finds the
+# record by the key.
 srv_release() { # name force -> srv_post's result
 	local k
 	k=$(cat -- "$ENR_KEY" 2>/dev/null) || k=
 	[[ $k =~ ^[0-9a-f]{64}$ ]] || { srv_err="$ENR_KEY, the key to the server's record, is missing"; return 1; }
 	printf '%s\n' "$k" | perl -MJSON::PP -e 'chomp(my $k = <STDIN>);
-		print JSON::PP->new->canonical->encode({ host => $ARGV[0], key => $k, force => ($ARGV[1] ? JSON::PP::true : JSON::PP::false) })' -- "$1" "$2" \
+		my %b = (key => $k, force => ($ARGV[1] ? JSON::PP::true : JSON::PP::false)); $b{host} = $ARGV[0] if length $ARGV[0];
+		print JSON::PP->new->canonical->encode(\%b)' -- "$1" "$2" \
 		>"$workdir/release.json" || { srv_err="cannot write the request"; return 1; }
 	srv_post /api/v1/enrol/release <"$workdir/release.json"
 }
@@ -1362,7 +1405,7 @@ if [[ $mode == host_enroll ]]; then
 	node_storages=$(pvesh get "/nodes/$node/storage" --output-format json </dev/null) || die "cannot list this node's storages"
 	ustate=$(upd_user_state) || die "cannot list users with pveum"
 	[[ $ustate != foreign ]] || die "$UPD_USERID exists and is not Concord's; not touching it"
-	secret= tok_state=
+	secret= tok_state= retire_tok=
 	if [[ $ustate == ours ]]; then
 		# Enrolled before (by this, or by hand with --update-token): the grants
 		# it has are the ones it keeps. To change them, unenroll first.
@@ -1389,6 +1432,15 @@ if [[ $mode == host_enroll ]]; then
 			role_topup=1 ;;
 		*) die "role $UPD_ROLE has privileges --update-token does not give it ($have); not changing it. --unenroll --updates, then --enroll, makes it anew" ;;
 		esac
+		# The token in use: the one the config this wrote names (a rotation
+		# moves between two names), else the one --update-token makes.
+		if ((cfg_ours)); then
+			case $(conf_get token_id) in
+			"$UPD_USERID!$UPD_TOKEN") upd_tok=$UPD_TOKEN ;;
+			"$UPD_USERID!$UPD_TOKEN_ALT") upd_tok=$UPD_TOKEN_ALT ;;
+			*) die "$cfg names a token_id --enroll does not make; --unenroll --updates first" ;;
+			esac
+		fi
 		if ((rotate_all)); then
 			tok_state=rotate
 		elif [[ -n $hand ]]; then
@@ -1498,13 +1550,27 @@ if [[ $mode == host_enroll ]]; then
 	new)
 		say "update token: user $UPD_USERID, pool $pool, storages ${storages[*]}, template storage $tmpl_storage, node $node"
 		make_update_token
-		changes+=("made the update token $UPD_USERID!$UPD_TOKEN") ;;
+		changes+=("made the update token $UPD_USERID!$upd_tok") ;;
 	rotate)
-		say "replacing the update token (--rotate); the old secret stops working"
+		# Make before break: the new token is made beside the old one, which
+		# goes on working for whatever holds it (the Concord server, an update
+		# it runs) until the new one has been handed over; only then, at the
+		# end, is the old one retired. A failed run removes the new one.
+		retire_tok=$upd_tok
+		[[ $upd_tok == "$UPD_TOKEN" ]] && upd_tok=$UPD_TOKEN_ALT || upd_tok=$UPD_TOKEN
+		names=$(upd_token_names) || die "cannot list the update user's tokens with pveum"
+		[[ $'\n'$names$'\n' != *$'\n'$upd_tok$'\n'* ]] ||
+			die "$UPD_USERID has a token $upd_tok besides $retire_tok, left by a rotation that was cut off; once you know which one the Concord server (if any) uses, remove the other (pveum user token delete $UPD_USERID NAME) and rerun"
+		[[ $'\n'$names$'\n' == *$'\n'$retire_tok$'\n'* ]] || retire_tok=
+		say "making a new update token $UPD_USERID!$upd_tok (--rotate)${retire_tok:+; the old one, $retire_tok, works until the end of this run}"
 		upd_nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
-		run pveum user token delete "$UPD_USERID" "$UPD_TOKEN" </dev/null || die "could not remove the old token"
-		if ((!dry)); then enr_tok_new=1; add_update_token; fi
-		changes+=("replaced the update token") ;;
+		if ((dry)); then
+			run pveum user token add "$UPD_USERID" "$upd_tok" --privsep 0 --comment "concord-deploy update run=NONCE"
+			[[ -z $retire_tok ]] || echo "DRY-RUN: once everything else is done, pveum user token delete $UPD_USERID $retire_tok"
+		else
+			enr_tok_new=1; add_update_token
+		fi
+		changes+=("replaced the update token (now $UPD_USERID!$upd_tok)") ;;
 	kept)
 		secret=$(as_user cat -- "$sec_file") || die "cannot read $sec_file"
 		[[ $secret =~ ^$UUID_RE$ ]] || die "$sec_file does not hold a token secret; rerun with --rotate"
@@ -1534,7 +1600,8 @@ if [[ $mode == host_enroll ]]; then
 	elif ((!agent_present)); then
 		iargs+=(--listen 127.0.0.1:8017)
 	fi
-	((agent_rotate)) && iargs+=(--rotate-token)
+	# Like the update token, the agent's new one is added beside the old.
+	((agent_rotate)) && iargs+=(--add-token)
 	((dry)) && iargs+=(--dry-run)
 	agent_was=absent
 	if ((agent_present)); then
@@ -1555,6 +1622,11 @@ if [[ $mode == host_enroll ]]; then
 		agent_token=$(sed -n 's/^token (shown once, store it now): //p' <<<"$out")
 		[[ $agent_fp =~ ^$FP_RE$ ]] || die "the agent installer printed no fingerprint"
 		[[ -z $agent_token || $agent_token =~ $AGENT_TOKEN_RE ]] || die "the agent installer printed an odd token"
+		if ((agent_rotate)); then
+			[[ -n $agent_token ]] || die "the agent installer printed no new token"
+			enr_atok_added=$(printf '%s' "$agent_token" | sha256sum | cut -d' ' -f1)
+			[[ $enr_atok_added =~ ^[0-9a-f]{64}$ ]] || die "cannot hash the agent's new token"
+		fi
 	fi
 	unset out
 	case $agent_was in
@@ -1562,6 +1634,7 @@ if [[ $mode == host_enroll ]]; then
 	older) changes+=("upgraded the host agent") ;;
 	esac
 	((agent_rotate)) && changes+=("replaced the agent token")
+	((agent_rotate && dry)) && echo "DRY-RUN: once everything else is done, retire the agent's old token"
 	if ((!agent_present)) && [[ -z $agent_token ]] && ((!dry)); then die "the new agent gave no token"; fi
 	listen=127.0.0.1:8017
 	[[ ! -f $AGENT_CONF ]] || listen=$(sed -n 's/^listen = "\(.*\)"$/\1/p' "$AGENT_CONF")
@@ -1612,21 +1685,31 @@ if [[ $mode == host_enroll ]]; then
 	if [[ $tok_state != hand ]]; then
 		new_cfg=$(printf '%s\n' "$ENR_MARK" \
 			"node = \"$node\"" 'api = "127.0.0.1:8006"' "fingerprint = \"$fp\"" \
-			"token_id = \"$UPD_USERID!$UPD_TOKEN\"" "token_secret_file = \"$sec_file\"" \
+			"token_id = \"$UPD_USERID!$upd_tok\"" "token_secret_file = \"$sec_file\"" \
 			"scratch_vmid_first = $s_first" "scratch_vmid_last = $s_last" \
 			"template_storage = \"$tmpl_storage\"" "backup_storage = \"$backup_storage\"" \
 			"pool = \"$pool\"" "platform = \"$platform\"" \
 			"agent_url = \"$agent_url\"" "agent_fingerprint = \"${agent_fp:-AGENT-FINGERPRINT}\"" \
 			"agent_token_file = \"$tok_file\"")
 		if [[ -n $secret ]]; then
-			user_has "$sec_file" || enr_files+=("$sec_file")
+			if ! user_has "$sec_file"; then
+				enr_files+=("$sec_file")
+			elif [[ $tok_state == rotate ]]; then
+				old_sec=$(as_user cat -- "$sec_file") || die "cannot read $sec_file"
+				enr_sec_saved=1
+			fi
 			printf '%s\n' "$secret" | user_write "$sec_file" 600 || die "could not write $sec_file"
 			secret=
 		elif ((dry)) && [[ $tok_state != kept ]]; then
 			echo "DRY-RUN: write the update token's secret to $sec_file (0600, $for_user's)"
 		fi
 		if [[ -n $agent_token ]]; then
-			user_has "$tok_file" || enr_files+=("$tok_file")
+			if ! user_has "$tok_file"; then
+				enr_files+=("$tok_file")
+			elif ((agent_rotate)); then
+				old_atok=$(as_user cat -- "$tok_file") || die "cannot read $tok_file"
+				enr_atok_saved=1
+			fi
 			printf '%s' "$agent_token" | user_write "$tok_file" 600 || die "could not write $tok_file"
 			agent_token=
 		elif ((dry)) && ((!agent_present || agent_rotate)); then
@@ -1695,17 +1778,23 @@ if [[ $mode == host_enroll ]]; then
 				$a{$_} += 0 for qw(scratch_vmid_first scratch_vmid_last);
 				@a{qw(code update_secret agent_token key)} = @s;
 				print JSON::PP->new->canonical->encode(\%a)' -- \
-				node "$node" api_fingerprint "$fp" token_id "$UPD_USERID!$UPD_TOKEN" pool "$pool" \
+				node "$node" api_fingerprint "$fp" token_id "$UPD_USERID!$upd_tok" pool "$pool" \
 				scratch_vmid_first "$s_first" scratch_vmid_last "$s_last" template_storage "$tmpl_storage" \
 				backup_storage "$backup_storage" platform "$platform" agent_url "$agent_url" agent_fingerprint "$agent_fp" \
 				>"$workdir/claim.json" || die "cannot write the request"
 			enrol_code= srv_secret= srv_agent=
-			srv_post /api/v1/enrol/claim <"$workdir/claim.json" || { rm -f -- "$workdir/claim.json"; die "$srv_err"; }
+			# Counted as made from here: the server may keep the claim and the
+			# answer still be lost, and undo then asks it to remove that.
+			enr_claimed=1
+			srv_post /api/v1/enrol/claim <"$workdir/claim.json" || { rm -f -- "$workdir/claim.json"; die "$srv_err; the enrolment may or may not have reached it"; }
 			rm -f -- "$workdir/claim.json"
-			[[ $srv_status == 200 ]] || die "the Concord server refused the enrolment ($srv_status $(srv_code)): $(srv_said)"
+			if [[ $srv_status != 200 ]]; then
+				# An answer, so nothing was kept.
+				enr_claimed=0
+				die "the Concord server refused the enrolment ($srv_status $(srv_code)): $(srv_said)"
+			fi
 			srv_name=$(json 'print $d->{host} // ""' <"$workdir/srv.out") || srv_name=
 			[[ $srv_name =~ ^$NAME_RE$ ]] || die "the Concord server's answer names no host"
-			enr_claimed=1
 			changes+=("enrolled with the Concord server $server as host $srv_name, which runs its updates from now on")
 		fi
 	fi
@@ -1731,6 +1820,24 @@ if [[ $mode == host_enroll ]]; then
 	if ((dry)); then echo "DRY-RUN: nothing was changed"; exit 0; fi
 	enr_done=1 upd_done=1
 
+	# ---- a rotation's old credentials, retired now that everything holds the
+	# new ones (the server answered, when there is one). The run has succeeded
+	# by now, so what cannot be retired is said, not undone.
+	if [[ -n $retire_tok ]]; then
+		if pveum user token delete "$UPD_USERID" "$retire_tok" </dev/null >/dev/null; then
+			changes+=("retired the old update token $UPD_USERID!$retire_tok")
+		else
+			echo "warning: could not remove the old update token; it still works. Remove it: pveum user token delete $UPD_USERID $retire_tok" >&2
+		fi
+	fi
+	if [[ -n $enr_atok_added ]]; then
+		if "$AGENT_BIN" --config "$AGENT_CONF" init --keep-token "$enr_atok_added" >/dev/null 8>&- 9>&-; then
+			changes+=("retired the agent's old token")
+		else
+			echo "warning: could not retire the agent's old token; it still works. Retire it: $AGENT_BIN init --keep-token $enr_atok_added" >&2
+		fi
+	fi
+
 	if ((${#changes[@]})); then
 		echo "enrolled $node for OCI updates:"
 		printf '  - %s\n' "${changes[@]}"
@@ -1741,7 +1848,7 @@ if [[ $mode == host_enroll ]]; then
 	t=${cfg/#"$home"/\~} c=${cfgdir/#"$home"/\~}
 	[[ $tok_state != hand ]] || t=${hand/#"$home"/\~}
 	cat <<NEXT
-  token    $UPD_USERID!$UPD_TOKEN on pool $pool, storages ${storages[*]}, templates on $tmpl_storage
+  token    $UPD_USERID!$upd_tok on pool $pool, storages ${storages[*]}, templates on $tmpl_storage
   agent    $agent_url
   config   $t (and its secret files, 0600, $for_user's)
 NEXT

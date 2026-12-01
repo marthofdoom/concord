@@ -119,6 +119,10 @@ impl Oci {
             if let Some(j) = active.get(&key) {
                 return Err(StartError::Busy(j.clone()));
             }
+            // Under the running map's lock, as the enrolment's hold is set.
+            if lock(&self.enrol.changing).contains(host) {
+                return Err(StartError::Busy(super::ENROLLING.into()));
+            }
             let job = Job {
                 id: id.clone(),
                 kind: kind.as_str().into(),

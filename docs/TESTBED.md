@@ -858,7 +858,7 @@ enrolled (its pool, scratch range and storages must lie inside the harness's,
 so enrol it with `--pool concord-scratch --storage concord-scratch
 --template-storage concord-scratch --scratch-vmids 9180-9183`), and every other
 enrolled host stays off. The server still checks the enrolled update token
-against PVE (a read) before it keeps the enrolment.
+against PVE (a read of its own permissions) before it keeps the enrolment.
 
 ## Tear down and rebuild
 

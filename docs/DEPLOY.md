@@ -343,7 +343,8 @@ token).
 
 **Enrol the host from the host.** The host must be one the server watches (a
 `[[hosts]]` entry: its own host from [Deploy](#deploy), others from [Add
-another host](#add-another-host)). Then:
+another host](#add-another-host)), and the server's inventory must have read
+it once: a new host still needs `--add-host` first, then this. Then:
 
 1. In Concord, as an admin, make a one-time code for the host: on the host's
    page in the console (**Make an enrolment code**), or
@@ -375,16 +376,39 @@ That is all. The run does everything `--enroll` does, and also:
 
 The code works once, for 15 minutes, and only for the host it was made for.
 The server checks that the host's API certificate is the one it pins for that
-host and the node is the one the inventory reports, then, from its own network,
-that PVE accepts the update token and that the agent answers with its token. It
-keeps nothing unless all of that holds; a refusal leaves the code usable for a
-corrected run, and the host's run undoes what it made. It keeps the secrets in
+host and the node is the one the inventory reports (a host the inventory has
+not read yet is refused, 503 `node_unknown`: try again once it has), then,
+from its own network, that the token is the update token `--enroll` makes
+(user `concord-update` in realm `pve`, token `update`, or `update2` after a
+rotation), that PVE accepts
+it, that it holds exactly the update roles' privileges (read with `GET
+/access/permissions`: all of them on the pool, storages and node, and nothing
+anywhere else, so a token with too little or too much is refused), and that
+the agent answers with its token. It keeps nothing unless all of that holds; a
+refusal leaves the code usable for a corrected run, and the host's run undoes
+what it made. While a host's enrolment changes, no job starts on it (409
+`busy`), and a change is refused while one runs or an update awaits commit. It keeps the secrets in
 its state store (`concord.db`, 0600), never in an answer or a log, and turns
 the host's updates on at once: the Updates page and `GET /api/v1/oci` show the
 host enabled, `source: "enrolled"`. A rerun of `--enroll` without `--server`
 (to add a guest, or upgrade) keeps the server's record; `--rotate` needs
-`--server` and a new code, so the server gets the new tokens. A host is
+`--server` and a new code, so the server gets the new tokens. A rotation never
+breaks what works: the new update token is made beside the old one (under the
+other of the names `update` and `update2`) and the agent is given a second
+token beside its first; both are sent, and only after the server has taken
+them are the old ones retired. If the server refuses, the new ones are removed
+and the old ones go on working, for the server and for an update it is
+running. If its answer is lost, the run asks the server, by the key it sent,
+to remove what it may have kept, and says so plainly when it cannot. A host is
 enrolled with one server; moving it takes `--unenroll --updates` first.
+
+**Behind NAT.** The agent accepts only the server's address (as the host
+resolves it) and its own. When the server's connections reach the host from
+another address (a NAT between them), name the agent's address with
+`--agent-address`, and add the address the server's connections arrive from
+by hand: edit `allow = [...]` in `/etc/concord-agent/agent.toml` and run
+`systemctl restart concord-agent`. A later `--enroll --server` writes the list
+again, so repeat the edit after it.
 
 **Undo**, on the host: `sudo bash ./deploy.sh --unenroll --updates`. It removes
 the server's record first, with the key it kept, and stops if it cannot (the
@@ -527,8 +551,9 @@ The API (every write needs an admin; each is in the audit log):
   (201 `{"code", "expires_at", "server_fingerprint", "command"}`).
   `DELETE /api/v1/enrol/hosts/HOST[?force=1]`. Not behind the login, each
   authorised by what it carries: `POST /api/v1/enrol/claim` (the code) and
-  `POST /api/v1/enrol/release` (the host's key), which `deploy.sh` sends.
-  Twenty wrong codes or keys in a minute pause both for the rest of it.
+  `POST /api/v1/enrol/release` (the host's key; `host` may be left out, and
+  the key finds the record), which `deploy.sh` sends. A wrong code or key is
+  logged; it never pauses either endpoint for anyone else.
 
 With `concordctl`, name the host as the server's configuration does instead of
 giving `--target`:

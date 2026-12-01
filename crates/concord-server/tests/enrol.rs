@@ -26,7 +26,17 @@ use tower::ServiceExt;
 
 // Shaped as PVE makes them; in pieces, so no scanner takes it for a real one.
 const UPDATE_SECRET: &str = concat!("0d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+/// Secrets the fake PVE accepts for a token with more privileges than an
+/// update needs, and for one with none of them.
+const WIDE_SECRET: &str = concat!("1d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+const BARE_SECRET: &str = concat!("2d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
 const AGENT_TOKEN: &str = "a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8";
+/// Agent tokens the fake agent accepts after a pause: a short one, and one
+/// longer than any claim waits.
+const SLOW_AGENT_TOKEN: &str = "b9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8";
+const HUNG_AGENT_TOKEN: &str = "c9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8";
+// In pieces, so that no scanner takes it for a real estate's token.
+const UPDATE_TOKEN_ID: &str = concat!("concord-update", "@", "pve", "!update");
 const KEY: &str = "5f4e3d2c1b0a99887766554433221100ffeeddccbbaa00112233445566778899";
 const D1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
@@ -81,6 +91,12 @@ async fn fake(answer: fn(&str) -> (u16, String)) -> (SocketAddr, Fingerprint) {
                         break h.to_string();
                     }
                 };
+                if head.contains(SLOW_AGENT_TOKEN) {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                if head.contains(HUNG_AGENT_TOKEN) {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                }
                 let (status, body) = answer(&head);
                 let resp = format!(
                     "HTTP/1.1 {status} x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -101,25 +117,42 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+/// What `deploy.sh` grants the update user, as `GET /access/permissions`
+/// reports it to the token (shaped as the captured `/access/permissions`).
+const GRANTED: &str = r#"{
+    "/": {},
+    "/pool/pool1": {"Pool.Audit":1,"VM.Allocate":1,"VM.Audit":1,"VM.Backup":1,"VM.Config.Disk":1,
+        "VM.Config.Network":1,"VM.Config.Options":1,"VM.PowerMgmt":1},
+    "/vms/120": {"Pool.Audit":1,"VM.Allocate":1,"VM.Audit":1,"VM.Backup":1,"VM.Config.Disk":1,
+        "VM.Config.Network":1,"VM.Config.Options":1,"VM.PowerMgmt":1},
+    "/storage/local": {"Datastore.AllocateSpace":1,"Datastore.Audit":1,"Datastore.AllocateTemplate":1},
+    "/nodes/node1": {"Sys.AccessNetwork":1}
+}"#;
+
 fn pve(head: &str) -> (u16, String) {
     // The scheme is spelled in two parts so no scanner takes it for a credential.
-    let want = format!(
-        "{}=user2@pve!token-2={UPDATE_SECRET}",
-        concat!("PVEAPI", "Token")
-    );
-    if head.starts_with("GET /api2/json/version ") && header(head, "authorization") == Some(&want) {
-        (
-            200,
-            r#"{"data":{"version":"9.2.28","release":"9.2"}}"#.into(),
-        )
-    } else {
-        (401, "{}".into())
+    let auth = |secret: &str| format!("{}={UPDATE_TOKEN_ID}={secret}", concat!("PVEAPI", "Token"));
+    let got = header(head, "authorization").unwrap_or("");
+    if !head.starts_with("GET /api2/json/access/permissions ") {
+        return (401, "{}".into());
     }
+    let perms = if got == auth(UPDATE_SECRET) {
+        GRANTED.to_string()
+    } else if got == auth(WIDE_SECRET) {
+        GRANTED.replace(r#""/": {}"#, r#""/": {"Sys.Modify":1}"#)
+    } else if got == auth(BARE_SECRET) {
+        r#"{"/": {}}"#.into()
+    } else {
+        return (401, "{}".into());
+    };
+    (200, format!(r#"{{"data":{perms}}}"#))
 }
 
 fn agent(head: &str) -> (u16, String) {
-    let want = format!("Bearer {AGENT_TOKEN}");
-    if !head.starts_with("GET /v1/host/report ") || header(head, "authorization") != Some(&want) {
+    let ok = [AGENT_TOKEN, SLOW_AGENT_TOKEN, HUNG_AGENT_TOKEN]
+        .iter()
+        .any(|t| header(head, "authorization") == Some(&format!("Bearer {t}")));
+    if !head.starts_with("GET /v1/host/report ") || !ok {
         return (
             401,
             r#"{"error":"a valid bearer token is required"}"#.into(),
@@ -193,7 +226,8 @@ impl Env {
     }
 
     /// The server as it starts over this env's store: h1 can be enrolled,
-    /// h2 has `[hosts.updates]` in its file.
+    /// h2 has `[hosts.updates]` in its file, and h3 has never answered the
+    /// inventory.
     async fn start(&self) -> App {
         let config = Config::parse(&format!(
             r#"
@@ -216,8 +250,14 @@ impl Env {
             template_storage = "local"
             backup_storage = "local"
             platform = "linux/amd64"
+
+            [[hosts]]
+            name = "h3"
+            api_url = "https://{}"
+            fingerprint = "{}"
+            token_id = "user1@pve!token-1"
             "#,
-            self.pve.0, self.pve.1, self.pve.1
+            self.pve.0, self.pve.1, self.pve.1, self.pve.0, self.pve.1
         ))
         .expect("config");
         let users = self.dir.path().join("users.toml");
@@ -236,6 +276,10 @@ impl Env {
             OciHost {
                 name: "h2".into(),
                 updates: Err("no update token secret".into()),
+            },
+            OciHost {
+                name: "h3".into(),
+                updates: Err("no [hosts.updates] in the configuration for this host".into()),
             },
         ];
         let mut settings = Settings::new(self.journal_dir(), Duration::from_secs(3600));
@@ -317,7 +361,7 @@ fn claim(app: &App, code: &str) -> Value {
         "code": code,
         "node": "node1",
         "api_fingerprint": app.pve_fp.to_string(),
-        "token_id": "user2@pve!token-2",
+        "token_id": UPDATE_TOKEN_ID,
         "update_secret": UPDATE_SECRET,
         "pool": "pool1",
         "scratch_vmid_first": 9180,
@@ -460,6 +504,40 @@ async fn a_claim_is_checked_against_pve_and_the_agent_before_anything_is_kept() 
         "{v}"
     );
     assert!(!text.contains("11111111-2222"), "{text}");
+
+    // Only Concord's update token, with exactly the update grants.
+    let mut b = claim(&app, &c);
+    b["token_id"] = json!(concat!("root", "@", "pam", "!monitor"));
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("wrong_token")),
+        "{v}"
+    );
+    for (secret, why) in [
+        (WIDE_SECRET, "token_too_wide"),
+        (BARE_SECRET, "token_lacks_privileges"),
+    ] {
+        let mut b = claim(&app, &c);
+        b["update_secret"] = json!(secret);
+        let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(why)),
+            "{v}"
+        );
+    }
+    let (_, v, _) = {
+        let mut b = claim(&app, &c);
+        b["update_secret"] = json!(WIDE_SECRET);
+        send(&app, "/api/v1/enrol/claim", b).await
+    };
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Sys.Modify on /")),
+        "{v}"
+    );
 
     let mut b = claim(&app, &c);
     b["agent_token"] = json!("f".repeat(64));
@@ -624,10 +702,10 @@ async fn the_host_removes_its_enrolment_with_its_key_and_an_admin_without() {
 }
 
 #[tokio::test]
-async fn wrong_codes_pause_the_public_endpoints() {
+async fn a_flood_of_wrong_codes_and_keys_never_refuses_a_right_one() {
     let env = Env::new().await;
     let app = env.start().await;
-    for _ in 0..20 {
+    for _ in 0..50 {
         let (s, _, _) = send(
             &app,
             "/api/v1/enrol/claim",
@@ -635,20 +713,168 @@ async fn wrong_codes_pause_the_public_endpoints() {
         )
         .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _, _) = send(
+            &app,
+            "/api/v1/enrol/release",
+            json!({ "host": "h1", "key": "0".repeat(64) }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
     let c = code(&app, "h1").await;
     let (s, v, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
-    assert_eq!(
-        (s, v["code"].as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, Some("throttled"))
-    );
-    let (s, _, _) = send(
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for _ in 0..50 {
+        let (s, _, _) = send(
+            &app,
+            "/api/v1/enrol/release",
+            json!({ "host": "h1", "key": "0".repeat(64) }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, v, _) = send(
         &app,
         "/api/v1/enrol/release",
         json!({ "host": "h1", "key": KEY }),
     )
     .await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn a_host_the_inventory_has_no_node_for_is_not_enrolled() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h3").await;
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("node_unknown")),
+        "{v}"
+    );
+    assert!(app.oci.store().enrolments().expect("store").is_empty());
+}
+
+#[tokio::test]
+async fn a_claim_whose_answer_was_lost_is_released_by_its_key_alone() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h1").await;
+    let (s, _, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = send(
+        &app,
+        "/api/v1/enrol/release",
+        json!({ "key": "0".repeat(64) }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v, _) = send(&app, "/api/v1/enrol/release", json!({ "key": KEY })).await;
+    assert_eq!((s, v["host"].as_str()), (StatusCode::OK, Some("h1")), "{v}");
+    assert!(app.oci.store().enrolments().expect("store").is_empty());
+}
+
+/// A job asked for while the host's enrolment is being changed is refused
+/// until the change is done; the change itself goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_job_starts_on_a_host_while_its_enrolment_changes() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h1").await;
+    let (s, _, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(s, StatusCode::OK);
+    let vmid = first_guest(&app).await;
+
+    // Re-enrolled with an agent that takes a moment to answer the check.
+    let c = code(&app, "h1").await;
+    let mut b = claim(&app, &c);
+    b["agent_token"] = json!(SLOW_AGENT_TOKEN);
+    let router = app.router.clone();
+    let slow = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/enrol/claim")
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .expect("req");
+        router.oneshot(req).await.expect("resp").status()
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let path = format!("/api/v1/oci/h1/{vmid}/adopt");
+    let (s, v, _) = call(
+        &app,
+        Some(&app.admin),
+        "POST",
+        &path,
+        Some(json!({ "reference": "docker.io/library/nginx:1.27" })),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{v}"
+    );
+    assert!(
+        v["error"].as_str().is_some_and(|e| e.contains("enrolment")),
+        "{v}"
+    );
+    assert_eq!(slow.await.expect("claim"), StatusCode::OK);
+    // Afterwards the host takes jobs again: the adopt gets past the hold
+    // (and on to the fake PVE, which this test does not set up for it).
+    let (s, v, _) = call(
+        &app,
+        Some(&app.admin),
+        "POST",
+        &path,
+        Some(json!({ "reference": "docker.io/library/nginx:1.27" })),
+    )
+    .await;
+    assert_ne!(v["code"].as_str(), Some("busy"), "{s} {v}");
+}
+
+/// A guest of h1 the inventory knows.
+async fn first_guest(app: &App) -> u64 {
+    let (s, v, _) = call(app, Some(&app.reader), "GET", "/api/v1/guests", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v.as_array()
+        .or_else(|| v["guests"].as_array())
+        .and_then(|g| {
+            g.iter()
+                .find(|g| g["host"] == "h1")
+                .and_then(|g| g["vmid"].as_u64())
+        })
+        .unwrap_or_else(|| panic!("no guest of h1 in {v}"))
+}
+
+/// A claim cut off mid-way (here dropped, as the router's time limit drops
+/// it) gives its code back: nothing was kept, and the code still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_cut_off_mid_way_gives_its_code_back() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h1").await;
+    let mut b = claim(&app, &c);
+    b["agent_token"] = json!(HUNG_AGENT_TOKEN);
+    let router = app.router.clone();
+    let hung = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/enrol/claim")
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .expect("req");
+        let _ = router.oneshot(req).await;
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Taken by the claim in flight.
+    let (s, _, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    hung.abort();
+    let _ = hung.await;
+    assert!(app.oci.store().enrolments().expect("store").is_empty());
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 #[tokio::test]

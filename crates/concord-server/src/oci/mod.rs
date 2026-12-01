@@ -33,6 +33,7 @@ use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 
 pub use api::routes;
+pub(crate) use enrol::ENROLLING;
 pub use enrol::{public_routes, within_harness, EnrolSetup, CODE_LIFE};
 
 /// Per PVE request of an update. Longer than the inventory's: a config PUT
@@ -357,6 +358,9 @@ impl Oci {
         let mut active = lock(&self.active);
         if let Some(j) = active.get(&key) {
             return Err(j.clone());
+        }
+        if lock(&self.enrol.changing).contains(host) {
+            return Err(enrol::ENROLLING.into());
         }
         active.insert(key.clone(), id.to_string());
         Ok(Claim { oci: self, key })

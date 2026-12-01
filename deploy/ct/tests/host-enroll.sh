@@ -64,13 +64,19 @@ curl) url=${*: -1}
 		busy) echo '{"error":"the update of guest 120 is in progress","code":"update_in_progress"}' >"$o"; printf 409 ;;
 		gone) echo '{"error":"no enrolment with this key","code":"bad_key"}' >"$o"; printf 401 ;;
 		down) exit 7 ;;
+		# The claim is kept and its answer lost; the release then works, or
+		# cannot reach the server either.
+		lost) [[ $url == */claim ]] && exit 28; echo '{"host":"pve1","removed":true}' >"$o"; printf 200 ;;
+		lostdown) exit 28 ;;
 		esac
 		exit 0
 	fi
 	read -r hdr
 	case $url in
-	*:8006/api2/json/version) [[ $hdr == "header = \"Authorization: $A=$UPD!update=$(cat "$D/secret" 2>/dev/null)\"" ]] && printf 200 || printf 401 ;;
-	*:8017/v1/binds/0) [[ $hdr == "header = \"Authorization: Bearer $(cat "$T/agenttok" 2>/dev/null)\"" ]] && printf 404 || printf 401 ;;
+	*:8006/api2/json/version) x=${hdr#"header = \"Authorization: $A=$UPD!"}; x=${x%\"}; n=${x%%=*}
+		[[ $x != "$hdr" && $n =~ ^[a-z0-9]+$ && -f $D/secret.$n && ${x#*=} == "$(cat "$D/secret.$n")" ]] && printf 200 || printf 401 ;;
+	*:8017/v1/binds/0) x=${hdr#'header = "Authorization: Bearer '}; x=${x%\"}
+		[[ $x != "$hdr" && -n $x ]] && grep -qxF -- "$x" "$T/agenttoks" 2>/dev/null && printf 404 || printf 401 ;;
 	*) exit 7 ;;
 	esac ;;
 pvesh) case "$2" in
@@ -86,7 +92,7 @@ pvesh) case "$2" in
 pveum) case "$*" in
 	'user list'*) list "$D/users" userid comment ;;
 	'user add'*) [[ ! -e $D/users/$3 ]] || exit 1; echo "$5" >"$D/users/$3" ;;
-	'user delete'*) rm "$D/users/$3"; rm -f "$D/secret"; grep -v " $3 " "$D/acl" >"$D/acl.n" || true; mv "$D/acl.n" "$D/acl" ;;
+	'user delete'*) rm "$D/users/$3"; rm -f "$D"/secret.*; grep -v " $3 " "$D/acl" >"$D/acl.n" || true; mv "$D/acl.n" "$D/acl" ;;
 	'role list'*) list "$D/roles" roleid privs ;;
 	'role add'*) [[ ! -e $D/roles/$3 ]] || exit 1; echo "$5" >"$D/roles/$3" ;;
 	'role delete'*) rm "$D/roles/$3" ;;
@@ -103,11 +109,12 @@ pveum) case "$*" in
 			[[ $u != @* ]] || { ty=group; u=${u#@}; }; [[ $u != *'!'* ]] || ty=token
 			o+=",{\"path\":\"$p\",\"ugid\":\"$u\",\"roleid\":\"$r\",\"type\":\"$ty\"}"; done <"$D/acl"; echo "[${o#,}]" ;;
 	'user permissions'*) printf '{"%s":{}}' "$5" ;;
-	'user token add'*) [[ ! -e $D/secret ]] || exit 1; h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-		s=${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20}; echo "$s" >"$D/secret"; echo "$s" >>"$T/secrets"
+	'user token add'*) [[ ! -e $D/secret.$5 ]] || exit 1; h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+		s=${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20}; echo "$s" >"$D/secret.$5"; echo "$s" >>"$T/secrets"
 		echo "{\"full-tokenid\":\"$4!$5\",\"value\":\"$s\"}" ;;
-	'user token delete'*) rm -f "$D/secret" ;;
-	'user token list'*) if [[ -e $D/montok ]]; then echo '[{"tokenid":"concord-0123abcd","comment":"concord-deploy install=concord run=0123456789abcdef"}]'; else echo '[]'; fi ;;
+	'user token delete'*) [[ -e $D/secret.$5 ]] || exit 1; rm -f "$D/secret.$5" ;;
+	'user token list'*) if [[ $4 == "$UPD" ]]; then o=; for f in "$D"/secret.*; do [[ -e $f ]] && o+=",{\"tokenid\":\"${f##*/secret.}\"}"; done; echo "[${o#,}]"
+		elif [[ -e $D/montok ]]; then echo '[{"tokenid":"concord-0123abcd","comment":"concord-deploy install=concord run=0123456789abcdef"}]'; else echo '[]'; fi ;;
 	*) exit 1 ;;
 	esac ;;
 esac
@@ -116,15 +123,27 @@ chmod +x "$T/bin/stub"
 for c in id uname hostname systemd-detect-virt systemctl pct timeout getent runuser openssl curl pvesh pveum ip; do ln -s stub "$T/bin/$c"; done
 export PATH="$T/bin:$PATH"
 
-# The agent: prints its fingerprint, and a token when it has none or rotates.
+# The agent: prints its fingerprint, and a token when it has none, rotates or
+# adds one; keeps or drops tokens by hash. The tokens it accepts are in
+# $T/agenttoks, the newest in $T/agenttok.
 cat >"$T/agent" <<'S'
 #!/usr/bin/env bash
-h=$CONCORD_AGENT_ROOT/etc/concord-agent/token.sha256
+h=$CONCORD_AGENT_ROOT/etc/concord-agent/token.sha256 k=$T/agenttoks
+printf 'agent %s\n' "$*" >>"$T/log"
 echo "fingerprint $FP"
-if [[ ! -e $h || " $* " == *" --rotate-token "* ]]; then
-	t=tok$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n'); echo hash >"$h"; echo "$t" >"$T/agenttok"; echo "$t" >>"$T/secrets"
-	echo "token $t"
-fi
+new() { t=tok$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n'); echo "$t" >"$T/agenttok"; echo "$t" >>"$T/secrets"; echo "token $t"; }
+sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+arg() { local f=$1 p= x; shift; for x; do [[ $p != "$f" ]] || { echo "$x"; return; }; p=$x; done; }
+case " $* " in
+*" --rotate-token "*) new; echo "$t" >"$k" ;;
+*" --add-token "*) new; echo "$t" >>"$k" ;;
+*" --keep-token "*) w=$(arg --keep-token "$@"); o=$(while read -r x; do [[ $(sha "$x") != "$w" ]] || echo "$x"; done <"$k")
+	[[ -n $o ]] || exit 1; echo "$o" >"$k" ;;
+*" --drop-token "*) w=$(arg --drop-token "$@"); o=$(while read -r x; do [[ $(sha "$x") == "$w" ]] || echo "$x"; done <"$k")
+	[[ -n $o ]] || exit 1; echo "$o" >"$k" ;;
+*) [[ -e $h ]] || { new; echo "$t" >"$k"; } ;;
+esac
+while read -r x; do sha "$x"; done <"$k" >"$h"
 S
 REL=$T/rel
 sums() { (cd "$REL" && sha256sum -- deploy.sh concord-agent concord-agent-install.sh concordctl concord-0.0.0-amd64.tar.xz >SHA256SUMS); }
@@ -197,7 +216,7 @@ want="/pool/concord-update $U ConcordUpdate
 [[ $(stat -c %a "$R/usr/local/sbin/concord-agent") == 755 && $(stat -c %a "$R/usr/local/bin/concordctl") == 755 ]] || fail "binaries not 0755"
 grep -q '^listen = "127.0.0.1:8017"$' "$R/etc/concord-agent/agent.toml" || fail "agent not on loopback"
 for f in node1.toml node1.update.secret node1.agent.token; do [[ $(stat -c %a "$C/$f") == 600 ]] || fail "$f not 0600"; done
-[[ $(cat "$C/node1.update.secret") == "$(cat "$T/db/secret")" && $(cat "$C/node1.agent.token") == "$(cat "$T/agenttok")" ]] || fail "secrets not stored"
+[[ $(cat "$C/node1.update.secret") == "$(cat "$T/db/secret.update")" && $(cat "$C/node1.agent.token") == "$(cat "$T/agenttok")" ]] || fail "secrets not stored"
 for l in 'node = "node1"' 'api = "127.0.0.1:8006"' "fingerprint = \"$FP\"" "token_id = \"$U!update\"" \
 	"token_secret_file = \"$C/node1.update.secret\"" 'scratch_vmid_first = 99990' 'template_storage = "local"' \
 	'backup_storage = "local"' 'pool = "concord-update"' 'platform = "linux/amd64"' 'agent_url = "https://127.0.0.1:8017"' \
@@ -265,7 +284,7 @@ bash "$REL/deploy.sh" --update-token --pool concord-update --storage local-lvm -
 bash "$REL/concord-agent-install.sh" --binary "$REL/concord-agent" --listen 127.0.0.1:8017 >/dev/null || fail "hand agent"
 D --enroll && fail "enrolled over a token whose secret it cannot have"
 grep -q 'Rerun with --rotate' "$T/err" || fail "no --rotate hint: $(cat "$T/err")"
-[[ -e $T/db/secret && -e $T/db/users/$U ]] || fail "touched the hand-made token"
+[[ -e $T/db/secret.update && -e $T/db/users/$U ]] || fail "touched the hand-made token"
 mkdir -p "$C"; printf 'token_id = "%s!update"\n' "$U" >"$C/mine.toml"
 D --enroll || fail "hand enrolled: $(cat "$T/err")"
 grep -q 'enrolled by hand' "$T/out" && [[ ! -e $C/node1.toml ]] || fail "hand config not kept"
@@ -273,7 +292,9 @@ grep -q 'enrolled by hand' "$T/out" && [[ ! -e $C/node1.toml ]] || fail "hand co
 rm "$C/mine.toml"
 D --enroll --rotate || fail "rotate: $(cat "$T/err")"
 grep -q 'replaced the update token' "$T/out" && grep -q 'replaced the agent token' "$T/out" || fail "rotate output: $(cat "$T/out")"
-[[ $(cat "$C/node1.update.secret") == "$(cat "$T/db/secret")" && $(cat "$C/node1.agent.token") == "$(cat "$T/agenttok")" ]] || fail "rotated secrets not stored"
+[[ $(cat "$C/node1.update.secret") == "$(cat "$T/db/secret.update2")" && $(cat "$C/node1.agent.token") == "$(cat "$T/agenttok")" ]] || fail "rotated secrets not stored"
+[[ ! -e $T/db/secret.update && $(cat "$T/agenttoks") == "$(cat "$T/agenttok")" ]] || fail "the old tokens were not retired"
+grep -qxF "token_id = \"$U!update2\"" "$C/node1.toml" || fail "config does not name the new token"
 no_secret_shown
 D --unenroll --updates || fail "unenroll after rotate: $(cat "$T/err")"
 nothing
@@ -333,7 +354,7 @@ bash "$REL/deploy.sh" --update-token --pool concord-update --storage local-lvm -
 bash "$REL/concord-agent-install.sh" --binary "$REL/concord-agent" --listen 127.0.0.1:8017 >/dev/null || fail "hand agent"
 echo 'VM.Allocate,VM.Audit,VM.Backup,VM.Config.Disk,VM.Config.Network,VM.Config.Options,VM.PowerMgmt' >"$T/db/roles/ConcordUpdate"
 mkdir -p "$C"; printf 'node = "node1"\ntoken_id = "%s!update"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\n' "$U" >"$C/node1.toml"
-cp "$C/node1.toml" "$T/hand.toml"; cp "$T/db/secret" "$T/hand.dbsecret"; cp "$T/agenttok" "$T/hand.agenttok"
+cp "$C/node1.toml" "$T/hand.toml"; cp "$T/db/secret.update" "$T/hand.dbsecret"; cp "$T/agenttok" "$T/hand.agenttok"
 D --enroll --dry-run || fail "hand dry run: $(cat "$T/err")"
 grep -q 'DRY-RUN: pveum role modify ConcordUpdate --privs Pool.Audit --append 1' "$T/out" || fail "dry run shows no top-up: $(cat "$T/out")"
 grep -q '^VM.Allocate' "$T/db/roles/ConcordUpdate" || fail "dry run changed the role"
@@ -342,7 +363,7 @@ FAIL="pool modify" D --enroll --add-guest 120 && fail "add-guest failure"
 D --enroll || fail "hand top-up: $(cat "$T/err")"
 grep -q 'added Pool.Audit to role ConcordUpdate' "$T/out" || fail "top-up not reported: $(cat "$T/out")"
 [[ $(cat "$T/db/roles/ConcordUpdate") == *,Pool.Audit ]] || fail "role not topped up"
-cmp -s "$C/node1.toml" "$T/hand.toml" && cmp -s "$T/db/secret" "$T/hand.dbsecret" && cmp -s "$T/agenttok" "$T/hand.agenttok" || fail "the top-up rotated or rewrote something"
+cmp -s "$C/node1.toml" "$T/hand.toml" && cmp -s "$T/db/secret.update" "$T/hand.dbsecret" && cmp -s "$T/agenttok" "$T/hand.agenttok" || fail "the top-up rotated or rewrote something"
 grep -qx 'scratch=9180-9189' "$R/var/lib/concord-enroll/state" || fail "the hand config's scratch range not recorded"
 D --enroll && grep -q '^already enrolled; nothing changed$' "$T/out" || fail "second run: $(cat "$T/out") $(cat "$T/err")"
 echo '9185 lxc node1' >>"$T/db/guests"; echo 9185 >>"$T/db/members-concord-update"
@@ -371,12 +392,12 @@ for other in "bob@$realm" "@ops" "bob@$realm!x"; do
 	echo "$old" >"$T/db/roles/ConcordUpdate"
 	mkdir -p "$C"; printf 'node = "node1"\ntoken_id = "%s!update"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\n' "$U" >"$C/node1.toml"
 	echo "/pool/concord-update $other ConcordUpdate" >>"$T/db/acl"
-	cp "$T/db/acl" "$T/shared.acl"; cp "$C/node1.toml" "$T/hand.toml"; cp "$T/db/secret" "$T/hand.dbsecret"; cp "$T/agenttok" "$T/hand.agenttok"
+	cp "$T/db/acl" "$T/shared.acl"; cp "$C/node1.toml" "$T/hand.toml"; cp "$T/db/secret.update" "$T/hand.dbsecret"; cp "$T/agenttok" "$T/hand.agenttok"
 	D --enroll && fail "topped up a role that $other also holds"
 	grep -q "granted to someone besides $U" "$T/err" || fail "no refusal for $other: $(cat "$T/err")"
 	[[ $(cat "$T/db/roles/ConcordUpdate") == "$old" ]] || fail "the role changed although $other holds it"
 	! grep -q 'role modify' "$T/log" || fail "role modify was run although $other holds the role"
-	cmp -s "$T/db/acl" "$T/shared.acl" && cmp -s "$C/node1.toml" "$T/hand.toml" && cmp -s "$T/db/secret" "$T/hand.dbsecret" && cmp -s "$T/agenttok" "$T/hand.agenttok" || fail "changed something while refusing for $other"
+	cmp -s "$T/db/acl" "$T/shared.acl" && cmp -s "$C/node1.toml" "$T/hand.toml" && cmp -s "$T/db/secret.update" "$T/hand.dbsecret" && cmp -s "$T/agenttok" "$T/hand.agenttok" || fail "changed something while refusing for $other"
 	[[ ! -e $R/var/lib/concord-enroll/state ]] || fail "recorded state while refusing for $other"
 done
 ok "the Pool.Audit top-up is refused, and nothing changes, when another user, a group or another user's token holds the role"
@@ -392,7 +413,7 @@ for name in 'my cfg.toml' $'two\nlines.toml'; do
 	grep -q 'Rerun with --rotate' "$T/err" || fail "no --rotate refusal for ${name@Q}: $(cat "$T/err")"
 	! grep -q 'enrolled by hand' "$T/out" || fail "treated ${name@Q} as the hand config"
 	! grep -Eq 'token (add|delete)' "$T/log" || fail "touched the token for ${name@Q}"
-	[[ -e $T/db/secret ]] || fail "removed the hand token for ${name@Q}"
+	[[ -e $T/db/secret.update ]] || fail "removed the hand token for ${name@Q}"
 done
 ok "a hand config whose file name is not plain is not taken as the hand config"
 
@@ -452,7 +473,7 @@ no_secret_shown
 j=$T/srv-claim.json
 v() { perl -MJSON::PP -e 'open my $f, "<", $ARGV[1] or die; local $/; my $d = decode_json(<$f>); print $d->{$ARGV[0]} // ""' "$1" "$j"; }
 [[ $(v code) == ABCDEFGHJKMNPQRSTVWX ]] || fail "code not normalised: $(v code)"
-[[ $(v update_secret) == "$(cat "$T/db/secret")" && $(v agent_token) == "$(cat "$T/agenttok")" ]] || fail "the secrets sent are not the host's"
+[[ $(v update_secret) == "$(cat "$T/db/secret.update")" && $(v agent_token) == "$(cat "$T/agenttok")" ]] || fail "the secrets sent are not the host's"
 [[ $(v agent_url) == https://192.0.2.11:8017 && $(v agent_fingerprint) == "$FP" && $(v api_fingerprint) == "$FP" ]] || fail "agent or API identity: $(cat "$j" | tr -d '\n' | sed 's/"[a-z_]*\(secret\|token\|key\|code\)":"[^"]*"//g')"
 [[ $(v node) == node1 && $(v pool) == concord-update && $(v scratch_vmid_first) == 99990 && $(v backup_storage) == local && $(v token_id) == "$U!update" ]] || fail "update settings sent"
 grep -q '"scratch_vmid_first":99990' "$j" || fail "scratch range not sent as a number"
@@ -524,8 +545,70 @@ diff -r "$C" "$T/c.local" >/dev/null || fail "the client config was not put back
 [[ -e $T/db/users/$U ]] || fail "a refusal removed the earlier enrolment's token"
 D --enroll "${SV[@]}" <<<"$CODE" || fail "server enroll of a local enrolment: $(cat "$T/err")"
 grep -q 'the host agent listens on 192.0.2.11:8017 (was 127.0.0.1:8017)' "$T/out" || fail "move not reported: $(cat "$T/out")"
-[[ $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print decode_json(<$f>)->{update_secret}' "$T/srv-claim.json") == "$(cat "$T/db/secret")" ]] || fail "the kept secret was not sent"
+[[ $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print decode_json(<$f>)->{update_secret}' "$T/srv-claim.json") == "$(cat "$T/db/secret.update")" ]] || fail "the kept secret was not sent"
 ok "--server: a local enrolment moves its agent to the server's route; a refusal puts it back"
+
+# --rotate with --server: make before break. The new token and agent token are
+# made beside the old ones and sent; the old ones are retired only after the
+# server took the new; a refusal leaves the old ones working, as they were.
+reset
+D --enroll "${SV[@]}" <<<"$CODE" || fail "enroll: $(cat "$T/err")"
+old_sec=$(cat "$T/db/secret.update") old_tok=$(cat "$T/agenttok")
+rm -rf "$T/c.before" "$T/state.before"; cp -a "$C" "$T/c.before"; cp -a "$R/var/lib/concord-enroll" "$T/state.before"
+for mode in refuse busy; do
+	SRV=$mode D --enroll "${SV[@]}" --rotate <<<"$CODE" && fail "rotated although the server refused ($mode)"
+	[[ $(cat "$T/db/secret.update") == "$old_sec" && ! -e $T/db/secret.update2 ]] || fail "$mode: the old update token was not left alone, or the new one not removed: $(ls "$T/db")"
+	[[ $(cat "$T/agenttoks") == "$old_tok" ]] || fail "$mode: the agent does not accept exactly its old token again"
+	diff -r "$C" "$T/c.before" >/dev/null || fail "$mode: the client files were not put back"
+	diff -r "$R/var/lib/concord-enroll" "$T/state.before" >/dev/null || fail "$mode: the host's record of the server changed"
+	[[ $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print decode_json(<$f>)->{token_id}' "$T/srv-claim.json") == "$U!update2" ]] || fail "$mode: the new token was not what was sent"
+	! grep -q 'token delete .* update$' "$T/log" || fail "$mode: the old token was deleted"
+	[[ ! -e $T/srv-release.json ]] || fail "$mode: asked the server to release after a refusal"
+	no_secret_shown
+done
+ok "--server --rotate: a refusal (or an update in flight on the server) leaves the old token and agent token working and the files as they were"
+
+D --enroll "${SV[@]}" --rotate <<<"$CODE" || fail "rotate with the server: $(cat "$T/err")"
+j=$T/srv-claim.json
+[[ $(v token_id) == "$U!update2" && $(v update_secret) == "$(cat "$T/db/secret.update2")" ]] || fail "the new update token was not sent"
+[[ $(v agent_token) == "$(cat "$T/agenttok")" && $(v agent_token) != "$old_tok" ]] || fail "the new agent token was not sent"
+[[ ! -e $T/db/secret.update && $(cat "$T/agenttoks") == "$(cat "$T/agenttok")" ]] || fail "the old tokens were not retired after the server took the new"
+[[ $(cat "$C/node1.update.secret") == "$(cat "$T/db/secret.update2")" && $(cat "$C/node1.agent.token") == "$(cat "$T/agenttok")" ]] || fail "client files not on the new tokens"
+grep -qxF "token_id = \"$U!update2\"" "$C/node1.toml" || fail "config does not name the new token"
+grep -q 'retired the old update token' "$T/out" && grep -q "retired the agent's old token" "$T/out" || fail "retirement not reported: $(cat "$T/out")"
+# The retire comes after the claim.
+[[ $(grep -n 'token delete' "$T/log" | cut -d: -f1) -gt $(grep -n 'enrol/claim' "$T/log" | cut -d: -f1) ]] || fail "retired before the claim"
+no_secret_shown
+D --enroll "${SV[@]}" --rotate <<<"$CODE" || fail "second rotate: $(cat "$T/err")"
+[[ $(v token_id) == "$U!update" && -e $T/db/secret.update && ! -e $T/db/secret.update2 ]] || fail "a second rotation does not move back to the first name"
+D --enroll </dev/null && grep -q '^already enrolled; nothing changed$' "$T/out" || fail "rerun after rotations: $(cat "$T/out" "$T/err")"
+ok "--server --rotate: the new tokens go to the server, then the old ones are retired; rotations alternate token names"
+
+# A claim the server kept but whose answer was lost: undo asks it, by the key
+# sent, to remove the record.
+reset
+SRV=lost D --enroll "${SV[@]}" <<<"$CODE" && fail "succeeded without the server's answer"
+[[ -e $T/srv-release.json ]] || fail "no release after a lost answer"
+k=$(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print decode_json(<$f>)->{key}' "$T/srv-claim.json")
+grep -q "\"key\":\"$k\"" "$T/srv-release.json" && ! grep -q '"host"' "$T/srv-release.json" || fail "the release is not by the claim's key alone: $(cat "$T/srv-release.json" | sed 's/"key":"[^"]*"//')"
+grep -q 'had kept the enrolment although its answer was lost; removed it again' "$T/err" || fail "lost answer not reported: $(cat "$T/err")"
+nothing
+reset
+SRV=lostdown D --enroll "${SV[@]}" <<<"$CODE" && fail "succeeded without the server's answer"
+grep -q 'may hold an enrolment of this host .*concordctl enrol remove' "$T/err" || fail "an unknown outcome is not said plainly: $(cat "$T/err")"
+nothing
+# The same during a rotation: what the server may now use is kept working.
+reset
+D --enroll "${SV[@]}" <<<"$CODE" || fail "enroll: $(cat "$T/err")"
+old_sec=$(cat "$T/db/secret.update") old_tok=$(cat "$T/agenttok")
+rm -rf "$T/c.before"; cp -a "$C" "$T/c.before"
+SRV=lostdown D --enroll "${SV[@]}" --rotate <<<"$CODE" && fail "rotated without the server's answer"
+[[ $(cat "$T/db/secret.update") == "$old_sec" && -e $T/db/secret.update2 ]] || fail "lost rotate: both tokens must be kept: $(ls "$T/db")"
+grep -qxF "$old_tok" "$T/agenttoks" && [[ $(wc -l <"$T/agenttoks") == 2 ]] || fail "lost rotate: the agent must accept both tokens"
+diff -r "$C" "$T/c.before" >/dev/null || fail "lost rotate: the client files were not put back on the old tokens"
+grep -q 'is kept beside the old one' "$T/err" || fail "lost rotate: kept tokens not explained: $(cat "$T/err")"
+no_secret_shown
+ok "--server: a claim whose answer is lost is taken back by its key; when that fails too, it is said, and a rotation keeps both tokens working"
 ok "--server: a failure undoes the run, the server's record included"
 
 echo "all host-enroll tests passed"

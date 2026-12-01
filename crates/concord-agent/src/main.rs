@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
-use concord_agent::auth::{hash_token, hex, new_token, Auth};
+use concord_agent::auth::{hash_token, hex, new_token, parse_hashes, Auth, MAX_TOKENS};
 use concord_agent::config::{Config, DEFAULT_PATH};
 use concord_agent::guest::PveHost;
 use concord_agent::hostfacts::HostFactsSource;
@@ -34,8 +34,21 @@ enum Cmd {
     /// Prints the fingerprint, and the token when one was made. An existing
     /// token is never shown again; `--rotate-token` makes a new one.
     Init {
-        #[arg(long)]
+        /// Replaces every token with a new one.
+        #[arg(long, group = "tok")]
         rotate_token: bool,
+        /// Makes a new token and keeps the ones there are, so that whatever
+        /// holds an old one goes on working until it is retired.
+        #[arg(long, group = "tok")]
+        add_token: bool,
+        /// Keeps only the token with this SHA-256 (hex): the others are
+        /// retired once its holder has it.
+        #[arg(long, group = "tok", value_name = "SHA256")]
+        keep_token: Option<String>,
+        /// Retires the token with this SHA-256 (hex), when others are left:
+        /// a token added for a handover that did not happen.
+        #[arg(long, group = "tok", value_name = "SHA256")]
+        drop_token: Option<String>,
         /// Name or address for the certificate (repeatable). Callers pin
         /// the fingerprint, so this is for people reading the certificate.
         #[arg(long)]
@@ -71,7 +84,35 @@ fn fingerprint(cert: &Path) -> anyhow::Result<String> {
         .join(":"))
 }
 
-fn init(path: &Path, rotate: bool, names: Vec<String>) -> anyhow::Result<()> {
+/// What `init` does to the token hashes.
+enum TokenOp {
+    /// A first token when there is none.
+    Keep,
+    Rotate,
+    Add,
+    KeepOnly([u8; 32]),
+    Drop([u8; 32]),
+}
+
+fn one_hash(s: &str) -> anyhow::Result<[u8; 32]> {
+    match parse_hashes(s)?.as_slice() {
+        [h] => Ok(*h),
+        _ => bail!("give one token hash"),
+    }
+}
+
+/// Replaces the hash file by renaming a complete one over it: the running
+/// agent reads it again on its next request.
+fn write_hashes(path: &Path, hashes: &[[u8; 32]]) -> anyhow::Result<()> {
+    let tmp = path.with_extension("new");
+    let _ = std::fs::remove_file(&tmp);
+    let text: String = hashes.iter().map(|h| format!("{}\n", hex(h))).collect();
+    write_new(&tmp, text.as_bytes(), 0o600)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn init(path: &Path, op: TokenOp, names: Vec<String>) -> anyhow::Result<()> {
     let dir = path.parent().context("the config path has no directory")?;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -96,17 +137,49 @@ fn init(path: &Path, rotate: bool, names: Vec<String>) -> anyhow::Result<()> {
         write_new(&c.cert, made.cert.pem().as_bytes(), 0o644)?;
     }
     let mut out = format!("fingerprint {}\n", fingerprint(&c.cert)?);
-    if rotate || !c.token_hash.exists() {
-        let token = new_token()?;
-        let tmp = c.token_hash.with_extension("new");
-        let _ = std::fs::remove_file(&tmp);
-        write_new(
-            &tmp,
-            format!("{}\n", hex(&hash_token(&token))).as_bytes(),
-            0o600,
-        )?;
-        std::fs::rename(&tmp, &c.token_hash)?;
-        out.push_str(&format!("token {token}\n"));
+    let have = if c.token_hash.exists() {
+        let t = std::fs::read_to_string(&c.token_hash)
+            .with_context(|| c.token_hash.display().to_string())?;
+        parse_hashes(&t).with_context(|| c.token_hash.display().to_string())?
+    } else {
+        Vec::new()
+    };
+    match op {
+        TokenOp::Keep if !have.is_empty() => {}
+        TokenOp::Keep | TokenOp::Rotate | TokenOp::Add => {
+            let mut keep = if matches!(op, TokenOp::Add) {
+                have
+            } else {
+                Vec::new()
+            };
+            if keep.len() >= MAX_TOKENS {
+                bail!(
+                    "{} holds {MAX_TOKENS} tokens already; retire some first (--keep-token)",
+                    c.token_hash.display()
+                );
+            }
+            let token = new_token()?;
+            keep.push(hash_token(&token));
+            write_hashes(&c.token_hash, &keep)?;
+            out.push_str(&format!("token {token}\n"));
+        }
+        TokenOp::KeepOnly(h) => {
+            if !have.contains(&h) {
+                bail!("the agent has no token with that hash; nothing retired");
+            }
+            if have.len() > 1 {
+                write_hashes(&c.token_hash, &[h])?;
+            }
+        }
+        TokenOp::Drop(h) => {
+            if have.contains(&h) {
+                let left: Vec<_> = have.into_iter().filter(|x| *x != h).collect();
+                if left.is_empty() {
+                    bail!("that is the agent's only token; not retiring it");
+                }
+                write_hashes(&c.token_hash, &left)?;
+            }
+        }
     }
     std::io::stdout().write_all(out.as_bytes())?;
     Ok(())
@@ -114,10 +187,7 @@ fn init(path: &Path, rotate: bool, names: Vec<String>) -> anyhow::Result<()> {
 
 async fn run(path: &Path) -> anyhow::Result<()> {
     let c = Config::load(path)?;
-    let auth = Auth::from_hex(
-        &std::fs::read_to_string(&c.token_hash)
-            .with_context(|| c.token_hash.display().to_string())?,
-    )?;
+    let auth = Auth::from_file(&c.token_hash)?;
     let certs = CertificateDer::pem_file_iter(&c.cert)
         .with_context(|| c.cert.display().to_string())?
         .collect::<Result<Vec<_>, _>>()?;
@@ -156,7 +226,26 @@ async fn run(path: &Path) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Init { rotate_token, name } => init(&cli.config, rotate_token, name),
+        Cmd::Init {
+            rotate_token,
+            add_token,
+            keep_token,
+            drop_token,
+            name,
+        } => {
+            let op = if rotate_token {
+                TokenOp::Rotate
+            } else if add_token {
+                TokenOp::Add
+            } else if let Some(h) = keep_token {
+                TokenOp::KeepOnly(one_hash(&h)?)
+            } else if let Some(h) = drop_token {
+                TokenOp::Drop(one_hash(&h)?)
+            } else {
+                TokenOp::Keep
+            };
+            init(&cli.config, op, name)
+        }
         Cmd::Fingerprint => {
             let c = Config::load(&cli.config)?;
             println!("{}", fingerprint(&c.cert)?);

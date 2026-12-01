@@ -122,7 +122,12 @@ fn node(oci: &Oci, host: &str, vmid: u32) -> Result<String, Rej> {
 }
 
 fn busy(job: &str) -> Response {
-    let (error, job) = if super::is_claim(job) {
+    let (error, job) = if job == super::ENROLLING {
+        (
+            "the host's enrolment is being changed; try again shortly",
+            None,
+        )
+    } else if super::is_claim(job) {
         (
             "another change to this guest is being made; try again",
             None,

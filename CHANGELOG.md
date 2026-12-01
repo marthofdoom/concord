@@ -78,16 +78,23 @@ OCI updates run from the Concord server, through its API, so the web UI and
   `[hosts.updates]` and the secrets file would hold. It is authorised by a
   one-time code an admin makes for that host (`concordctl enrol code`, the host
   page in the console, or `POST /api/v1/enrol/codes`): 15 minutes, used once,
-  read from stdin, never an argument. The server checks the update token
-  against PVE and reaches the agent before it keeps anything, keeps both
-  secrets in its state store, and turns the host's updates on without a
-  restart. `[hosts.updates]` in the configuration file wins. `--unenroll
+  read from stdin, never an argument. The server checks that the token is
+  `--enroll`'s update token and holds exactly the update roles' privileges
+  (`GET /access/permissions`), and reaches the agent, before it keeps anything;
+  it keeps both secrets in its state store, and turns the host's updates on
+  without a restart, while no job can start on the host. `--rotate` with
+  `--server` makes the new tokens beside the old ones and retires the old ones
+  only after the server has the new: a refusal leaves everything working. `[hosts.updates]` in the configuration file wins. `--unenroll
   --updates` removes the server's record first, with a key only the host has.
   `concordctl enrol status|code|remove`, `GET /api/v1/enrol`, `DELETE
   /api/v1/enrol/hosts/{host}`.
 - Host agent: `allow` in `agent.toml` lists the only addresses it accepts
   connections from (others are closed before the TLS handshake). The installer's
   `--listen` and new `--allow` now also change an installed agent.
+- Host agent: more than one token can be valid at once (`concord-agent init
+  --add-token`, `--keep-token SHA256`, `--drop-token SHA256`; installer
+  `--add-token`), and the agent reads its token hashes again when they change,
+  so a new token takes effect without a restart.
 
 ### Changed
 

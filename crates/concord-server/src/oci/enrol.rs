@@ -17,7 +17,7 @@
 //! The host keeps a key of its own (the server keeps its hash) to remove its
 //! enrolment again when it unenrols.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,7 @@ use axum::{Json, Router};
 use concord_config::HostConfig;
 use concord_harness::HarnessConfig;
 use concord_oci::update::{BindAgent, HttpAgent};
-use concord_pve::{ApiToken, Fingerprint, HttpPveClient, Method, PveApi, Secret};
+use concord_pve::{ApiToken, Fingerprint, HttpPveClient, Permissions, PveApi, Secret};
 use concord_store::Enrolment;
 use serde::Deserialize;
 use serde_json::json;
@@ -51,11 +51,35 @@ const MAX_CODES: usize = 32;
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// 20 characters of 5 bits: 100 bits, far past guessing within its life.
 const CODE_LEN: usize = 20;
-/// Wrong codes or keys, from anywhere, before the endpoint pauses.
-const MAX_FAILURES: u32 = 20;
-const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 /// Each check of what the host sent, made from the server's network.
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
+/// All of them together, the harness's connection included: a claim must
+/// answer within the router's 30 s limit, or its code would be lost.
+const VERIFY_BUDGET: Duration = Duration::from_secs(20);
+/// The update user `deploy.sh --enroll` makes, and its two token names (a
+/// rotation makes the new token beside the old, under the other name).
+// In pieces, so that no scanner takes it for a real estate's user.
+const UPDATE_USER: &str = concat!("concord-update", "@", "pve");
+const UPDATE_TOKENS: [&str; 2] = ["update", "update2"];
+/// What `deploy.sh` grants that user, role by role (keep in step with its
+/// `UPD_*_PRIVS`): on the pool, on storages, on the template storage, and on
+/// the node.
+const POOL_PRIVS: &[&str] = &[
+    "Pool.Audit",
+    "VM.Allocate",
+    "VM.Audit",
+    "VM.Backup",
+    "VM.Config.Disk",
+    "VM.Config.Network",
+    "VM.Config.Options",
+    "VM.PowerMgmt",
+];
+const STORE_PRIVS: &[&str] = &["Datastore.AllocateSpace", "Datastore.Audit"];
+const TMPL_PRIVS: &[&str] = &["Datastore.AllocateTemplate", "Datastore.Audit"];
+const NODE_PRIVS: &[&str] = &["Sys.AccessNetwork"];
+/// What stands in the guest's place in the running map while its host's
+/// enrolment changes: no job or claim starts then.
+pub(crate) const ENROLLING: &str = "enrolment";
 /// The widest scratch range `deploy.sh` makes.
 const MAX_SCRATCH: u32 = 100;
 
@@ -84,9 +108,41 @@ struct Code {
 pub(super) struct Codes {
     /// By the SHA-256 of the code: the codes themselves are not kept.
     codes: std::sync::Mutex<HashMap<[u8; 32], Code>>,
-    failures: std::sync::Mutex<Option<(Instant, u32)>>,
     /// One enrolment change at a time.
     change: tokio::sync::Mutex<()>,
+    /// Hosts whose enrolment is changing. Jobs and claims check it under
+    /// the lock of the running map, as [`Oci::hold`] sets it, so none starts
+    /// between the check that the host is idle and the swap of its updater.
+    pub(super) changing: std::sync::Mutex<HashSet<String>>,
+}
+
+/// A host held idle for an enrolment change; let go when dropped, so a
+/// request cut off by its time limit lets go too.
+struct Hold<'a> {
+    oci: &'a Oci,
+    host: String,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        lock(&self.oci.enrol.changing).remove(&self.host);
+    }
+}
+
+/// A code taken for a claim: given back when dropped, unless the claim was
+/// kept. A claim cut off by the router's time limit is dropped mid-way, and
+/// nothing is stored before its last `.await`, so the code is still good.
+struct Taken<'a> {
+    codes: &'a Codes,
+    code: Option<([u8; 32], Code)>,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if let Some((key, c)) = self.code.take() {
+            self.codes.give_back(key, c);
+        }
+    }
 }
 
 pub fn public_routes(oci: Arc<Oci>) -> Router {
@@ -151,23 +207,11 @@ fn name_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+// A wrong code or key is only logged. Counting them to pause the endpoints
+// would protect nothing (100 and 256 bits are not guessed within a code's
+// life) and would let anyone who can reach the server refuse every host's
+// real enrolment and removal.
 impl Codes {
-    /// `None` while the endpoint pauses after too many wrong codes or keys.
-    fn open(&self) -> bool {
-        match *lock(&self.failures) {
-            Some((since, n)) => since.elapsed() >= FAILURE_WINDOW || n < MAX_FAILURES,
-            None => true,
-        }
-    }
-
-    fn failed(&self) {
-        let mut f = lock(&self.failures);
-        *f = match *f {
-            Some((since, n)) if since.elapsed() < FAILURE_WINDOW => Some((since, n + 1)),
-            _ => Some((Instant::now(), 1)),
-        };
-    }
-
     /// Takes the code out, so that it is used once; [`Codes::give_back`]
     /// returns it when the enrolment it was for did not happen.
     fn take(&self, code: &str) -> Option<([u8; 32], Code)> {
@@ -189,26 +233,43 @@ impl Oci {
         self.settings.enrol.hosts.iter().find(|h| h.name == host)
     }
 
-    /// Why an enrolment of `host` must not change now: a job of the host's
-    /// is running, or an update of a guest on `node` is in flight or awaits
-    /// commit. Its journal, parked and protected lists stay valid either
-    /// way, but swapping the token or agent under it is not something to
-    /// find out about later.
-    fn busy(&self, host: &str, node: &str) -> Option<String> {
-        if let Some(((_, vmid), job)) = lock(&self.active)
-            .iter()
-            .find(|((h, _), j)| h == host && !super::is_claim(j))
+    /// Holds `host` idle while its enrolment changes: from here until the
+    /// hold is dropped, no job or claim starts on it. With `check`, refused
+    /// when a job of the host's is running, or an update of a guest on
+    /// `node` is in flight or awaits commit: its journal, parked and
+    /// protected lists stay valid either way, but swapping the token or
+    /// agent under it is not something to find out about later.
+    fn hold(&self, host: &str, node: &str, check: bool) -> Result<Hold<'_>, String> {
         {
-            return Some(format!("job {job} is running for guest {vmid}"));
+            // The running map's lock, as `start` and `claim` take it before
+            // they look at `changing`.
+            let active = lock(&self.active);
+            if check {
+                if let Some(((_, vmid), job)) = active
+                    .iter()
+                    .find(|((h, _), j)| h == host && !super::is_claim(j))
+                {
+                    return Err(format!("job {job} is running for guest {vmid}"));
+                }
+            }
+            lock(&self.enrol.changing).insert(host.to_string());
         }
-        journals(&self.settings.journal_dir)
-            .into_iter()
-            .find(|(n, _, _)| n == node)
-            .map(|(_, vmid, _)| {
-                format!(
+        let held = Hold {
+            oci: self,
+            host: host.to_string(),
+        };
+        // Journals are written by jobs, and none can start now.
+        if check {
+            if let Some((_, vmid, _)) = journals(&self.settings.journal_dir)
+                .into_iter()
+                .find(|(n, _, _)| n == node)
+            {
+                return Err(format!(
                     "the update of guest {vmid} is in progress or awaits commit; finish it first"
-                )
-            })
+                ));
+            }
+        }
+        Ok(held)
     }
 
     /// The updater an enrolment gives, without checking that its
@@ -316,15 +377,9 @@ impl Oci {
 
     /// Removes the host's enrolment and turns its updates off.
     fn unenrol(&self, host: &str, node: &str, force: bool) -> Result<(), Rej> {
-        if !force {
-            if let Some(why) = self.busy(host, node) {
-                return Err(Box::new(coded(
-                    StatusCode::CONFLICT,
-                    "update_in_progress",
-                    why,
-                )));
-            }
-        }
+        let _held = self
+            .hold(host, node, !force)
+            .map_err(|why| Box::new(coded(StatusCode::CONFLICT, "update_in_progress", why)))?;
         match self.store.remove_enrolment(host) {
             Ok(_) => {}
             Err(e) => {
@@ -676,19 +731,11 @@ fn check_form(c: &ClaimBody) -> Result<(), Rej> {
 
 async fn claim(State(oci): State<Arc<Oci>>, peer: Option<Extension<Peer>>, raw: Bytes) -> Response {
     let from = peer.map(|Extension(p)| p.0.ip().to_string());
-    if !oci.enrol.open() {
-        return coded(
-            StatusCode::TOO_MANY_REQUESTS,
-            "throttled",
-            "too many wrong codes or keys; try again in a minute",
-        );
-    }
     let c: ClaimBody = match parse(&raw) {
         Ok(c) => c,
         Err(r) => return *r,
     };
     let Some((key, code)) = oci.enrol.take(&c.code) else {
-        oci.enrol.failed();
         tracing::warn!(from = ?from, "enrolment refused: a wrong, used or expired code");
         return coded(
             StatusCode::UNAUTHORIZED,
@@ -698,8 +745,13 @@ async fn claim(State(oci): State<Arc<Oci>>, peer: Option<Extension<Peer>>, raw: 
     };
     let host = code.host.clone();
     let by = code.by.clone();
+    let mut taken = Taken {
+        codes: &oci.enrol,
+        code: Some((key, code)),
+    };
     match enrol(&oci, &host, &by, c).await {
         Ok(replaced) => {
+            taken.code = None;
             tracing::info!(target: "audit", user = %by, action = "enrol", %host, from = ?from, replaced, "enrol");
             Json(json!({
                 "host": host,
@@ -712,7 +764,7 @@ async fn claim(State(oci): State<Arc<Oci>>, peer: Option<Extension<Peer>>, raw: 
         Err(r) => {
             // A refusal for what the host sent leaves the code usable, so a
             // corrected run needs no new one.
-            oci.enrol.give_back(key, code);
+            drop(taken);
             tracing::warn!(%host, from = ?from, status = %r.status(), "enrolment refused");
             *r
         }
@@ -758,36 +810,39 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
             "the inventory has not completed its first cycle; try again shortly",
         )));
     };
-    if let Some(n) = snap
+    // The node is what journals and the busy check go by, so one the
+    // inventory has not confirmed is never stored.
+    let Some(n) = snap
         .hosts
         .iter()
         .find(|x| x.name == host)
         .and_then(|x| x.node.as_deref())
-    {
-        if n != c.node {
-            return Err(Box::new(coded(
-                StatusCode::CONFLICT,
-                "node_mismatch",
-                format!(
-                    "{host} is node {n} in the inventory, and this host says it is {}",
-                    c.node
-                ),
-            )));
-        }
+    else {
+        return Err(Box::new(coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node_unknown",
+            format!("the inventory has not read {host}'s node yet (it may be unreachable from the server); try again shortly"),
+        )));
+    };
+    if n != c.node {
+        return Err(Box::new(coded(
+            StatusCode::CONFLICT,
+            "node_mismatch",
+            format!(
+                "{host} is node {n} in the inventory, and this host says it is {}",
+                c.node
+            ),
+        )));
     }
     let before = oci
         .store
         .enrolment(host)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if before.is_some() {
-        if let Some(why) = oci.busy(host, &c.node) {
-            return Err(Box::new(coded(
-                StatusCode::CONFLICT,
-                "update_in_progress",
-                why,
-            )));
-        }
-    }
+    // Held from before the checks until after the swap: a job started in
+    // between would run on credentials and settings that are being replaced.
+    let _held = oci
+        .hold(host, &c.node, before.is_some())
+        .map_err(|why| Box::new(coded(StatusCode::CONFLICT, "update_in_progress", why)))?;
     let e = Enrolment {
         host: host.to_string(),
         node: c.node,
@@ -807,11 +862,27 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
         enrolled_by: by.to_string(),
     };
     let refused = |code: &str, why: String| coded(StatusCode::UNPROCESSABLE_ENTITY, code, why);
-    let updater = oci
-        .updater_for(&e)
+    token_is_concords(&e.token_id).map_err(|why| refused("wrong_token", why))?;
+    let checked = async {
+        let updater = oci
+            .updater_for(&e)
+            .await
+            .map_err(|why| Box::new(refused("refused", why)))?;
+        verify(h, &e).await?;
+        Ok::<_, Rej>(updater)
+    };
+    let updater = tokio::time::timeout(VERIFY_BUDGET, checked)
         .await
-        .map_err(|why| refused("refused", why))?;
-    verify(h, &e).await?;
+        .map_err(|_| {
+            refused(
+                "verify_timeout",
+                format!(
+                    "checking the update token and the agent took longer than {} s",
+                    VERIFY_BUDGET.as_secs()
+                ),
+            )
+        })??;
+    // Nothing is awaited from here to the swap.
     oci.store
         .put_enrolment(&e)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -836,17 +907,16 @@ async fn verify(h: &HostConfig, e: &Enrolment) -> Result<(), Rej> {
         VERIFY_TIMEOUT,
     )
     .map_err(|w| refused("refused", w.to_string()))?;
-    pve.request(Method::Get, "/version", &[])
-        .await
-        .map_err(|w| {
-            refused(
-                "token_refused",
-                format!(
-                    "the server could not use the update token at {}: {w}",
-                    h.api_url
-                ),
-            )
-        })?;
+    let perms = pve.permissions(None).await.map_err(|w| {
+        refused(
+            "token_refused",
+            format!(
+                "the server could not use the update token at {}: {w}",
+                h.api_url
+            ),
+        )
+    })?;
+    check_privileges(&perms, e).map_err(|(code, why)| refused(code, why))?;
     let fp: Fingerprint = e
         .agent_fingerprint
         .parse()
@@ -865,10 +935,104 @@ async fn verify(h: &HostConfig, e: &Enrolment) -> Result<(), Rej> {
     Ok(())
 }
 
+/// Only the update token `deploy.sh --enroll` makes is taken: a token of
+/// another user may hold any privileges, and would be used for every write.
+fn token_is_concords(token_id: &str) -> Result<(), String> {
+    match token_id.split_once('!') {
+        Some((user, name)) if user == UPDATE_USER && UPDATE_TOKENS.contains(&name) => Ok(()),
+        _ => Err(format!(
+            "the token {token_id} is not the update token deploy.sh --enroll makes ({UPDATE_USER}!{})",
+            UPDATE_TOKENS.join(" or !")
+        )),
+    }
+}
+
+/// The token's privileges, as PVE reports them for it, against what
+/// `deploy.sh` grants: all of those on the enrolment's pool, storages and
+/// node, and nothing else anywhere. Too few would fail in the middle of a
+/// first update; more would be used for writes without anyone noticing.
+fn check_privileges(p: &Permissions, e: &Enrolment) -> Result<(), (&'static str, String)> {
+    let pool = format!("/pool/{}", e.pool);
+    let node = format!("/nodes/{}", e.node);
+    let mut missing = Vec::new();
+    for (path, privs) in [
+        (pool.clone(), POOL_PRIVS),
+        (format!("/storage/{}", e.template_storage), TMPL_PRIVS),
+        (format!("/storage/{}", e.backup_storage), STORE_PRIVS),
+        (node.clone(), NODE_PRIVS),
+    ] {
+        missing.extend(
+            privs
+                .iter()
+                .filter(|p2| !p.has(&path, p2))
+                .map(|p2| format!("{p2} on {path}")),
+        );
+    }
+    let mut extra = Vec::new();
+    for (path, privs) in &p.0 {
+        let allowed: &[&[&str]] = if *path == pool {
+            &[POOL_PRIVS]
+        } else if path
+            .strip_prefix("/vms/")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            // The pool's guests, as PVE lists them for a pool grant.
+            &[POOL_PRIVS]
+        } else if path
+            .strip_prefix("/storage/")
+            .is_some_and(|s| !s.is_empty() && !s.contains('/'))
+        {
+            &[STORE_PRIVS, TMPL_PRIVS]
+        } else if *path == node {
+            &[NODE_PRIVS]
+        } else {
+            &[]
+        };
+        extra.extend(
+            privs
+                .keys()
+                .filter(|p2| !allowed.iter().any(|a| a.contains(&p2.as_str())))
+                .map(|p2| format!("{p2} on {path}")),
+        );
+    }
+    let list = |v: Vec<String>| {
+        let n = v.len();
+        let mut v = v;
+        v.truncate(8);
+        let more = if n > 8 {
+            format!(" and {} more", n - 8)
+        } else {
+            String::new()
+        };
+        format!("{}{more}", v.join(", "))
+    };
+    if !extra.is_empty() {
+        return Err((
+            "token_too_wide",
+            format!(
+                "the update token holds more than updates need ({}); enrol with the token deploy.sh --enroll makes, and remove grants made by hand",
+                list(extra)
+            ),
+        ));
+    }
+    if !missing.is_empty() {
+        return Err((
+            "token_lacks_privileges",
+            format!(
+                "the update token lacks what updates need ({}); rerun deploy.sh --enroll on the host",
+                list(missing)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReleaseBody {
-    host: String,
+    /// Left out by a host whose claim's answer was lost: it does not know
+    /// the name the server took the code for, and the key finds the record.
+    host: Option<String>,
     key: Zeroizing<String>,
     #[serde(default)]
     force: bool,
@@ -881,44 +1045,37 @@ async fn release(
     raw: Bytes,
 ) -> Response {
     let from = peer.map(|Extension(p)| p.0.ip().to_string());
-    if !oci.enrol.open() {
-        return coded(
-            StatusCode::TOO_MANY_REQUESTS,
-            "throttled",
-            "too many wrong codes or keys; try again in a minute",
-        );
-    }
     let b: ReleaseBody = match parse(&raw) {
         Ok(b) => b,
         Err(r) => return *r,
     };
     let _one = oci.enrol.change.lock().await;
-    let e = match oci.store.enrolment(&b.host) {
-        Ok(e) => e,
+    let candidates = match &b.host {
+        Some(h) => oci.store.enrolment(h).map(|e| e.into_iter().collect()),
+        None => oci.store.enrolments(),
+    };
+    let candidates: Vec<Enrolment> = match candidates {
+        Ok(c) => c,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     // A host that is not enrolled and a wrong key get the same answer.
-    let matches = key_ok(&b.key)
-        && e.as_ref().is_some_and(|e| {
-            same(
-                hex(&sha256(&b.key.to_ascii_lowercase())).as_bytes(),
-                e.key_sha256.as_bytes(),
-            )
-        });
-    let Some(e) = e.filter(|_| matches) else {
-        oci.enrol.failed();
-        tracing::warn!(host = %b.host, from = ?from, "unenrolment refused: no enrolment with this key");
+    let presented = hex(&sha256(&b.key.to_ascii_lowercase()));
+    let found = candidates
+        .into_iter()
+        .find(|e| key_ok(&b.key) && same(presented.as_bytes(), e.key_sha256.as_bytes()));
+    let Some(e) = found else {
+        tracing::warn!(host = ?b.host, from = ?from, "unenrolment refused: no enrolment with this key");
         return coded(
             StatusCode::UNAUTHORIZED,
             "bad_key",
             "this server holds no enrolment of that host with this key",
         );
     };
-    if let Err(r) = oci.unenrol(&b.host, &e.node, b.force) {
+    if let Err(r) = oci.unenrol(&e.host, &e.node, b.force) {
         return *r;
     }
-    tracing::info!(target: "audit", user = "host", action = "unenrol", host = %b.host, from = ?from, force = b.force, "enrol");
-    Json(json!({ "host": b.host, "removed": true })).into_response()
+    tracing::info!(target: "audit", user = "host", action = "unenrol", host = %e.host, from = ?from, force = b.force, "enrol");
+    Json(json!({ "host": e.host, "removed": true })).into_response()
 }
 
 #[cfg(test)]
@@ -959,12 +1116,137 @@ mod tests {
     }
 
     #[test]
-    fn too_many_failures_pause_the_endpoint() {
+    fn a_dropped_claim_gives_its_code_back_and_a_kept_one_does_not() {
         let s = Codes::default();
-        for _ in 0..MAX_FAILURES {
-            assert!(s.open());
-            s.failed();
+        let code = new_code().unwrap();
+        let key = sha256(&normalise(&code).unwrap());
+        let mk = || Code {
+            host: "h1".into(),
+            expires: Instant::now() + CODE_LIFE,
+            expires_at: 0,
+            by: "user1".into(),
+        };
+        lock(&s.codes).insert(key, mk());
+        let t = Taken {
+            codes: &s,
+            code: s.take(&code),
+        };
+        assert!(s.take(&code).is_none());
+        drop(t);
+        let mut t = Taken {
+            codes: &s,
+            code: s.take(&code),
+        };
+        assert!(t.code.is_some(), "given back");
+        t.code = None;
+        drop(t);
+        assert!(s.take(&code).is_none());
+    }
+
+    fn perms(v: serde_json::Value) -> Permissions {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn enrolment() -> Enrolment {
+        Enrolment {
+            host: "h1".into(),
+            node: "node1".into(),
+            token_id: format!("{UPDATE_USER}!update"),
+            update_secret: String::new().into(),
+            pool: "pool1".into(),
+            scratch_vmid_first: 9180,
+            scratch_vmid_last: 9183,
+            template_storage: "local".into(),
+            backup_storage: "local".into(),
+            platform: "linux/amd64".into(),
+            agent_url: String::new(),
+            agent_fingerprint: String::new(),
+            agent_token: String::new().into(),
+            key_sha256: String::new(),
+            enrolled_at: 0,
+            enrolled_by: String::new(),
         }
-        assert!(!s.open());
+    }
+
+    fn granted() -> serde_json::Value {
+        let all = |p: &[&str]| -> serde_json::Value {
+            p.iter()
+                .map(|x| ((*x).to_string(), json!(1)))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let mut st = all(STORE_PRIVS);
+        st["Datastore.AllocateTemplate"] = json!(1);
+        json!({
+            "/": {},
+            "/pool/pool1": all(POOL_PRIVS),
+            "/vms/120": all(POOL_PRIVS),
+            "/storage/local": st,
+            "/storage/local-lvm": all(STORE_PRIVS),
+            "/nodes/node1": all(NODE_PRIVS),
+        })
+    }
+
+    #[test]
+    fn the_token_must_be_concords_with_exactly_the_update_grants() {
+        let id = |u: &str, realm: &str, t: &str| format!("{u}@{realm}!{t}");
+        assert!(token_is_concords(&id("concord-update", "pve", "update")).is_ok());
+        assert!(token_is_concords(&id("concord-update", "pve", "update2")).is_ok());
+        for t in [
+            id("root", "pam", "x"),
+            id("concord-update", "pve", "other"),
+            id("concord-update", "pam", "update"),
+            "x".into(),
+        ] {
+            assert!(token_is_concords(&t).is_err(), "{t}");
+        }
+        let e = enrolment();
+        assert_eq!(check_privileges(&perms(granted()), &e), Ok(()));
+
+        let mut g = granted();
+        g["/"] = json!({ "Sys.Modify": 1 });
+        let (code, why) = check_privileges(&perms(g), &e).unwrap_err();
+        assert_eq!(code, "token_too_wide");
+        assert!(why.contains("Sys.Modify on /"), "{why}");
+        let mut g = granted();
+        g["/pool/other"] = json!({ "VM.Allocate": 1 });
+        assert_eq!(
+            check_privileges(&perms(g), &e).unwrap_err().0,
+            "token_too_wide"
+        );
+        let mut g = granted();
+        g["/vms/120"]["Sys.Console"] = json!(1);
+        assert_eq!(
+            check_privileges(&perms(g), &e).unwrap_err().0,
+            "token_too_wide"
+        );
+        let mut g = granted();
+        g["/vms"] = json!({ "VM.Audit": 1 });
+        assert_eq!(
+            check_privileges(&perms(g), &e).unwrap_err().0,
+            "token_too_wide"
+        );
+
+        let mut g = granted();
+        g["/pool/pool1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Pool.Audit");
+        let (code, why) = check_privileges(&perms(g), &e).unwrap_err();
+        assert_eq!(code, "token_lacks_privileges");
+        assert!(why.contains("Pool.Audit on /pool/pool1"), "{why}");
+        let mut g = granted();
+        g.as_object_mut().unwrap().remove("/nodes/node1");
+        assert_eq!(
+            check_privileges(&perms(g), &e).unwrap_err().0,
+            "token_lacks_privileges"
+        );
+        // A read-only token: authenticates, holds nothing an update needs.
+        assert_eq!(
+            check_privileges(&perms(json!({ "/": {} })), &e)
+                .unwrap_err()
+                .0,
+            "token_lacks_privileges"
+        );
     }
 }
