@@ -1,0 +1,55 @@
+# A board profile: what the slot image says about the board it was built for. The appliance
+# daemon reads it from /usr/share/concord/board.toml (`board_profile` in agent.toml) and joins it
+# with what the kernel reports to fill `board` and `identity` on the node card
+# (docs/APPLIANCE-API.md). Everything here is a fact no kernel interface gives. A second kind of
+# board is a second file; nothing board-specific is compiled into the daemon.
+#
+# The values below are an example, not a real board.
+
+# The profile's name and the board's model, as the node card shows them.
+profile = "example-board"
+model = "Example Board 1"
+# Optional: the SoC, and the instruction-set level it implements. With `isa_level` the card also
+# lists the CPU features the kernel reports.
+soc = "Example SoC"
+isa_level = "armv8.0-a"
+
+# The interface whose MAC address is unique to the board. With the certificate fingerprint it is
+# the board's identity.
+base_mac_ifname = "end0"
+
+# Optional: the bridge guests attach to, when the image builds one.
+bridge = "br0"
+
+# One entry per port, with the label printed on the case. At most one is the uplink the guest
+# bridge is built over.
+[[ports]]
+label = "WAN"
+ifname = "lan1"
+kind = "switch_port"
+uplink = true
+
+[[ports]]
+label = "LAN"
+ifname = "lan0"
+kind = "switch_port"
+
+[[usb_ports]]
+label = "USB"
+bus = "usb1"
+max_mbps = 5000
+
+# A board with Wi-Fi lists its radios; one without leaves this out.
+# [[radios]]
+# ifname = "wlan0"
+# bands = ["2.4", "5"]
+# mode = "client"
+# calibration_backed_up = true
+
+# The board's boot control: its slots, the trial deadline and the commands it has. The card adds
+# the version, which names the build of the script on the board.
+[bootctl]
+kind = "concord-bootctl"
+slots = ["A", "B"]
+trial_deadline_s = 600
+commands = ["install", "set-trial", "cancel-trial", "ack", "script-check"]

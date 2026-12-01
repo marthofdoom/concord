@@ -1,0 +1,9 @@
+  pool: tp
+ state: ONLINE
+config:
+
+	NAME                                      STATE     READ WRITE CKSUM
+	tp                                        ONLINE       0     0     0
+	  usb-QEMU_QEMU_HARDDISK_ZEDTEST0001-0:0  ONLINE       0     0     0
+
+errors: No known data errors

@@ -1,0 +1,12 @@
+  pool: tp
+ state: SUSPENDED
+status: One or more devices are faulted in response to IO failures.
+action: Make sure the affected devices are connected, then run 'zpool clear'.
+   see: https://openzfs.github.io/openzfs-docs/msg/ZFS-8000-HC
+config:
+
+	NAME                                      STATE     READ WRITE CKSUM
+	tp                                        ONLINE       0     0     0
+	  usb-QEMU_QEMU_HARDDISK_ZEDTEST0001-0:0  ONLINE       3     2     0
+
+errors: 4 data errors, use '-v' for a list

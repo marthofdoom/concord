@@ -9,10 +9,13 @@
 //! refuses unless the guest is stopped, the source is a real directory
 //! reached without symlinks, and the store has room for a full copy.
 
+pub mod appliance;
 pub mod auth;
 pub mod config;
 pub mod fsops;
 pub mod guest;
 pub mod hostfacts;
 pub mod http;
+pub mod runner;
+pub mod setup;
 pub mod store;

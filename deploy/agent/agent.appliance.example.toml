@@ -1,0 +1,56 @@
+# concord-agent on an island appliance (docs/APPLIANCE.md, docs/APPLIANCE-API.md).
+#
+# `concord-agent --config /state/concord/agent/agent.toml init --role appliance ...` writes this
+# file; it is shown here with every key. The root of an appliance is read-only and replaced by
+# every update, so the file and everything it names that must persist live under /state.
+#
+# Keys of the PVE role (token_hash, store, lxc_config_dir, pct, cp, margin_bytes,
+# required_modules) are refused in an appliance's config.
+
+role = "appliance"
+
+# The address and port the API listens on.
+listen = "0.0.0.0:8017"
+
+# The only addresses a connection is accepted from: the Concord addresses of the full hosts. An
+# empty or absent list admits no caller but the board itself (the PVE role's empty list admits
+# any; the appliance's does not).
+allow = ["192.0.2.20", "192.0.2.21"]
+
+# The certificate callers pin (0644) and its key (0600), made on the board by `init`.
+cert = "/state/concord/agent/tls.pem"
+key = "/state/concord/agent/tls.key"
+
+[appliance]
+# Hex SHA-256 of the inventory (read) token and of the action (write) token, one file each, 0600.
+# The controller makes the tokens; the board only ever holds these hashes. They must differ.
+inventory_hash = "/state/concord/agent/tokens/inventory.sha256"
+action_hash = "/state/concord/agent/tokens/action.sha256"
+
+# Everything below is optional and shown with its default: what the slot image ships.
+
+# The daemon's own state: guests/<vmid>.conf (guest definitions, pct format), fenced, hostid.
+state_dir = "/state/concord"
+# The persistent filesystem the health gate checks: mounted, read-write, more than 50 MiB free.
+state_mount = "/state"
+# Written once every health check passes; the boot-confirm unit ends a trial boot on it.
+healthy_file = "/run/concord/healthy"
+# What the image says about the board it was built for (see board.example.toml).
+board_profile = "/usr/share/concord/board.toml"
+# LXC's lxc.lxcpath. A running container has the command socket @<lxc_path>/<vmid>/command.
+lxc_path = "/state/lxc"
+# The cgroup2 mount; a running container's figures are read from lxc.payload.<vmid> in it.
+cgroup_root = "/sys/fs/cgroup"
+# Where lxc-start, lxc-info and lxc-stop are.
+lxc_bin_dir = "/usr/bin"
+# The board's boot control, and the unit that confirms a boot (script-check is trusted only once
+# that unit has finished).
+bootctl = "/usr/sbin/concord-bootctl"
+boot_confirm_unit = "concord-boot-confirm.service"
+# Host tools, each run with a deadline and a bound on its output.
+systemctl = "/usr/bin/systemctl"
+zpool = "/usr/sbin/zpool"
+zfs = "/usr/sbin/zfs"
+modprobe = "/usr/sbin/modprobe"
+# Makes the board's ZFS hostid in <state_dir>/hostid at enrolment.
+zgenhostid = "/usr/sbin/zgenhostid"

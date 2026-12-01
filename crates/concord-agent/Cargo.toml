@@ -36,7 +36,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 subtle = "2"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread", "signal", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
@@ -44,4 +44,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# The appliance routes are checked against the controller's own decoders and config filter.
+concord-inventory = { path = "../concord-inventory" }
+concord-pve = { path = "../concord-pve" }
 tempfile = "3"
