@@ -1,12 +1,75 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-01)
 
-OCI updates run from the Concord server, through its API, so the web UI and
-`concordctl` take the same path (CON-9, and the part of CON-14 updates need).
+OCI updates run from the Concord server, through its API and the web console,
+so the console and `concordctl` take the same path (CON-9, and the part of
+CON-14 updates need). Around it, the groundwork for migration and balancing:
+pinning, pressure history, a migration preflight, guest leases, and new host
+agent facts. Nothing here moves a guest yet: the preflight only reads.
+
+### Upgrading from 0.2.3
+
+- Upgrade the server's container with `deploy.sh --upgrade` and the 0.3.0
+  template; re-run `concord-agent-install.sh` from this release on each host,
+  checked against `SHA256SUMS`. The agent keeps its token, certificate and
+  config. An agent left on 0.2.3 still works for updates, but has no host
+  report (so no host PSI or pressure history for that host) and no bind path
+  check.
+- The state directory gains migrations 2 to 4 of `concord.db` (placement
+  rules, enrolments, leases), applied automatically and transactionally at the
+  first start; a store from a newer Concord is still refused. `samples.db`, the
+  pressure history, is a new file beside it, created when the sampler first
+  runs. 0.2.3 refuses a `concord.db` migrated by 0.3.0, so copy the state
+  directory first if you may roll back.
+- The agent's token hash file may now hold several hashes, one per line, and is
+  read again when it changes. Existing single-token files work as they are.
+- To bring a host under the server in one step, run `deploy.sh --enroll
+  --server https://ADDR:8010` on it with a one-time code from `concordctl
+  enrol code --host NAME`, the host page in the console, or `POST
+  /api/v1/enrol/codes`. A `[hosts.updates]` section by hand keeps working and
+  wins over an enrolment.
+- Migration preflight needs an optional `[hosts.migrate] token_id` and its
+  secret per host; without it the preflight's privilege checks report that no migration token
+  is configured. See docs/DEPLOY.md for the role the token needs.
 
 ### Added
 
+- Web console: an Updates view with per-host enablement, a guest table (image,
+  current and latest digest, update badge, state, last update, parked volumes)
+  and a guest page with bind classification, history, adopt, check, plan,
+  update, commit, rollback, recover and discard-parked, each with a
+  confirmation, and job progress polled every 2 seconds. A read-only user sees
+  everything with the actions disabled and the reason.
+- Migration preflight (CON-11), read-only: `GET
+  /api/v1/guests/{host}/{vmid}/migrate/preflight?target=HOST` (admin and
+  read-only users), `concordctl migrate check --guest HOST/VMID --target HOST
+  [--json]` (non-zero exit when the guest cannot move) and a "Move..." section
+  on the guest page, run on demand. It reports named checks, each with a
+  status, a reason and a fix, and a plan (live, offline or restart) for
+  storages and sizes against the target's free space, bridges, CPU and QEMU
+  versions, bind and device mounts, the token's privileges on both hosts,
+  memory headroom, locks, HA, replication, snapshots, linked clones, VMID
+  availability, and the guest's pins. It never fails as a whole: a read that
+  fails is a failed check with its reason. Containers with bind or device
+  mount points fail until the agent re-bind path exists (not built yet).
+  The checks read from the server's inventory token and, for privileges,
+  from an optional `[hosts.migrate]` token (`token_id`; secret under
+  `"<host>/migrate"` or `CONCORD_MIGRATE_TOKEN_<HOST>`). Nothing is stored and
+  nothing moves.
+- Host agent: `GET /v1/host/report` (PSI, memory, KSM, ZFS ARC, CPU model and
+  flags, per-disk scheduler, per-NIC speed and state, uptime, boot id, and
+  whether the modules named by the new `required_modules` key in `agent.toml`
+  are loaded; unreadable facts are null, never an error) and `GET
+  /v1/paths/{vmid}/{mpN}` (whether a guest's bind source exists on the host;
+  the path comes from the guest's config, never from the caller).
+- Typed PVE reads for migration planning in `concord-pve` (node status, node
+  storages, bridges, QEMU and container status with pressure, task log,
+  token permissions, stop task), checked against captured PVE 9.2.28
+  responses; and `concord-core`'s address ranking (CON-10) that picks the best
+  address of a host from its candidates and the local networks: same subnet
+  first, then private LAN, public, overlay and IPv6. Library code, used by the
+  preflight; no new endpoint of its own.
 - Guest leases (CON-16): one lease per guest in `concord.db` (table
   `lease`: holder, purpose, expiry, term), so OCI updates and the later
   migration, balancing and backup jobs of one Concord keep out of each other's
