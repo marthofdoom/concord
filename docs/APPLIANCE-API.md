@@ -322,28 +322,46 @@ a report with `PoolOwnership::apply(report) -> ApplyOutcome`, for every report, 
 - a lower txg, or the same txg from the owner itself (a replay): `Ignored`; a late report from a host that
   was cut off therefore changes nothing;
 - the same txg from two different hosts: `SplitBrain`. Both imported the same on-disk state, which only a
-  pool reachable by more than one host allows. The record is left unchanged and the controller alerts; fence
-  evidence decides who keeps the pool;
-- a report without `txg` (a host that could not read it, such as an older agent), or a record without one,
-  from another host: `Unordered`. It never changes the owner across hosts; the controller alerts, because
-  the owner may be wrong. The same host's report without a txg changes nothing, and a record that has no
-  txg takes its owner's first txg. A pool with no record yet takes the first report as it comes.
+  pool reachable by more than one host allows. The owner is left unchanged and the record is **contested**;
+- a report without `txg` (a host that could not read it, such as an older agent) from another host against a
+  record that has one: `Unordered`; a record that has no txg and another host's report (with or without one):
+  also `Unordered`, with the contest reason `no_txg_record`. The owner is never changed across hosts and the
+  record is **contested**, because the owner may be wrong. The same host's report without a txg changes
+  nothing, and a record that has no txg takes its owner's first txg. A pool with no record yet takes the first
+  report as it comes.
+
+**Contested pools.** `PoolOwnership.contested` is `{since, reason: unordered|split_brain|no_txg_record, hosts}`
+(`hosts` are the hostids: the owner on record and every host that reported against it). While it is set,
+`should_force_export` is false for every host: no agent force-exports the pool, the asking host's included and
+the recorded owner's. The controller's alert for the pool stays open
+and names every host in `hosts`; the agents do nothing. A later higher-txg report still orders the owner but
+never clears the contest. Only an explicit decision does, through `PoolOwnership::resolve(decision)`: an
+operator's call (`keep_hostid`, `by`) or fence evidence (a confirmed fence record `id` for `fenced_hostid`, with
+`keep_hostid` keeping the pool). The kept host must be one of the contested hosts. The decision is recorded on
+the record (`resolved: {contest, decision, at}`) and the previous owner is ineligible until it confirms, as for
+any owner change. Force-export stays possible only for a clear, txg-ordered, uncontested record naming another
+owner. The route that carries a decision is open for C3/C8.
 The owner is never derived from which host lists the pool as imported: in the stale-host case both do.
 
-*Where the txg comes from.* `zdb -u <pool>` ("Display the current uberblock", zdb(8) `-u`, OpenZFS 2.4.4
-as installed on the reference PVE host) after the import completes; the uberblock's `txg` field is the
-value. The ordering relies on the pool's txg never going backwards across imports, and on a read-write import
-advancing it [verify: not shown here]. Also not proven here [verify]: no pool is imported on the machine this contract was written on, so
-the exact output line to parse (`txg = N` in the uberblock dump) and the claim that the active uberblock
-read right after import already includes that import's own writes were not run. The alternative
-`/proc/spl/kstat/zfs/<pool>/txgs` (OpenZFS `spa_stats.c`) is also unproven here. A txg read slightly
-after the import can only be higher, which does not change who imported later; settle the source on the
-nested estate before C3 and C8 depend on it.
+*Where the txg comes from.* The pool's last **synced** txg, read after the import's own writes have synced:
+`zpool sync <pool>` (zpool-sync(8): "forces all in-core dirty data to be written to the primary pool storage"),
+then `zdb -e -p /dev/disk/by-id -u <pool>` (zdb(8) `-u` "Display the current uberblock"; `-e` "Operate on an
+exported pool, not present in /etc/zfs/zpool.cache", `-p` the device search path). Pools are imported with
+`cachefile=none`, so they are not in `zpool.cache` and plain `zdb -u <pool>` cannot find them; `-e -p` makes it
+read the uberblock from the devices. The uberblock's `txg` field is the value. All man pages as installed on
+the reference PVE host (OpenZFS 2.4.4). It is **not** the kstat TXGs table (`/proc/spl/kstat/zfs/<pool>/TXGs`,
+zfs(4) `zfs_txg_history`: statistics for the latest TXGs), which also lists txgs that are still open and may
+never reach disk. [verify on the nested estate before C3 and C8 depend on it: no pool exists on the machine this
+contract was written on, so none of this was run. Still to confirm: that `zdb -e -p ... -u` works on a pool
+that is imported and live, the exact output line to parse (`txg = N` in the uberblock dump), that a read-write
+import advances the txg, and that `zpool sync` leaves the uberblock at the import's own txg.] The ordering
+relies on the synced txg never going backwards across imports. A synced txg read slightly after the import can
+only be higher than the import's own, which does not change who imported later.
 
 **Stale-host guard.** The real USB hazard is disks returning to a host that still has the pool imported or
 SUSPENDED after a cable pull while another host wrote to it. Ownership is a **controller-side record**,
 `concord_core::appliance::PoolOwnership`, in the controller's state store keyed by pool guid:
-`{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed, owner_txg}` (`at` is information only; `owner_txg` is the pool txg of the import that made the owner, absent when its report had none). The board keeps no
+`{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed, owner_txg, contested, resolved}` (`at` is information only; `owner_txg` is the pool txg of the import that made the owner, absent when its report had none; `contested` and `resolved` are described above). The board keeps no
 marker and serves none. "Taken over elsewhere" means the record's `owner_hostid` differs from the asking
 host's hostid. Every import, normal or forced (on a board or on a PVE host's agent), reaches the record as an
 import report applied with `PoolOwnership::apply`, so a reverse migration (the board imports the exported pool
@@ -356,8 +374,8 @@ refuses `zpool clear` and onlining of the pool's vdevs while the controller says
 Before it answers any ownership query the controller fetches and applies every pending import report
 it can reach from the asking host, and the answer carries the highest `seq` of that host's reports it has
 ingested (`OwnerAnswer`). An agent force-exports an imported pool (at start-up and on hotplug) **only after
-asking the controller and being told the owner is another host by an answer that has ingested the agent's
-own newest report** (`should_force_export`), never from a cached marker; if no controller answers, or the
+asking the controller and being told the owner is another host by an uncontested answer that has ingested
+the agent's own newest report** (`should_force_export`), never from a cached marker; if no controller answers, or the
 answer has not yet ingested its reports, it does nothing. So a board that re-imported a pool normally
 after a takeover is the owner once the controller has read its report, and its USB hotplug never exports it. The agent-to-controller query route and its authentication are open for
 C3/C8. Open: whether ZED's device-add handling can resume a SUSPENDED pool when its USB disks reappear is

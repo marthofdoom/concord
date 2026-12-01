@@ -901,8 +901,9 @@ pub struct ImportReport {
     pub kind: ImportKind,
     pub seq: u64,
     pub at: u64,
-    /// The pool's transaction group read right after the import (`zdb -u <pool>`, the "txg"
-    /// of the current uberblock; see APPLIANCE-API.md "Import reports"). Every import starts
+    /// The pool's transaction group read right after the import (`zpool sync` then
+    /// `zdb -e -p /dev/disk/by-id -u <pool>`: the last synced txg; see APPLIANCE-API.md "Import
+    /// reports"). Every import starts
     /// from the newest uberblock on the disks and a suspended pool writes nothing, so the
     /// host that imported later always reports the higher one. Absent from a host that could
     /// not read it (an older agent): such a report never changes the owner across hosts.
@@ -918,11 +919,11 @@ pub enum ApplyOutcome {
     /// Stale, replayed or not newer; nothing changed and nothing needs attention.
     Ignored,
     /// A report from another host that cannot be ordered: it, or the record, has no txg. The
-    /// record is unchanged; the controller alerts, because the owner may now be wrong.
+    /// record's owner is unchanged but it is marked contested, and the controller alerts.
     Unordered,
     /// Two different hosts report the same txg: both imported the same on-disk state, which only
-    /// a pool reachable by more than one host allows. The record is unchanged and the controller
-    /// alerts (fence evidence decides which host keeps the pool).
+    /// a pool reachable by more than one host allows. The owner is unchanged, the record is marked
+    /// contested and the controller alerts (fence evidence decides which host keeps the pool).
     SplitBrain,
 }
 
@@ -945,6 +946,66 @@ pub struct PoolOwnership {
     pub previous_confirmed: bool,
     /// The pool's txg at that import; `None` when the report that created the record had none.
     pub owner_txg: Option<u64>,
+    /// Set when ownership cannot be told from the reports; see [`Contest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contested: Option<Contest>,
+    /// The decision that last cleared a contest, kept on the record as the audit trail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<Resolved>,
+}
+
+/// Why a pool's ownership is contested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContestReason {
+    /// Another host's report has no txg (an older agent) against a record that has one.
+    Unordered,
+    /// Two hosts reported the same txg.
+    SplitBrain,
+    /// The record has no txg and another host reported against it: the owner may be wrong.
+    NoTxgRecord,
+}
+
+/// An open question about who owns a pool. While it is set nothing force-exports the pool
+/// ([`should_force_export`] is false for every host) and the controller's alert stays open and
+/// names `hosts`. A later higher-txg report still orders the owner, but never clears this: only
+/// [`PoolOwnership::resolve`] does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contest {
+    /// The `at` of the report that opened it; information only.
+    pub since: u64,
+    pub reason: ContestReason,
+    /// Hostids involved: the owner on record and every host that reported against it.
+    pub hosts: Vec<String>,
+}
+
+/// What ends a contest: an operator's call, or fence evidence for the host that loses the pool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContestDecision {
+    /// The operator says `keep_hostid` owns the pool; `by` is the operator's name.
+    Operator {
+        keep_hostid: String,
+        keep_host: String,
+        by: String,
+    },
+    /// A confirmed fence record (the controller's id) for `fenced_hostid`, a contested host;
+    /// `keep_hostid`, another contested host, keeps the pool.
+    Fence {
+        id: String,
+        fenced_hostid: String,
+        keep_hostid: String,
+        keep_host: String,
+    },
+}
+
+/// A cleared contest, kept on the record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolved {
+    pub contest: Contest,
+    pub decision: ContestDecision,
+    /// Unix seconds on the controller's clock; information only.
+    pub at: u64,
 }
 
 impl PoolOwnership {
@@ -959,6 +1020,8 @@ impl PoolOwnership {
             at: report.at,
             previous_confirmed: false,
             owner_txg: report.txg,
+            contested: None,
+            resolved: None,
         }
     }
 
@@ -975,7 +1038,72 @@ impl PoolOwnership {
     /// host's report without a txg changes nothing; the same host's first txg is recorded. The
     /// same txg from two different hosts is [`ApplyOutcome::SplitBrain`] and changes nothing.
     /// A different host becoming owner makes the old owner the previous one, unconfirmed.
+    /// `Unordered` and `SplitBrain` also set [`PoolOwnership::contested`] (reason
+    /// `NoTxgRecord` when the record has no txg), because the asking host's agent must not read
+    /// the unchanged record as "another host owns it" and export a live pool.
     pub fn apply(&mut self, report: &ImportReport) -> ApplyOutcome {
+        let outcome = self.order(report);
+        let reason = match outcome {
+            ApplyOutcome::Unordered if self.owner_txg.is_none() => ContestReason::NoTxgRecord,
+            ApplyOutcome::Unordered => ContestReason::Unordered,
+            ApplyOutcome::SplitBrain => ContestReason::SplitBrain,
+            _ => return outcome,
+        };
+        let owner = self.owner_hostid.clone();
+        let c = self.contested.get_or_insert_with(|| Contest {
+            since: report.at,
+            reason,
+            hosts: vec![owner],
+        });
+        if !c.hosts.contains(&report.hostid) {
+            c.hosts.push(report.hostid.clone());
+        }
+        outcome
+    }
+
+    /// End a contest by an explicit decision, recording it. The kept host must be one of the
+    /// contested hosts (for `Fence`, not the fenced one). Returns false and
+    /// changes nothing when the pool is not contested or the decision names a stranger.
+    pub fn resolve(&mut self, decision: ContestDecision, at: u64) -> bool {
+        let Some(c) = &self.contested else {
+            return false;
+        };
+        let (keep, keep_host) = match &decision {
+            ContestDecision::Operator {
+                keep_hostid,
+                keep_host,
+                ..
+            } => (keep_hostid.clone(), keep_host.clone()),
+            ContestDecision::Fence {
+                fenced_hostid,
+                keep_hostid,
+                keep_host,
+                ..
+            } => {
+                if !c.hosts.contains(fenced_hostid) || fenced_hostid == keep_hostid {
+                    return false;
+                }
+                (keep_hostid.clone(), keep_host.clone())
+            }
+        };
+        if !c.hosts.contains(&keep) {
+            return false;
+        }
+        if keep != self.owner_hostid {
+            self.previous_hostid = Some(std::mem::replace(&mut self.owner_hostid, keep));
+            self.previous_host = Some(std::mem::replace(&mut self.owner_host, keep_host));
+            self.previous_confirmed = false;
+        }
+        let contest = self.contested.take().expect("checked above");
+        self.resolved = Some(Resolved {
+            contest,
+            decision,
+            at,
+        });
+        true
+    }
+
+    fn order(&mut self, report: &ImportReport) -> ApplyOutcome {
         let same_host = report.hostid == self.owner_hostid;
         let (Some(new), Some(cur)) = (report.txg, self.owner_txg) else {
             return match (same_host, report.txg) {
@@ -1027,7 +1155,8 @@ pub struct OwnerAnswer {
 /// (`own_latest_seq`, 0 when it has written none). An answer that has not yet seen this host's
 /// reports may predate its own import (a normal reimport after a takeover), so it is treated as
 /// "do nothing". No answer, no record, or this host as owner also mean do nothing, and a marker
-/// cached locally is never a reason.
+/// cached locally is never a reason. A contested record ([`Contest`]) never authorises it, for
+/// any host: the order is unknown, so a human or fence evidence decides.
 pub fn should_force_export(
     answer: Option<&OwnerAnswer>,
     own_hostid: &str,
@@ -1037,7 +1166,7 @@ pub fn should_force_export(
         a.ingested_seq >= own_latest_seq
             && a.record
                 .as_ref()
-                .is_some_and(|o| o.owner_hostid != own_hostid)
+                .is_some_and(|o| o.contested.is_none() && o.owner_hostid != own_hostid)
     })
 }
 

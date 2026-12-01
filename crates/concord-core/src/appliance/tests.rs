@@ -959,7 +959,12 @@ fn equal_txg_from_different_hosts_is_split_brain_and_changes_nothing() {
         rec.apply(&report("b", ImportKind::Forced, 1, 200, 70)),
         ApplyOutcome::SplitBrain
     );
-    assert_eq!(rec, before);
+    assert_eq!(rec.owner_hostid, before.owner_hostid);
+    assert_eq!(rec.owner_txg, before.owner_txg);
+    assert_eq!(rec.previous_hostid, None);
+    let c = rec.contested.as_ref().expect("split brain is contested");
+    assert_eq!(c.reason, ContestReason::SplitBrain);
+    assert_eq!(c.hosts, ["a", "b"]);
 }
 
 #[test]
@@ -971,13 +976,19 @@ fn a_report_without_txg_never_changes_the_owner_across_hosts() {
         rec.apply(&report_no_txg("b", ImportKind::Forced, 9, 9_999)),
         ApplyOutcome::Unordered
     );
-    assert_eq!(rec, before);
+    assert_eq!(rec.owner_hostid, before.owner_hostid);
+    assert_eq!(rec.owner_txg, before.owner_txg);
+    assert_eq!(
+        rec.contested.as_ref().map(|c| c.reason),
+        Some(ContestReason::Unordered)
+    );
+    let contested = rec.clone();
     assert_eq!(
         rec.apply(&report_no_txg("a", ImportKind::Normal, 2, 200)),
         ApplyOutcome::Ignored,
         "the owner's own report without txg changes nothing"
     );
-    assert_eq!(rec, before);
+    assert_eq!(rec, contested);
     // A record started by a txg-less report cannot be taken over by another host either, but
     // its own host's first txg completes it.
     let mut old = PoolOwnership::from_report(&report_no_txg("a", ImportKind::Normal, 1, 100));
@@ -1027,4 +1038,107 @@ fn reconcile_grace_exceeds_the_second_forced_reboot_unit() {
     // The second independent forced-reboot unit fires 120 s after the deadline; a board about to
     // be rebooted into a rollback must not be reconciled `failed` first.
     const { assert!(RECONCILE_GRACE_S > 120) };
+}
+
+fn contested_spot2() -> PoolOwnership {
+    // A (older agent, no txg) is recorded; B really imports later at txg 80.
+    let mut rec = PoolOwnership::from_report(&report_no_txg("a", ImportKind::Normal, 1, 100));
+    assert_eq!(
+        rec.apply(&report("b", ImportKind::Forced, 1, 200, 80)),
+        ApplyOutcome::Unordered
+    );
+    rec
+}
+
+#[test]
+fn a_no_txg_record_met_by_another_host_is_contested_and_nobody_exports() {
+    let rec = contested_spot2();
+    let c = rec.contested.as_ref().expect("contested");
+    assert_eq!((c.reason, c.since), (ContestReason::NoTxgRecord, 200));
+    assert_eq!(c.hosts, ["a", "b"]);
+    assert!(
+        !should_force_export(Some(&answer(&rec, 1)), "b", 1),
+        "B's agent must not export the pool it just imported"
+    );
+    assert!(
+        !should_force_export(Some(&answer(&rec, 1)), "a", 1),
+        "A is not asked either"
+    );
+}
+
+#[test]
+fn split_brain_never_authorises_an_export_for_either_host() {
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Forced, 1, 100, 70));
+    rec.apply(&report("b", ImportKind::Forced, 1, 200, 70));
+    for h in ["a", "b", "c"] {
+        assert!(!should_force_export(Some(&answer(&rec, 1)), h, 1), "{h}");
+    }
+}
+
+#[test]
+fn a_later_higher_txg_does_not_clear_a_contest() {
+    let mut rec = contested_spot2();
+    assert_eq!(
+        rec.apply(&report("a", ImportKind::Normal, 2, 300, 75)),
+        ApplyOutcome::Applied
+    );
+    assert!(rec.contested.is_some());
+    assert!(!should_force_export(Some(&answer(&rec, 2)), "b", 1));
+}
+
+#[test]
+fn an_explicit_decision_resolves_a_contest_and_is_recorded() {
+    let mut rec = contested_spot2();
+    // A stranger, or a pool that is not contested, changes nothing.
+    let stranger = ContestDecision::Operator {
+        keep_hostid: "z".into(),
+        keep_host: "host-z".into(),
+        by: "op".into(),
+    };
+    assert!(!rec.resolve(stranger, 500));
+    assert!(rec.contested.is_some());
+    let fence_self = ContestDecision::Fence {
+        id: "f1".into(),
+        fenced_hostid: "b".into(),
+        keep_hostid: "b".into(),
+        keep_host: "host-b".into(),
+    };
+    assert!(!rec.resolve(fence_self, 500));
+    let mut clear = PoolOwnership::from_report(&report("a", ImportKind::Normal, 1, 1, 5));
+    assert!(!clear.resolve(
+        ContestDecision::Operator {
+            keep_hostid: "a".into(),
+            keep_host: "host-a".into(),
+            by: "op".into(),
+        },
+        500
+    ));
+    // Fence evidence for A: B keeps it, A becomes the previous owner.
+    let d = ContestDecision::Fence {
+        id: "f1".into(),
+        fenced_hostid: "a".into(),
+        keep_hostid: "b".into(),
+        keep_host: "host-b".into(),
+    };
+    assert!(rec.resolve(d.clone(), 500));
+    assert_eq!(rec.contested, None);
+    assert_eq!(rec.owner_hostid, "b");
+    assert_eq!(rec.previous_hostid.as_deref(), Some("a"));
+    let r = rec.resolved.as_ref().expect("recorded");
+    assert_eq!((r.decision.clone(), r.at), (d, 500));
+    assert_eq!(r.contest.reason, ContestReason::NoTxgRecord);
+    // Now A is the stale one and may be force-exported.
+    assert!(should_force_export(Some(&answer(&rec, 1)), "a", 1));
+    assert!(!should_force_export(Some(&answer(&rec, 1)), "b", 1));
+}
+
+#[test]
+fn an_uncontested_txg_ordered_record_still_force_exports_the_stale_host() {
+    let mut rec = PoolOwnership::from_report(&report("f", ImportKind::Normal, 3, 100, 50));
+    assert_eq!(
+        rec.apply(&report("h", ImportKind::Forced, 1, 200, 60)),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(rec.contested, None);
+    assert!(should_force_export(Some(&answer(&rec, 3)), "f", 3));
 }
