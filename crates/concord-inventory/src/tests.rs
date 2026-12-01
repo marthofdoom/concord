@@ -556,3 +556,75 @@ async fn restricted_config_still_reports_status_failure() {
     let e = g.detail_error.expect("status error kept");
     assert!(e.contains("status") && !e.contains("config"));
 }
+
+#[tokio::test]
+async fn placement_facts_are_read_without_their_values() {
+    let g = lxc_with(
+        Ok(json!({"hostname": "c", "lxc": [["lxc.mount.entry", "/srv/hunter2 x none bind 0 0"]]})),
+        Ok(json!({"status": "running", "ha": {"managed": 1}})),
+        "lxc",
+    )
+    .await;
+    assert_eq!(g.lxc_keys, ["lxc.mount.entry"]);
+    assert!(g.ha && !g.replicated);
+    assert!(!serde_json::to_string(&g).unwrap().contains("hunter2"));
+    let g = lxc_with(
+        Ok(json!({"hostname": "c"})),
+        Ok(json!({"status": "running", "ha": {"managed": 0}})),
+        "lxc",
+    )
+    .await;
+    assert!(g.lxc_keys.is_empty() && !g.ha);
+    // Unset facts stay out of the JSON.
+    let v = serde_json::to_value(&g).unwrap();
+    assert!(v.get("ha").is_none() && v.get("lxc_keys").is_none() && v.get("replicated").is_none());
+}
+
+#[tokio::test]
+async fn config_facts_survive_a_failed_config_call() {
+    let m = base(nodes_json(&[("n1", "online")]))
+        .on(Method::Get, "/nodes/n1/qemu", json!([]))
+        .on(
+            Method::Get,
+            "/nodes/n1/lxc",
+            json!([{"vmid":7,"status":"running"}]),
+        )
+        .on(
+            Method::Get,
+            "/nodes/n1/lxc/7/config",
+            json!({"lxc": [["lxc.cgroup2.devices.allow", "c 1:3 rwm"]]}),
+        )
+        .on_err(Method::Get, "/nodes/n1/lxc/7/config", PveError::Timeout)
+        .on(
+            Method::Get,
+            "/nodes/n1/lxc/7/status/current",
+            json!({"status":"running"}),
+        );
+    let (mut p, h) = Poller::new(vec![("a".into(), arc(m))], cfg());
+    p.run_cycle().await;
+    p.run_cycle().await;
+    assert_eq!(
+        snap(&h).hosts[0].guests[0].lxc_keys,
+        ["lxc.cgroup2.devices.allow"]
+    );
+}
+
+#[tokio::test]
+async fn replication_jobs_mark_their_guests_and_an_unreadable_list_changes_nothing() {
+    let m = simple(&[1, 2])
+        .on(
+            Method::Get,
+            "/cluster/replication",
+            json!([{"guest": 2, "id": "2-0"}]),
+        )
+        .on_err(Method::Get, "/cluster/replication", PveError::Timeout);
+    let (mut p, h) = Poller::new(vec![("a".into(), arc(m))], cfg());
+    p.run_cycle().await;
+    let flags = |s: &EstateSnapshot| -> Vec<bool> {
+        s.hosts[0].guests.iter().map(|g| g.replicated).collect()
+    };
+    assert_eq!(flags(&snap(&h)), [false, true]);
+    // The list failed this time: the last answer stands.
+    p.run_cycle().await;
+    assert_eq!(flags(&snap(&h)), [false, true]);
+}

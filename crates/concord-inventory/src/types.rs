@@ -103,6 +103,16 @@ pub struct Guest {
     /// sets `env`); `config` is absent for that reason, not by accident.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_restricted: bool,
+    /// Names of the container's raw `lxc.*` settings; their values stay out
+    /// of the inventory. The placement detectors judge by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lxc_keys: Vec<String>,
+    /// PVE's HA manager manages the guest (`status/current` `ha.managed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ha: bool,
+    /// A replication job covers the guest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replicated: bool,
     /// Why the per-guest detail calls failed; the list data above is still
     /// the latest known.
     #[serde(default, skip_serializing_if = "Option::is_none")]

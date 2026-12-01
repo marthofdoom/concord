@@ -131,6 +131,30 @@ pub(crate) fn filter(raw: Map<String, Value>) -> (Map<String, Value>, Vec<String
     (kept, omitted)
 }
 
+/// The names of a container's raw `lxc.*` settings (`lxc` is an array of
+/// `[key, value]` pairs in PVE's GET). Only names come out, and only ones
+/// shaped like LXC's own, so neither a value nor a stray string reaches the
+/// snapshot.
+pub(crate) fn lxc_keys(raw: &Map<String, Value>) -> Vec<String> {
+    let mut keys: Vec<String> = raw
+        .get("lxc")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| pair.as_array()?.first()?.as_str())
+        .filter(|k| {
+            k.len() <= 64
+                && k.starts_with("lxc.")
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        })
+        .map(str::to_string)
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 fn is_allowed(key: &str) -> bool {
     if PLAIN.contains(&key) {
         return true;
@@ -187,6 +211,35 @@ mod tests {
         }));
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(omitted, [UNRECOGNISED, "cores", "memory", "net1"]);
+    }
+
+    #[test]
+    fn raw_lxc_key_names_are_kept_and_values_never() {
+        let raw = match json!({"lxc": [
+            ["lxc.mount.entry", "/srv hunter2 none bind 0 0"], ["lxc.environment", "K=hunter2"],
+            ["lxc.mount.entry", "/b b none bind 0 0"], ["not.lxc", "x"], ["lxc.Bad Name", "x"],
+            ["lxc.cgroup2.devices.allow", "c 189:* rwm"], [1, 2], "x"]})
+        {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            lxc_keys(&raw),
+            [
+                "lxc.cgroup2.devices.allow",
+                "lxc.environment",
+                "lxc.mount.entry"
+            ]
+        );
+        assert!(lxc_keys(&Map::new()).is_empty());
+        assert!(lxc_keys(&run_raw(json!({"lxc": "x"}))).is_empty());
+    }
+
+    fn run_raw(v: Value) -> Map<String, Value> {
+        match v {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        }
     }
 
     #[test]

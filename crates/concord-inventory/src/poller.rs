@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -249,7 +249,7 @@ async fn poll_host_inner(
         .filter_map(|g| {
             g.config
                 .clone()
-                .map(|c| (c, g.config_omitted.clone()))
+                .map(|c| (c, g.config_omitted.clone(), g.lxc_keys.clone()))
                 .map(|c| ((g.node.clone(), kind_segment(g.kind), g.vmid), c))
         })
         .collect();
@@ -267,6 +267,19 @@ async fn poll_host_inner(
         .collect()
         .await;
     let mut guests = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+
+    // Replication is the one fact read per host, not per guest. A host that
+    // does not answer keeps what the last cycle knew.
+    let replicated = replicated_guests(client).await;
+    for g in &mut guests {
+        g.replicated = match &replicated {
+            Some(set) => set.contains(&g.vmid),
+            None => prev
+                .guests
+                .iter()
+                .any(|p| p.node == g.node && p.kind == g.kind && p.vmid == g.vmid && p.replicated),
+        };
+    }
 
     // A list entry with no usable vmid might have been any guest, so the
     // guests we did not see on that list are kept stale rather than dropped.
@@ -377,6 +390,8 @@ struct Item {
     template: Option<Value>,
     #[serde(default, deserialize_with = "lenient_string")]
     tags: Option<String>,
+    /// `status/current` only: `{"managed": 1}` when the HA manager has the guest.
+    ha: Option<Value>,
 }
 
 fn kind_segment(kind: GuestKind) -> &'static str {
@@ -414,6 +429,28 @@ fn truthy(v: &Option<Value>) -> bool {
     }
 }
 
+fn ha_managed(ha: Option<&Value>) -> bool {
+    let managed = ha.and_then(|h| h.get("managed")).cloned();
+    truthy(&managed)
+}
+
+/// The guests a replication job covers, from the one cluster-wide list
+/// (VM.Audit filtered). `None` when it cannot be read: replication is then
+/// unknown, not absent.
+async fn replicated_guests(client: &Arc<dyn PveApi>) -> Option<HashSet<u32>> {
+    let v = client
+        .request(Method::Get, "/cluster/replication", &[])
+        .await
+        .ok()?;
+    let jobs = v.as_array()?;
+    Some(
+        jobs.iter()
+            .filter_map(|j| as_u64(j.get("guest")?))
+            .filter_map(|g| u32::try_from(g).ok())
+            .collect(),
+    )
+}
+
 fn parse_tags(t: &Option<String>) -> Vec<String> {
     t.as_deref()
         .unwrap_or("")
@@ -424,7 +461,8 @@ fn parse_tags(t: &Option<String>) -> Vec<String> {
 }
 
 /// What may be shown of a config, and the names of the keys left out.
-type FilteredConfig = (Map<String, Value>, Vec<String>);
+/// plus the names of its raw `lxc.*` settings.
+type FilteredConfig = (Map<String, Value>, Vec<String>, Vec<String>);
 
 async fn fetch_config(
     client: &Arc<dyn PveApi>,
@@ -434,7 +472,11 @@ async fn fetch_config(
 ) -> Result<FilteredConfig, PveError> {
     let path = api_path(&["nodes", node, kind_segment(kind), vmid, "config"])?;
     match client.request(Method::Get, &path, &[]).await? {
-        Value::Object(m) => Ok(config_filter::filter(m)),
+        Value::Object(m) => {
+            let lxc_keys = config_filter::lxc_keys(&m);
+            let (kept, omitted) = config_filter::filter(m);
+            Ok((kept, omitted, lxc_keys))
+        }
         _ => Err(PveError::Decode("config is not an object".into())),
     }
 }
@@ -509,9 +551,9 @@ async fn detail(
             old_config
         }
     };
-    let (config, config_omitted) = match filtered {
-        Some((kept, omitted)) => (Some(kept), omitted),
-        None => (None, Vec::new()),
+    let (config, config_omitted, lxc_keys) = match filtered {
+        Some((kept, omitted, keys)) => (Some(kept), omitted, keys),
+        None => (None, Vec::new(), Vec::new()),
     };
     // status/current is fresher than the list, so it wins where it has a value.
     let cur = match st {
@@ -540,6 +582,9 @@ async fn detail(
         config,
         config_omitted,
         config_restricted,
+        lxc_keys,
+        ha: ha_managed(cur.ha.as_ref()),
+        replicated: false,
         detail_error: if errs.is_empty() {
             None
         } else {

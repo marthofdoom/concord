@@ -1,0 +1,14 @@
+[package]
+name = "concord-placement"
+description = "Where a guest may run: pin rules, hardware-tie detection and the one evaluator every placement decision reads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+concord-core = { path = "../concord-core" }
+serde.workspace = true
+serde_json.workspace = true

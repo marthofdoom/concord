@@ -7,6 +7,15 @@ OCI updates run from the Concord server, through its API, so the web UI and
 
 ### Added
 
+- Placement and pinning: per-guest `prefer`, `hard` and `anti` rules, and
+  automatic rules derived from what ties a guest to its host (passthrough,
+  host paths and devices, HA, replication). One evaluator decides whether a
+  host is allowed and what happens to the guest when its host is lost: floating
+  guests restart elsewhere at once, hardware-tied ones wait for their host.
+  `GET`/`PUT /api/v1/guests/{host}/{vmid}/placement`, `concordctl pin
+  prefer|hard|anti|clear|show`, and a placement panel on the guest page.
+  The inventory now also records `ha`, `replicated` and the names of a
+  container's raw `lxc.*` settings.
 - State store: `concord.db` (SQLite, compiled in) in the server's state
   directory holds image records, bind classes, the last registry check, every
   guest's update history, and jobs with their progress. Schema migrations are

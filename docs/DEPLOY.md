@@ -679,6 +679,31 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
    `max-protected-backups` (5 per guest for the update token unless the storage
    sets it). Pass the same `--agent-*` options for a guest with config binds.
 
+## Pinning guests to hosts
+
+Concord works out which guests cannot leave their host (a passthrough PCI or
+USB device, a serial or parallel port, a virtiofs share, a disk that is a host
+path, a container device or a bind mount that is not marked `shared=1`, raw
+`lxc.mount.*` / `lxc.cgroup2.devices.*` settings, HA or replication) and shows
+each reason; those rules are Concord's and cannot be edited. You add your own
+with `concordctl` against the server (`--server`, `--token-file`), as an
+admin:
+
+```
+concordctl pin show HOST VMID                  # profile, rules, every host's answer
+concordctl pin prefer HOST VMID H2 H1 [--reason TEXT]   # soft, first choice first
+concordctl pin hard HOST VMID H1 [--reason TEXT] [--recovery-override]
+concordctl pin anti HOST VMID GROUP [--reason TEXT]     # keep a group on different hosts
+concordctl pin clear HOST VMID [--kind prefer|hard|anti [--group G]]
+```
+
+`HOST` is the host the guest runs on now, as the inventory names it. Each
+command prints what the guest has afterwards. A floating guest restarts on
+another host as soon as its host is lost, whatever it prefers; a guest under
+your `hard` pin waits for its host unless you pass `--recovery-override`;
+a hardware-tied guest always waits. Read-only users can `show`. The same is
+on the guest's page in the web console.
+
 ## Removal
 
     pct stop 9100 && pct destroy 9100 --purge

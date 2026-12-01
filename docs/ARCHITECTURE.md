@@ -456,6 +456,70 @@ least transfer, and proposes it. Policy decides whether a proposal executes
 automatically or waits for a human. A host failing its capability probe is
 never a candidate.
 
+#### Pinning and guest profiles
+
+Where a guest may run is a small set of rules per guest, read by one
+evaluator (the `concord-placement` crate), so preflight, proposals, drains and
+recovery cannot disagree.
+
+Rules are of three kinds, each from the operator (`user`) or from a detector
+(`auto`): `prefer` (an ordered host list; soft, it ranks hosts and forbids
+none), `hard` (exactly one host) and `anti` (a group name; members are kept on
+different hosts). A user's `hard` rule may carry `recovery_override`. Rules
+are kept in the state store (`placement_rule`), keyed by the host the guest
+is on and its VMID. A `PUT` replaces the operator's rules for a guest as a
+set; the detectors' rules are never taken from a request.
+
+**Profile.** A guest is `Floating` (nothing ties it to a host) or
+`HardwareTied { reasons }`. The detectors read the guest's config as the
+inventory holds it, and each tie also becomes an automatic `hard` rule for the
+guest's host. Auto rules are recomputed after every inventory cycle and on
+every read, and are removed in the same step that stops finding their cause;
+a guest that has gone loses them, and a stale guest keeps them (no answer is
+not evidence the cause is gone). The keys are PVE 9.2's own:
+
+- QEMU: `hostpciN` (host= or mapping=), `usbN` (any but `host=spice`, which
+  is a redirection device), `serialN` unless it is `socket`, `parallelN`,
+  `virtiofsN` (a host directory), and a disk (`ideN`, `sataN`, `scsiN`,
+  `virtioN`, `efidisk0`, `tpmstate0`) whose backing volume is an absolute path.
+- LXC: `devN`; `rootfs` or `mpN` whose volume begins with `/` (a host path or
+  device, PVE's `classify_mountpoint`) without `shared=1`; raw settings
+  `lxc.mount.entry`, `lxc.mount.fstab` (and the deprecated `lxc.mount`), and
+  `lxc.cgroup2.devices.*` (and the deprecated `lxc.cgroup.devices.*`). The
+  inventory records only the *names* of a container's raw `lxc.*` keys; their
+  values are never published.
+- Either: managed by PVE's HA manager (`status/current` `ha.managed`), or
+  covered by a replication job (`/cluster/replication`). PVE refuses remote
+  migration of both.
+
+A guest whose config PVE withholds (the `env` 403, §7) is `Floating` as far as
+the config goes, and the API says `config_known: false`.
+
+**Evaluator.** `allowed(rules, profile, host)` is `Allow`, `Prefer(rank)` or
+`Deny(reason)`. Any hard rule denies every other host; a tied guest with no
+hard rule at all is denied everywhere (a wrong yes would start it without its
+hardware); an anti rule denies a host that holds another member
+(`allowed_with` takes where the other members run); a prefer list ranks the
+hosts it names and a denial always wins. Proposals place only on
+`preferred_hosts` in order; preflight refuses on `Deny` and warns on a host a
+prefer list does not name.
+
+**Host loss** (`recovery`). A floating guest restarts elsewhere as soon as
+the loss is certain, whatever it prefers (prefer only orders the targets). A
+hardware-tied guest waits for its host, and what depends on it stays down; an
+override never lifts hardware. A floating guest under a user's `hard` pin on
+the lost host is blocked unless `recovery_override` is set; `recovery_target`
+is the evaluator for the restore's candidates, which ignores such an override
+and prefer lists but keeps hardware and anti-affinity.
+
+**Source copies.** The stopped copy a migration leaves on a host the guest is
+pinned to or prefers is never removed (`may_remove_copy`), so a guest forced
+off its pinned host can return.
+
+Surfaces: `GET`/`PUT /api/v1/guests/{host}/{vmid}/placement` (writes need an
+admin and are audited, and recorded on the guest's history), `concordctl pin`,
+and the placement panel on the guest page.
+
 ### 6. Backups
 
 Concord owns every guest's backup schedule, driving PVE backup jobs into PBS,
