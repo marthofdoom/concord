@@ -10,6 +10,7 @@
 pub mod auth;
 pub mod cli;
 mod host_guard;
+pub mod leases;
 pub mod migrate;
 pub mod oci;
 pub mod placement;

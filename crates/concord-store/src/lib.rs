@@ -16,6 +16,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod lease;
 mod samples;
 
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub use lease::{Acquired, Lease};
 pub use samples::{
     free_space, FsSpace, Pruned, Rollup, SampleStore, EVENT_KEEP_SECS, RAW_SECS, ROLLUP_KEEP_SECS,
 };
@@ -155,6 +157,8 @@ const MIGRATIONS: &[&str] = &[
         enrolled_at INTEGER NOT NULL,
         enrolled_by TEXT NOT NULL
     );",
+    // 4: leases (CON-16).
+    lease::MIGRATION,
 ];
 
 /// A job's progress stops being recorded past this many lines; the last one

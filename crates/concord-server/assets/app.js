@@ -7,6 +7,7 @@ import {
   ociStateBadge, planKey, shortDigest, unclassifiedBinds, planOptions, wantsImageDefaults, importBody, importSummary,
   ACTION_TIMEOUT_MS, importConfirmText, importFits, importTooLarge, pollDelay,
 } from "/ui/logic.js";
+import { createLeasePanel, leaseText } from "/ui/leases.js";
 import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 import { DEFAULT_WINDOW, pressureCard, pressureOutcome } from "/ui/pressure.js";
 import { createMovePanel } from "/ui/migrate.js";
@@ -623,6 +624,7 @@ function guestView(host, vmid) {
     h, replace, api, json, host, vmid,
     hosts: () => (S.estate ? S.estate.hosts.map((x) => x.name) : []),
   });
+  const lease = createLeasePanel({ h, replace, api, json, host, vmid, user: () => S.user, now, confirm: (t) => window.confirm(t) });
   return { title: "Guest " + vmid, el: h("div", {}, h("p", { class: "crumb" }, link("#/guests", "Guests"), " / ", link("#/hosts/" + encodeURIComponent(host), host), " / " + vmid), box), update() {
     const d = S.guest && S.guest.key === key ? S.guest : null;
     const fromEstate = S.estate && (S.estate.hosts.find((x) => x.name === host) || { guests: [] }).guests.find((g) => String(g.vmid) === vmid);
@@ -633,6 +635,7 @@ function guestView(host, vmid) {
     }
     placement.update();
     move.repaint();
+    lease.update();
     const t = now();
     const hostObj = S.estate && S.estate.hosts.find((x) => x.name === host);
     const memPct = pct(g.mem, g.maxmem);
@@ -652,6 +655,7 @@ function guestView(host, vmid) {
           ["Memory used", g.mem !== null && g.mem !== undefined ? fmtBytes(g.mem) : "n/a"],
           ["Memory limit", g.maxmem !== null && g.maxmem !== undefined ? fmtBytes(g.maxmem) : "n/a"],
           ["Memory use", memPct === null ? "n/a" : [h("meter", { min: 0, max: 100, value: memPct, "aria-label": "Memory use" }), " " + memPct + "%"]]]))),
+      lease.el,
       placement.el,
       move.el,
       h("section", { class: "card" }, h("h2", { text: "Configuration" }),
@@ -975,6 +979,7 @@ function ociGuestView(host, vmid) {
     replace(box,
       h("h1", {}, g.name || "(unnamed)", " ", h("span", { class: "muted", text: "#" + g.vmid })),
       hostInfo && !hostInfo.updates_enabled ? h("p", { class: "banner warn" }, h("strong", { text: "▲ Updates are disabled on " + host + ". " }), hostInfo.reason || "") : null,
+      g.lease ? h("p", { class: "banner warn" }, h("strong", { text: "◆ Busy. " }), leaseText(g.lease, t)) : null,
       adoptNote(S.adopt && S.adopt.key === key ? S.adopt : null),
       h("div", { class: "grid" },
         h("section", { class: "card" }, h("h2", { text: "Image" }), kv([

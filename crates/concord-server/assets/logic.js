@@ -375,6 +375,11 @@ export function ociOutcome(status, body) {
   }
   if (status === 200 && typeof b.vmid === "number" && typeof b.state === "string") return { kind: "guest", guest: b };
   if (status >= 200 && status < 300) return { kind: "ok" };
+  if (status === 409 && code === "busy" && b.lease && typeof b.lease === "object") {
+    // Another purpose or Concord holds the guest; there is no job of ours to follow.
+    const who = b.lease.mine ? "this Concord" : "another Concord";
+    return { kind: "busy", code, job: null, error: `This guest is held for ${String(b.lease.purpose)} by ${who} (job ${String(b.lease.job)}). Wait for it to finish, or break the lease on the guest's page if its job is gone.` };
+  }
   if (status === 409 && code === "busy") {
     const job = b.job === undefined || b.job === null ? null : String(b.job);
     return { kind: "busy", code, job, error: job

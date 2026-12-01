@@ -21,11 +21,13 @@ use serde_json::Value;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
+mod lease;
 mod migrate;
 mod pin;
 mod pressure;
 mod server;
 
+pub use lease::LeaseCommand;
 pub use pressure::PressureCommand;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8010";
@@ -112,6 +114,9 @@ pub enum Command {
     /// `deploy.sh --enroll --server` with a one-time code made here.
     #[command(subcommand)]
     Enrol(EnrolCommand),
+    /// Which guests are held by a job, and until when.
+    #[command(subcommand)]
+    Lease(LeaseCommand),
 }
 
 #[derive(Subcommand, Debug)]
@@ -843,6 +848,10 @@ pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
         }
         Command::Enrol(cmd) => {
             let text = server::enrol(cli, cmd).await?;
+            return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
+        }
+        Command::Lease(cmd) => {
+            let text = lease::run(cli, cmd).await?;
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
         }
         Command::Oci(cmd) => {
@@ -1837,7 +1846,8 @@ fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
         | Command::Pin(_)
         | Command::Pressure(_)
         | Command::Migrate(_)
-        | Command::Enrol(_) => return Err(CtlError::Decode("no response".into())),
+        | Command::Enrol(_)
+        | Command::Lease(_) => return Err(CtlError::Decode("no response".into())),
         Command::Version => body
             .get("version")
             .and_then(Value::as_str)

@@ -142,6 +142,20 @@ fn busy(job: &str) -> Response {
         .into_response()
 }
 
+/// Another purpose or instance holds the guest's lease.
+fn leased(l: &crate::leases::LeaseView) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": format!("this guest is held for {} by {}", l.purpose, l.instance),
+            "code": "busy",
+            "job": null,
+            "lease": l,
+        })),
+    )
+        .into_response()
+}
+
 /// The gate already allows writes to admins only; asked again here so a
 /// route merged some other way cannot write for a read-only caller.
 fn admin(who: &Identity) -> Result<(), Rej> {
@@ -667,6 +681,7 @@ async fn action(
             (StatusCode::ACCEPTED, Json(json!({ "job": id }))).into_response()
         }
         Err(StartError::Busy(j)) => busy(&j),
+        Err(StartError::Leased(l)) => leased(&l),
         Err(StartError::Store(e)) => internal(e),
     }
 }

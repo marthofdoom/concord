@@ -44,6 +44,7 @@ async function boot({ role = "admin", hash = "#/updates", routes = {} }) {
   const dir = mkdtempSync(join(tmpdir(), "concord-ui-"));
   const src = readFileSync(new URL("app.js", assets), "utf8")
     .replace('"/ui/logic.js"', JSON.stringify(new URL("logic.js", assets).href))
+    .replace('"/ui/leases.js"', JSON.stringify(new URL("leases.js", assets).href))
     .replace('"/ui/placement.js"', JSON.stringify(new URL("placement.js", assets).href))
     .replace('"/ui/pressure.js"', JSON.stringify(new URL("pressure.js", assets).href))
     .replace('"/ui/migrate.js"', JSON.stringify(new URL("migrate.js", assets).href));
@@ -338,4 +339,11 @@ test("import: declined confirm posts nothing; an oversized file is refused with 
   button(t.main(), "Import").click();
   await settle();
   assert.match(text(t.main()), /too large to import: the server accepts at most 64 KiB/);
+});
+
+test("a guest held by another purpose says so on its Updates page", async () => {
+  const d = reply("detail");
+  d.body = { ...d.body, lease: { host: "h1", vmid: 120, purpose: "migration", instance: "feedfacefeedface", job: "m7", acquired: 1, expires: Math.floor(Date.now() / 1000) + 300, term: 1, expired: false, mine: false } };
+  const t = await boot({ hash: "#/updates/h1/120", routes: { "GET /api/v1/oci/h1/120": d } });
+  assert.match(text(t.main()), /Held for migration by another Concord/);
 });

@@ -341,6 +341,66 @@ in the guest's netdevs exist there, no passthrough PCI/USB device is attached,
 and the guest is not already held by a lease. Failing any of these raises
 `NotSupported` with the reason.
 
+#### Guest leases (CON-16)
+
+A lease says "this guest is held, by this job, for this purpose, until then".
+One row per guest in `concord.db` (`lease`: host, VMID, holder, purpose,
+acquired, expires, term). The purposes are `oci-update`, `migration`,
+`balance` and `backup`; the column is free text, so another needs no migration.
+
+**Scope: one Concord instance.** Each instance keeps its own `concord.db`, so
+two instances never see each other's leases; they protect a guest from the
+other subsystems and from the restarts of the one instance that holds them.
+Interlocking instances is CON-17's (shared state); until then two Concords
+managing one host are not kept apart by this.
+
+- **Holder** is the Concord instance's id (kept in `instance-id` in the state
+  directory) and the job id. **Acquiring** is one transaction: a live lease of
+  another holder refuses the ask and says who, for what and until when; an
+  expired one is taken over. Asking again as the holder renews.
+- **Keeping it:** the job's `LeaseGuard` renews every third of the TTL (10
+  minutes by default) and releases when dropped. A renewal that finds the lease
+  gone (broken, or taken after an outage) makes `is_held()` false and logs an
+  error; the work is not stopped, and nothing reads `is_held()` yet.
+- **Across an update's whole life:** an OCI update leaves a journal (verified
+  and awaiting commit or rollback, or interrupted and needing recover) that can
+  stay for hours. The guest keeps its `oci-update` lease for as long as the
+  journal exists, not just while a job runs: the job hands the guard to the
+  server at its end if the journal is still there, and the next job on the
+  guest (commit, rollback, recover) takes it over. A journal removed by hand
+  outside Concord leaves the hold until an operator breaks the lease (which
+  releases it once the journal is gone), the next job on the guest, or the
+  next restart.
+- **Restart:** a Concord that crashes releases nothing, and its leases run out.
+  At the next start the instance does not release what its previous run left
+  blindly: once the inventory has named the host of each journal (a journal
+  is named by its PVE node, a lease by its host), it takes over the lease of
+  every guest with a journal (a guest with a journal and no lease gets one) and
+  releases the others, logging each. A journal's host is the one whose node, or
+  whose guest's node, it names, as when the journal was written. A journal
+  whose host has not reported (it is down at the restart, say) is retried with
+  each snapshot, without end, and the previous run's lease of that VMID is kept
+  renewed meanwhile; so is a guest whose lease could not be written.
+- **Fast path:** the OCI runner's in-memory per-guest map stays, and answers
+  first. The lease adds what memory cannot: other subsystems in this instance
+  and restarts. Jobs that only read (`check`) take no lease.
+- **Term** is a counter for fencing once instances elect an active one
+  (CON-17). It is stored with every grant and a grant never moves a guest's
+  term backwards. Releasing or breaking a lease keeps the guest's row with no
+  holder (it is not listed), so the highest term outlives the lease; the table
+  holds at most one row per guest ever leased. Nothing else reads the term yet.
+- **Surfaces:** `GET /api/v1/leases` (all, read-only users too), `DELETE
+  /api/v1/leases/{host}/{vmid}` (admin, audited) for a lease whose job is
+  gone, `concordctl lease list`, `lease` in the OCI guest view, and a line on
+  the console's guest page. A lease this instance's own work still holds (a
+  running job, or an update whose journal still exists) is refused with 409
+  `busy`, because breaking it would only unprotect that work; the console
+  disables the button and says why. Breaking any other lease does not stop a
+  job that is somehow still running; the console says so when it asks to
+  confirm.
+- **Balancing** (not built yet) is to do nothing with a guest that holds a live
+  lease, whatever its purpose.
+
 ### 4. Backup and replication through PBS
 
 Proxmox Backup Server is the backbone for every guest's data: incremental backup

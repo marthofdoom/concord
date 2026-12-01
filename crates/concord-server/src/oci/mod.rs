@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::leases::{AcquireError, LeaseGuard, LeaseView, Leases, Purpose, DEFAULT_TTL};
 use concord_config::{Config, HostConfig, Secrets};
 use concord_core::agent::bind_source;
 use concord_inventory::{EstateSnapshot, InventoryHandle};
@@ -109,6 +110,8 @@ pub struct Settings {
     /// What enrolling a host needs: the configured hosts, the test harness
     /// when updates go through it, and the server's own fingerprint.
     pub enrol: EnrolSetup,
+    /// This Concord's id in lease holders; `main` sets the persistent one.
+    pub instance_id: String,
 }
 
 impl Settings {
@@ -121,6 +124,8 @@ impl Settings {
             poll_interval: Duration::from_secs(1),
             settle: Duration::from_secs(3),
             enrol: EnrolSetup::default(),
+            instance_id: crate::leases::new_instance_id()
+                .unwrap_or_else(|_| format!("{:016x}", now())),
         }
     }
 }
@@ -136,6 +141,29 @@ pub struct Oci {
     slots: Arc<Semaphore>,
     facts: Mutex<Facts>,
     enrol: enrol::Codes,
+    /// Guest leases: what keeps another Concord job, or a later restart, out
+    /// of a guest this one is working on. `active` stays the fast path.
+    leases: Arc<Leases>,
+    /// Guards of guests that have an update journal and no job running: the
+    /// guest is held from the update's start until its commit, rollback or
+    /// recovery has removed the journal, not just while a job runs. A job on
+    /// the guest takes its guard out, and puts it back at its end if the
+    /// journal is still there. Every move in or out is made under the
+    /// `active` lock, so a guard is never in `held` and in a job at once.
+    held: Mutex<HashMap<(String, u32), LeaseGuard>>,
+    /// What the previous run of this instance left, until every journal has a
+    /// host. `None`: all judged.
+    stale: Mutex<Option<Stale>>,
+}
+
+/// The previous run's leases, not yet judged.
+#[derive(Default)]
+struct Stale {
+    /// Not yet decided: held, kept, or released.
+    rows: Vec<concord_store::Lease>,
+    /// Leases of guests with a journal whose host no snapshot has named yet,
+    /// kept renewed meanwhile so they cannot run out.
+    bridge: HashMap<(String, u32), LeaseGuard>,
 }
 
 /// Mounts read with the update token, by guest, with when.
@@ -144,6 +172,12 @@ type Facts = HashMap<(String, u32), (Instant, Vec<Mount>)>;
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// How often the previous run's leases try again for the inventory to name
+/// the hosts of their journals, and when to say so once: about the lifetime
+/// of a lease.
+const RECONCILE_EVERY: Duration = Duration::from_secs(5);
+const RECONCILE_WARN_AFTER: u32 = 120;
 
 pub(crate) fn now() -> u64 {
     SystemTime::now()
@@ -240,6 +274,8 @@ pub(crate) struct GuestView {
     update_available: bool,
     state: &'static str,
     job: Option<String>,
+    /// Who holds the guest, when someone does.
+    lease: Option<LeaseView>,
     binds: Vec<BindView>,
     last: Option<LastView>,
     parked: Vec<String>,
@@ -287,6 +323,13 @@ impl Oci {
             tracing::warn!(job = %j.id, kind = %j.kind, host = %j.host, vmid = j.vmid,
                 "the server stopped while this job ran; marked failed");
         }
+        let leases = Leases::new(store.clone(), settings.instance_id.clone());
+        // Not released here: a guest with a journal must stay held across the
+        // restart, and only the inventory says which host a journal's node is.
+        let stale = Mutex::new(Some(Stale {
+            rows: leases.previous_run()?,
+            bridge: HashMap::new(),
+        }));
         for (node, vmid, step) in journals(&settings.journal_dir) {
             match step {
                 Some(Step::Verified) => {
@@ -320,7 +363,7 @@ impl Oci {
                 }
             })
             .collect();
-        Ok(Arc::new(Oci {
+        let oci = Arc::new(Oci {
             store,
             inventory,
             resolver,
@@ -330,11 +373,224 @@ impl Oci {
             active: Mutex::default(),
             facts: Mutex::default(),
             enrol: enrol::Codes::default(),
-        }))
+            leases,
+            held: Mutex::default(),
+            stale,
+        });
+        // A weak link: the leases outlive no Oci that its break would ask.
+        let weak = Arc::downgrade(&oci);
+        oci.leases.set_orphan_check(Arc::new(move |host, vmid| {
+            weak.upgrade()
+                .is_some_and(|o| o.release_orphaned_hold(host, vmid))
+        }));
+        if let Some(snap) = oci.inventory.current() {
+            oci.reconcile_leases(&snap);
+        }
+        Ok(oci)
+    }
+
+    /// Settles the leases of the previous run against the journals on disk:
+    /// a guest with a journal keeps (or gets) an `oci-update` lease held for
+    /// as long as the journal exists, and the previous run's leases of other
+    /// guests are released. Needs the inventory, because a journal is named
+    /// by its PVE node and a lease by its host. Returns whether everything
+    /// is settled. A journal whose node no host has reported, or a guest
+    /// whose lease could not be written, is tried again with the next
+    /// snapshot, without end; meanwhile the previous run's lease of such a
+    /// guest is kept renewed, so it cannot run out before the journal's host
+    /// is known; that applies only to a guest of a host that has not reported
+    /// or that reports the journal's node, never to a same-numbered guest of
+    /// another reporting host.
+    pub fn reconcile_leases(&self, snap: &EstateSnapshot) -> bool {
+        let mut stale = lock(&self.stale);
+        let Some(mut st) = stale.take() else {
+            return true;
+        };
+        let mut wanted: Vec<(String, u32)> = Vec::new();
+        let mut unresolved = Vec::new();
+        for (node, vmid, _) in journals(&self.settings.journal_dir) {
+            let mut found = false;
+            for h in &self.hosts {
+                // The rule that names a journal: the guest's node, else the
+                // host's first one.
+                if Self::node_of(snap, &h.name, vmid).as_deref() == Some(node.as_str()) {
+                    found = true;
+                    wanted.push((h.name.clone(), vmid));
+                }
+            }
+            if !found {
+                unresolved.push((node, vmid));
+            }
+        }
+        // Set when a write failed: not settled, the next snapshot tries again.
+        let mut retry = false;
+        // Rows whose takeover hit a store error: they stay as they are and
+        // skip the release below, or the same pass would free the very lease
+        // the retry is meant to carry over.
+        let mut keep = Vec::new();
+        for (host, vmid) in wanted {
+            let key = (host.clone(), vmid);
+            let active = lock(&self.active);
+            if active.contains_key(&key) || lock(&self.held).contains_key(&key) {
+                continue;
+            }
+            // A lease kept renewed while the journal's host was unknown is
+            // already this guest's.
+            if let Some(g) = st.bridge.remove(&key) {
+                lock(&self.held).insert(key, g);
+                tracing::info!(%host, vmid, "holding a guest with an update journal");
+                continue;
+            }
+            // The same job id renews the earlier run's own lease; a guest
+            // with none gets a new one.
+            let at = st
+                .rows
+                .iter()
+                .position(|l| l.host == host && l.vmid == vmid);
+            let job = at
+                .and_then(|i| {
+                    st.rows[i]
+                        .holder
+                        .split_once('/')
+                        .map(|(_, j)| j.to_string())
+                })
+                .unwrap_or_else(|| "journal".into());
+            match self
+                .leases
+                .acquire(&host, vmid, Purpose::OciUpdate, &job, DEFAULT_TTL)
+            {
+                Ok(g) => {
+                    if let Some(i) = at {
+                        st.rows.remove(i);
+                    }
+                    lock(&self.held).insert(key, g);
+                    tracing::info!(%host, vmid, "holding a guest with an update journal");
+                }
+                // Someone else holds it: nothing to take over.
+                Err(e @ AcquireError::Held(_)) => {
+                    if let Some(i) = at {
+                        st.rows.remove(i);
+                    }
+                    tracing::warn!(%host, vmid, error = %e,
+                        "cannot hold a guest that has an update journal");
+                }
+                // The row stays, and the guest is tried again.
+                Err(e @ AcquireError::Store(_)) => {
+                    retry = true;
+                    if let Some(i) = at {
+                        keep.push(st.rows.remove(i));
+                    }
+                    tracing::warn!(%host, vmid, error = %e,
+                        "cannot hold a guest that has an update journal; trying again");
+                }
+            }
+            drop(active);
+        }
+        // A guest can only carry an unresolved journal if its host has not
+        // reported, or reports that journal's node for it. The standalone
+        // hosts reuse VMIDs, so a reporting host's guest of the same number is
+        // another guest and its lease is released.
+        let bridgeable = |host: &str, v: u32| {
+            unresolved
+                .iter()
+                .any(|(node, u)| *u == v && Self::node_of(snap, host, v).is_none_or(|n| n == *node))
+        };
+        for l in std::mem::take(&mut st.rows) {
+            if bridgeable(&l.host, l.vmid) {
+                let job = l.holder.split_once('/').map_or("journal", |(_, j)| j);
+                match self
+                    .leases
+                    .acquire(&l.host, l.vmid, Purpose::OciUpdate, job, DEFAULT_TTL)
+                {
+                    Ok(g) => {
+                        st.bridge.insert((l.host.clone(), l.vmid), g);
+                    }
+                    Err(AcquireError::Held(_)) => {}
+                    Err(AcquireError::Store(e)) => {
+                        retry = true;
+                        tracing::warn!(host = %l.host, vmid = l.vmid, error = %e, "cannot renew a lease; trying again");
+                        st.rows.push(l);
+                    }
+                }
+            } else if let Err(e) = self.leases.release(&l) {
+                retry = true;
+                tracing::warn!(host = %l.host, vmid = l.vmid, error = %e, "cannot release a lease; trying again");
+                st.rows.push(l);
+            }
+        }
+        st.rows.extend(keep);
+        // A journal that is gone, or found on another host, ends the bridge.
+        st.bridge.retain(|(h, v), _| bridgeable(h, *v));
+        for (node, vmid) in &unresolved {
+            tracing::debug!(%node, vmid, "no host has reported this journal's node yet");
+        }
+        if unresolved.is_empty() && !retry && st.rows.is_empty() {
+            return true;
+        }
+        *stale = Some(st);
+        false
+    }
+
+    /// Settles the previous run's leases as soon as the inventory has a
+    /// snapshot that names every journal's host, trying again every few
+    /// seconds for as long as it takes: a host that is down at the restart
+    /// may come back much later.
+    pub fn spawn_lease_reconcile(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let oci = self.clone();
+        tokio::spawn(async move {
+            let mut tries = 0u32;
+            loop {
+                if let Some(snap) = oci.inventory.current() {
+                    if oci.reconcile_leases(&snap) {
+                        return;
+                    }
+                }
+                tries += 1;
+                if tries == RECONCILE_WARN_AFTER {
+                    tracing::warn!("some update journals still name a node no host has reported (or their guests cannot be held); trying on");
+                }
+                tokio::time::sleep(RECONCILE_EVERY).await;
+            }
+        })
+    }
+
+    /// Lets an operator's break release the hold of a guest whose update
+    /// journal is gone (removed by hand): nothing then needs the hold. `true`
+    /// when it was dropped. A guest with a running job or a journal is not
+    /// touched.
+    pub(crate) fn release_orphaned_hold(&self, host: &str, vmid: u32) -> bool {
+        let key = (host.to_string(), vmid);
+        // Under `active`, as every other move in or out of `held`.
+        let active = lock(&self.active);
+        if active.contains_key(&key) {
+            return false;
+        }
+        let mut held = lock(&self.held);
+        if !held.contains_key(&key) {
+            return false;
+        }
+        let Some(snap) = self.inventory.current() else {
+            return false;
+        };
+        let Some(node) = Self::node_of(&snap, host, vmid) else {
+            return false;
+        };
+        if journal_path(&self.settings.journal_dir, &node, vmid).exists() {
+            return false;
+        }
+        let g = held.remove(&key);
+        drop(held);
+        drop(g);
+        drop(active);
+        true
     }
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    pub fn leases(&self) -> &Arc<Leases> {
+        &self.leases
     }
 
     fn slot(&self, name: &str) -> Option<&HostSlot> {
@@ -600,6 +856,7 @@ impl Oci {
             update_available,
             state,
             job,
+            lease: self.leases.get(host, vmid)?,
             binds,
             last,
             parked,
