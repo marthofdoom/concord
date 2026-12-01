@@ -225,6 +225,14 @@ export function epochs() {
 // ---- OCI updates ----
 
 export const JOB_POLL_MS = 2000;
+export const JOB_POLL_MAX_MS = 30000;
+// Mirror the server's lib.rs constants (a test reads lib.rs and fails on drift).
+// MAX_BODY: the largest request body it accepts, answering 413 beyond it.
+export const IMPORT_MAX_BYTES = 64 * 1024;
+// REQUEST_TIMEOUT: a request it is still working on after this is answered 408.
+// Actions wait a little longer, so a slow success is not reported as lost.
+export const SERVER_REQUEST_TIMEOUT_MS = 30000;
+export const ACTION_TIMEOUT_MS = SERVER_REQUEST_TIMEOUT_MS + 5000;
 
 // "sha256:abcdef0123456789..." -> "abcdef012345"; the full digest stays in a tooltip.
 export function shortDigest(d) {
@@ -280,7 +288,7 @@ export function bindsBody(g, chosen) {
 
 // Per-action rules. `ctx`: {admin, planOk, busy}. Each action says whether it
 // is enabled and, if not, why (shown as its tooltip).
-export const OCI_ACTIONS = ["adopt", "check", "plan", "update", "commit", "rollback", "recover", "discard-parked"];
+export const OCI_ACTIONS = ["adopt", "readopt", "check", "plan", "update", "commit", "rollback", "recover", "discard-parked"];
 
 export function ociActions(g, ctx) {
   const adopted = g.state !== "unmanaged";
@@ -288,6 +296,7 @@ export function ociActions(g, ctx) {
   const need = (ok, why) => (ok ? null : why);
   const rules = {
     adopt: need(g.state === "unmanaged", "Already adopted."),
+    readopt: need(g.state !== "unmanaged", "Not adopted yet: use Adopt.") || need(g.state === "idle", "Re-adopting needs the guest to be idle."),
     check: need(adopted, "Adopt the guest first."),
     plan: need(adopted && g.state === "idle", adopted ? "A plan needs the guest to be idle." : "Adopt the guest first.")
       || need(unclassifiedBinds(g).length === 0, "Classify every bind mount first."),
@@ -302,6 +311,9 @@ export function ociActions(g, ctx) {
   return OCI_ACTIONS.map((id) => {
     let why = rules[id];
     if (!why && running) why = "A job is already running for this guest.";
+    // State fetched before the last action or job ended may no longer be true.
+    if (!why && ctx.stale) why = "Refreshing this guest's state…";
+    if (!why && ctx.pending) why = "Another action is in progress.";
     // Readers see the same controls; the role reason wins as the one to show.
     if (!ctx.admin) why = "Read-only users cannot change anything; ask an admin.";
     return { id, enabled: !why, why: why || "" };
@@ -311,6 +323,8 @@ export function ociActions(g, ctx) {
 const CONFIRMS = {
   update: (g, body) => `Update ${g.name || g.vmid}${body && body.to ? " to " + body.to : ""}? The guest will restart, and ` +
     (body && body.reuse_backup_hours ? `no new backup is taken: a backup of the guest up to ${body.reuse_backup_hours} h old is relied on.` : "a protected backup is taken first."),
+  readopt: (g, body) => `Re-adopt ${g.name || g.vmid} as ${body && body.reference}${body && body.digest ? " at " + body.digest : ""}? ` +
+    `This replaces the recorded image${g.reference ? " (" + g.reference + ")" : ""}; updates will follow the new reference from now on.`,
   commit: () => "Commit the update? This frees the old root and the bind snapshot, so rollback is no longer possible.",
   rollback: (g) => `Roll ${g.name || g.vmid} back to its state before the update? The update is undone and the guest restarts.`,
   recover: (g) => `Recover ${g.name || g.vmid}? This tries to restore the guest after an interrupted update.`,
@@ -331,6 +345,7 @@ const OCI_CODES = {
   refused: ["Concord refused this", true],
   config_hidden: ["Proxmox does not show Concord this guest's configuration, so its bind mounts cannot be classified.", false],
   starting: ["The controller is still starting: its first inventory cycle has not finished. Try again in a few seconds.", false],
+  busy_elsewhere: ["Something else is working on this guest, so the update was not started", true],
   host_unknown: ["The host has not answered the inventory yet, so the guest's node is not known. Try again shortly.", false],
 };
 
@@ -366,6 +381,8 @@ export function ociOutcome(status, body) {
       ? `Another job is already running for this guest (job ${job}); its progress is shown below.`
       : "Another change to this guest is being made right now. Try again in a moment." };
   }
+  if (status === 413) return { kind: "failed", code, error: `The server refused the request as too large (its limit is ${IMPORT_MAX_BYTES / 1024} KiB).` };
+  if (status === 408) return { kind: "failed", code, error: "The server gave up on the request (it took too long). It may or may not have been carried out; check the guest's state before retrying." };
   if (status === 403) return { kind: "denied", error: err || "Read-only users cannot change anything." };
   const text = codedText(code, err);
   if (text) return { kind: "failed", code, error: text };
@@ -413,16 +430,41 @@ export function importSummary(rows) {
   return parts.length ? parts.join(", ") : "nothing in the file";
 }
 
-// 'running' keeps polling; anything else stops. An unknown state is not
-// treated as success.
+// 'running' keeps polling; 'done' and 'failed' are the job's own end.
+// 'transient' (no answer, 408, 429, 5xx, a body that is not JSON) is the
+// poll failing, not the job: the caller keeps asking, with backoff. Any other
+// answer ('error': 404 and the like, or an unknown state) ends tracking
+// without claiming the job failed. `jobKind` is the job's own kind.
 export function jobOutcome(status, body) {
-  if (status < 200 || status >= 300 || !body) {
-    return { kind: "error", error: (body && body.error) || (status ? "HTTP " + status : "no answer from the controller") };
+  if (!status || status === 408 || status === 429 || status >= 500) {
+    return { kind: "transient", error: status ? "HTTP " + status : "no answer from the controller" };
   }
-  if (body.state === "running") return { kind: "running", progress: body.progress || [] };
-  if (body.state === "done") return { kind: "done", progress: body.progress || [], result: body.result ?? null };
-  if (body.state === "failed") return { kind: "failed", progress: body.progress || [], error: body.error || "the job failed" };
+  if (status < 200 || status >= 300) return { kind: "error", error: (body && body.error) || "HTTP " + status };
+  if (!body || typeof body !== "object") return { kind: "transient", error: "the answer was not understood" };
+  const jobKind = typeof body.kind === "string" ? body.kind : null;
+  if (body.state === "running") return { kind: "running", progress: body.progress || [], jobKind };
+  if (body.state === "done") return { kind: "done", progress: body.progress || [], result: body.result ?? null, jobKind };
+  if (body.state === "failed") return { kind: "failed", progress: body.progress || [], error: body.error || "the job failed", jobKind };
   return { kind: "error", error: "unexpected job state" };
+}
+
+// Delay before the next poll after `failures` polls in a row went wrong.
+export function pollDelay(failures) {
+  return failures <= 0 ? JOB_POLL_MS : Math.min(JOB_POLL_MS * 2 ** failures, JOB_POLL_MAX_MS);
+}
+
+// A concordctl record file is POSTed whole; the server drops anything over its body limit.
+export function importFits(bytes) { return bytes <= IMPORT_MAX_BYTES; }
+export function importTooLarge(what) {
+  return `${what} is too large to import: the server accepts at most ${IMPORT_MAX_BYTES / 1024} KiB. Split the record file and import the parts.`;
+}
+
+// What an import will do, asked before anything is written. The row count is
+// the file's; which of them are new is only known to the server.
+export function importConfirmText(name, body) {
+  const n = body && body.guests ? Object.keys(body.guests).length : 0;
+  return `Import ${n} record${n === 1 ? "" : "s"} from ${name || "this file"}? ` +
+    `Every guest in it that has no record yet (up to ${n}) will be adopted and become updatable. A guest that already has a record keeps it. This cannot be undone from the console.`;
 }
 
 // A plan is good for one guest at one image: any change since invalidates it.

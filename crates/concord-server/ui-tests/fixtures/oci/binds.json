@@ -27,8 +27,8 @@
     "name": "app1",
     "parked": [],
     "platform_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-    "recorded_at": 1796097539,
-    "reference": "docker.io/library/app1:2",
+    "recorded_at": 1796098278,
+    "reference": "docker.io/library/app1:1",
     "state": "idle",
     "update_available": false,
     "vmid": 120

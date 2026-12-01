@@ -22,31 +22,31 @@
     ],
     "history": [
       {
-        "at": 1796097539,
+        "at": 1796098278,
         "detail": "update available: sha256:1111111111111111111111111111111111111111111111111111111111111111 -> sha256:2222222222222222222222222222222222222222222222222222222222222222",
         "kind": "check",
         "result": "ok"
       },
       {
-        "at": 1796097539,
-        "detail": "mp1 (/srv/media) bulk",
-        "kind": "binds",
-        "result": "ok"
-      },
-      {
-        "at": 1796097539,
-        "detail": "mp0 (/srv/app1/conf) config",
-        "kind": "binds",
-        "result": "ok"
-      },
-      {
-        "at": 1796097539,
+        "at": 1796098278,
         "detail": "adopted docker.io/library/app1:2 at sha256:1111111111111111111111111111111111111111111111111111111111111111 (by what the tag resolves to now); replaces sha256:1111111111111111111111111111111111111111111111111111111111111111; warning: the guest's entrypoint differs from what this image gives; it may run another image, or the entrypoint was changed by hand",
         "kind": "adopt",
         "result": "ok"
       },
       {
-        "at": 1796097539,
+        "at": 1796098278,
+        "detail": "mp0 (/srv/app1/conf) config, mp1 (/srv/media) bulk",
+        "kind": "binds",
+        "result": "ok"
+      },
+      {
+        "at": 1796098278,
+        "detail": "mp0 (/srv/app1/conf) config",
+        "kind": "binds",
+        "result": "ok"
+      },
+      {
+        "at": 1796098278,
         "detail": "adopted docker.io/library/app1:1 at sha256:1111111111111111111111111111111111111111111111111111111111111111 (by what the tag resolves to now); warning: the guest's entrypoint differs from what this image gives; it may run another image, or the entrypoint was changed by hand",
         "kind": "adopt",
         "result": "ok"
@@ -56,14 +56,14 @@
     "job": null,
     "last": null,
     "latest": {
-      "checked_at": 1796097539,
+      "checked_at": 1796098278,
       "error": null,
       "platform_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
     },
     "name": "app1",
     "parked": [],
     "platform_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-    "recorded_at": 1796097539,
+    "recorded_at": 1796098278,
     "reference": "docker.io/library/app1:2",
     "state": "idle",
     "update_available": true,

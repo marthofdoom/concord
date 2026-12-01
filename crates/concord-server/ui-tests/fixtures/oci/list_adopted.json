@@ -26,14 +26,14 @@
         "job": null,
         "last": null,
         "latest": {
-          "checked_at": 1796097539,
+          "checked_at": 1796098278,
           "error": null,
           "platform_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
         },
         "name": "app1",
         "parked": [],
         "platform_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-        "recorded_at": 1796097539,
+        "recorded_at": 1796098278,
         "reference": "docker.io/library/app1:2",
         "state": "idle",
         "update_available": true,

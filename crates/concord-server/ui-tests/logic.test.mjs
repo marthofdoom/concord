@@ -215,7 +215,39 @@ test("job polling stops on done or failed only", () => {
   assert.equal(L.jobOutcome(200, { state: "failed", error: "bad" }).error, "bad");
   assert.equal(L.jobOutcome(200, { state: "??" }).kind, "error");
   assert.equal(L.jobOutcome(404, { error: "no such job" }).error, "no such job");
-  assert.equal(L.jobOutcome(0, null).kind, "error");
+  assert.equal(L.jobOutcome(404, { error: "no such job" }).kind, "error");
+  assert.equal(L.jobOutcome(200, { state: "done", kind: "update" }).jobKind, "update");
+});
+
+test("a poll that fails is transient, never a failed job", () => {
+  for (const status of [0, 408, 429, 500, 502, 503]) assert.equal(L.jobOutcome(status, null).kind, "transient", String(status));
+  assert.equal(L.jobOutcome(200, null).kind, "transient");
+  assert.equal(L.jobOutcome(403, { error: "no" }).kind, "error");
+  assert.equal(L.pollDelay(0), L.JOB_POLL_MS);
+  assert.ok(L.pollDelay(1) > L.pollDelay(0) && L.pollDelay(2) > L.pollDelay(1));
+  assert.equal(L.pollDelay(50), L.JOB_POLL_MAX_MS);
+});
+
+test("import limits and confirm text", () => {
+  assert.ok(L.importFits(L.IMPORT_MAX_BYTES) && !L.importFits(L.IMPORT_MAX_BYTES + 1));
+  assert.match(L.importTooLarge("That file"), /64 KiB/);
+  const c = L.importConfirmText("r.json", { guests: { a: {}, b: {} } });
+  assert.match(c, /Import 2 records from r\.json/);
+  assert.match(L.importConfirmText("r.json", { guests: { a: {} } }), /Import 1 record from/);
+  assert.match(L.ociOutcome(413, null).error, /too large.*64 KiB/);
+  assert.match(L.ociOutcome(408, null).error, /too long/);
+});
+
+test("re-adopt: idle managed guests only; busy and stale state block every action", () => {
+  const g = { state: "idle", binds: [], parked: [] };
+  const act = (gg, ctx) => Object.fromEntries(L.ociActions(gg, { admin: true, ...ctx }).map((a) => [a.id, a]));
+  assert.ok(act(g, {}).readopt.enabled);
+  assert.ok(!act({ ...g, state: "unmanaged" }, {}).readopt.enabled);
+  assert.ok(!act({ ...g, state: "awaiting-commit" }, {}).readopt.enabled);
+  assert.ok(!L.ociActions(g, { admin: false }).find((a) => a.id === "readopt").enabled);
+  assert.ok(!act({ state: "awaiting-commit", binds: [] }, { stale: true }).commit.enabled);
+  assert.ok(!act({ state: "awaiting-commit", binds: [] }, { pending: true }).rollback.enabled);
+  assert.match(L.confirmText("readopt", { name: "app1", reference: "a:1" }, { reference: "a:2", digest: null }), /Re-adopt app1 as a:2.*replaces the recorded image \(a:1\)/);
 });
 
 test("adopt body, plan key, rows, hrefs", () => {

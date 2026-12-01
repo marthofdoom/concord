@@ -6,6 +6,13 @@
         "host": "h1",
         "node": "node1",
         "result": "added",
+        "vmid": 120
+      },
+      {
+        "detail": "the store holds another record (docker.io/library/app1:1 at sha256:2222222222222222222222222222222222222222222222222222222222222222); it is kept",
+        "host": "h1",
+        "node": "node1",
+        "result": "kept",
         "vmid": 121
       },
       {

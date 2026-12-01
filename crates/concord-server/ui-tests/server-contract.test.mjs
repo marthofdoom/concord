@@ -1,5 +1,5 @@
 // The UI's logic, fed with real answers of the server's OCI routes. The
-// fixtures were captured from crates/concord-server/tests/oci.rs (PR #35's
+// fixtures were captured at PR #35 head 5da7c03 from crates/concord-server/tests/oci.rs (its
 // router over a MockPve and a fake registry), not written by hand. To
 // refresh them, dump `(status, body)` pairs from that test file again.
 import test from "node:test";
@@ -32,7 +32,7 @@ test("latest may be null; parked is a list; read-only binds need no class", () =
   const a = L.ociActions(f, { admin: true, planOk: false });
   assert.ok(a.every((x) => x.id === "adopt" || !x.enabled));
   assert.equal(L.ociStateBadge(f.state).text, "job running");
-  assert.equal(f.job, "662a1db03b90cf4c7237bbcf");
+  assert.equal(f.job, fx("jobs_active").body.jobs[0].id);
 });
 
 test("detail has history entries the history table can show", () => {
@@ -91,8 +91,11 @@ test("a plan refused by the engine comes back in the plan shape", () => {
 test("every error code is shown as a clear message", () => {
   const busy = out("busy");
   assert.equal(busy.kind, "busy");
-  assert.equal(busy.job, "662a1db03b90cf4c7237bbcf");
-  assert.match(busy.error, /662a1db03b90cf4c7237bbcf/);
+  assert.equal(busy.job, fx("jobs_active").body.jobs[0].id);
+  assert.match(busy.error, new RegExp(busy.job));
+  const else_ = out("busy_elsewhere");
+  assert.equal(else_.code, "busy_elsewhere");
+  assert.match(else_.error, /Something else is working on this guest.*locked \(backup\)/);
   assert.equal(L.ociOutcome(409, { error: "x", code: "busy", job: null }).job, null);
   assert.match(L.ociOutcome(409, { error: "x", code: "busy", job: null }).error, /try again/i);
   assert.match(out("check_not_adopted").error, /not adopted yet/);
@@ -111,11 +114,22 @@ test("every error code is shown as a clear message", () => {
 test("import: rows and summary, and what the UI sends", () => {
   const o = out("import");
   assert.equal(o.kind, "imported");
-  assert.equal(L.importSummary(o.rows), "1 added, 1 skipped");
+  assert.equal(L.importSummary(o.rows), "1 added, 1 kept, 1 skipped");
   assert.equal(out("import_bad").kind, "failed");
   assert.ok(L.importBody(JSON.stringify({ version: 1, guests: { "node1/121": {} } })).body);
   assert.ok(L.importBody("{").error);
   assert.ok(L.importBody(JSON.stringify({ version: 2, guests: {} })).error);
+});
+
+test("the UI's limits mirror the server's lib.rs constants", () => {
+  const lib = readFileSync(new URL("../src/lib.rs", import.meta.url), "utf8");
+  const body = lib.match(/const MAX_BODY: usize = (\d+) \* 1024;/);
+  assert.ok(body, "MAX_BODY not found in lib.rs");
+  assert.equal(L.IMPORT_MAX_BYTES, Number(body[1]) * 1024);
+  const secs = lib.match(/const REQUEST_TIMEOUT: Duration = Duration::from_secs\((\d+)\);/);
+  assert.ok(secs, "REQUEST_TIMEOUT not found in lib.rs");
+  assert.equal(L.SERVER_REQUEST_TIMEOUT_MS, Number(secs[1]) * 1000);
+  assert.ok(L.ACTION_TIMEOUT_MS > L.SERVER_REQUEST_TIMEOUT_MS);
 });
 
 test("the session role names are the server's: admin and readonly", () => {
