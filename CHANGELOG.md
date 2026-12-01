@@ -29,8 +29,8 @@ config, and restarts the agent on the new binary.
   contents were copied. The agent now creates each directory with its options
   before filling it, checks that every copied entry carries the options its
   directory passes down, and refuses a restore that would lower
-  `data_replicas`, drop `data_checksum` to `none`, turn `nocow` on or change
-  `erasure_code` because the bind's parent has other options than when the
+  `data_replicas`, drop `data_checksum` to `none`, turn `nocow` on or turn
+  `erasure_code` on because the bind's parent has other options than when the
   snapshot was taken; the refusal says which option to raise on that parent.
   An option the source left at the filesystem's default is compared with the
   filesystem's own value, read from sysfs. A restore now checks every bind
