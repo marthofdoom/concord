@@ -1,0 +1,10 @@
+booted_slot=B
+booted_trial=0
+booted_why=trialfailed
+state=valid
+active=B
+trial=-
+trial_tries_left=0
+unconfirmed_boots=0
+last_trial_failed=A
+auto_switched=no

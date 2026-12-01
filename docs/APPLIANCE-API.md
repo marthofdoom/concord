@@ -129,10 +129,10 @@ reader ignores fields it does not know. Types: `concord_core::appliance::Applian
    "bootctl": {"kind": "concord-bootctl", "version": "..", "slots": ["A", "B"], "trial_deadline_s": 600,
                "commands": ["install", "set-trial", "cancel-trial", "ack", "script-check"]}
  },
- "bootctl_status": {"booted_slot": "A", "booted_trial": "0", "booted_why": "normal", "booted_script": "main",
-   "booted_src": "main", "state": "valid", "active": "A", "trial": "-", "trial_tries_left": "0",
-   "unconfirmed_boots": "0", "last_trial_failed": "-", "auto_switched": "no", "script_candidate": "-",
-   "read_at": 0, "boot_confirm_done": true},
+ "bootctl_status": {"keys": {"booted_slot": "A", "booted_trial": "0", "booted_why": "normal",
+   "booted_script": "main", "booted_src": "main", "state": "valid", "active": "A", "trial": "-",
+   "trial_tries_left": "0", "unconfirmed_boots": "0", "last_trial_failed": "-", "auto_switched": "no",
+   "script_candidate": "-"}, "read_at": 0, "boot_confirm_done": true},
  "script_check": {"ok": true, "boot_scr": "ok", "boot_scr_bak": "ok", "raw": "ok", "boot_partition": null, "checked_at": 0},
  "slots": {"A": {"version": "..", "image_sha256": "..", "installed_at": 0}, "B": {}},
  "health": {"healthy": true, "healthy_file": true, "since": 0, "checks": [{"name": "state_rw", "ok": true, "detail": ".."}]},
@@ -147,24 +147,34 @@ reader ignores fields it does not know. Types: `concord_core::appliance::Applian
              "hardware": [{"key": "mp0", "kind": "zfs_dataset", "pool": "..", "dataset": "..", "devices": ["usb-.."]}]}],
  "tasks_running": [],
  "update": null,
- "fallback": {"host": "<x86 host>", "twins": [{"vmid": 0, "present": true, "last_config_sync": 0, "age_s": 0}]}
+ "fenced": null
 }
 ```
 
-- **`bootctl_status`** keeps the key=value strings of `concord-bootctl status` verbatim, so a key a newer
-  bootctl adds survives. The controller parses them with `concord_core::appliance::BootctlStatus`, whose
-  parser is strict: a line that is not `key=value`, a bad or repeated key is an error naming the line.
-  `read_at` and `boot_confirm_done` are added by the daemon. `booted_slot` is `usb` when the board booted
-  from removable media. `-` means none for `trial`, `last_trial_failed` and `script_candidate`.
+- **`bootctl_status`** keeps the key=value pairs of `concord-bootctl status` verbatim in its own `keys`
+  object, so a key a newer bootctl adds survives. Values are strings today, but a reader treats `keys` as
+  an object of arbitrary JSON values and ignores a key or a type it does not know, so a later additive
+  field (a number, a flag) cannot break an older controller. The controller parses the text with
+  `concord_core::appliance::BootctlStatus`, whose parser is strict: a line that is not `key=value`, a bad
+  or repeated key is an error naming the line. A key an older bootctl does not print (`booted_src`,
+  `booted_script`, `script_candidate`) is absent, which is not an error. `read_at` and
+  `boot_confirm_done` are added by the daemon beside `keys`. `booted_slot` is `usb` when the board booted
+  from removable media and `?` when the kernel command line has no `concord.slot`; neither is a slot.
+  `-` means none for `trial`, `last_trial_failed` and `script_candidate`.
 - **`script_check`** is the result of `concord-bootctl script-check`: the three copies of the confirmed
   boot script (`boot.scr`, `boot.scr.bak`, the raw copy), each `ok` or `bad`. `boot_partition` is
   `unreadable` (partition 1 needs repair) or `busy` (mounted elsewhere; ask again) and is set only when the
-  partition could not be checked. The check runs only after `boot_confirm_done`, because it can
+  partition could not be checked. Then `boot.scr` and `boot.scr.bak` read `bad (absent)` only because
+  bootctl never looked at them: they are unchecked, not damaged, and only the raw copy on boot1 is judged. The check runs only after `boot_confirm_done`, because it can
   false-alarm right after boot; the result is cached and refreshed every 15 minutes or on request.
 - **`pools[].upgrade_available`** is information only. There is no upgrade endpoint.
-- **`fallback`** describes the [emergency x86 fallback](APPLIANCE.md#emergency-x86-fallback): the designated
-  host, and for each appliance guest whether its stopped x86 twin exists and how old its config-set sync is.
-  It is absent until a fallback host is designated. Reading it changes nothing.
+- **`fenced`** is `null` or `{since, reason, by}` (`since` in unix seconds, `by` the id of the controller that
+  fenced the board): the fence record of the [emergency x86 fallback](APPLIANCE.md#emergency-x86-fallback),
+  kept in `/state/concord/fenced`. While it is set the daemon imports no pool and starts no guest, and
+  still serves every read. See [Fence](#fence-action-token).
+- The emergency fallback host and the x86 twins are **not** on this card. The twins live on the designated
+  fallback host and the host is controller configuration, so the controller's own appliance record carries
+  them (`concord_core::appliance::Fallback`, a controller-side view); the board has no source for them.
 - A board of another kind fills the same object with its own `profile`, `ports` and `radios`; nothing
   else changes.
 - `GET /v1/appliance/script-check?fresh=1` forces a fresh check; it answers 409 while `boot_confirm_done` is false.
@@ -176,10 +186,18 @@ A read-only by-id scan (`zpool import -d /dev/disk/by-id`). Each entry
 
 ```json
 {"name": "..", "guid": "..", "state": "ONLINE", "last_hostname": "..", "last_hostid": "..",
- "cleanly_exported": true,
+ "cleanly_exported": true, "import_state": "exported", "single_attach": true,
  "vdevs": [{"by_id": "usb-..", "serial": "..", "present": true}],
  "features_unsupported": [], "ddt_entries": 0}
 ```
+
+`import_state` says what an import needs: `exported` (cleanly exported: a plain import), `own_unexported`
+(not exported but this board imported it last, for instance after a power cut: imports normally) or
+`foreign_unexported` (not exported and last imported by another host, named by `last_hostname` and
+`last_hostid`: never imported unattended, takeover only). A clean export is preferred but never a
+precondition: a failed host cannot export. An unknown value reads as `unknown`. `single_attach` is true
+when every member is USB-attached (udev `ID_BUS=usb`, `usb-*` by-id): such a pool cannot be connected to
+two hosts at once.
 
 ## Alerts
 
@@ -194,11 +212,10 @@ contract:
 | `auto_switched` is `yes` | alert | the board switched slots by itself; cleared by the same ack |
 | `unconfirmed_boots` > 0 | warning | |
 | `state` is `invalid` | critical | |
-| a pool is DEGRADED or FAULTED | alert | names the disks that are not online |
+| a pool is in any state other than ONLINE (DEGRADED, FAULTED, UNAVAIL, SUSPENDED, REMOVED, OFFLINE) | alert | names the disks that are not online; on this hardware the likeliest cause is the USB link |
 | a health check is failing | alert | names the check |
 
-Alerts are listed most severe first. Only the DEGRADED and FAULTED pool states alert; the table is the
-whole set.
+Alerts are listed most severe first. A fenced board is shown by `fenced` on the card, not as an alert.
 
 ## Guest actions (action token)
 
@@ -233,6 +250,8 @@ Each returns `{"data": "<UPID>"}`. They mirror PVE's paths and parameters.
 | Endpoint | Notes |
 |---|---|
 | `POST /v1/appliance/pools/import` | Body `{name, guid, readonly, mount}`. Always `-d /dev/disk/by-id -R /pool -o cachefile=none`, plus `-N` when `mount` is false. Returns a UPID (`zpoolimport`). |
+| `POST /v1/appliance/pools/{name}/takeover` | Tier A. Body `{guid, last_hostid, confirmed, evidence, readonly, mount}` (`concord_core::appliance::TakeoverRequest`). `confirmed` must be true. `evidence` is one of `{"kind":"fence_record","id":".."}`, `{"kind":"owner_confirmation","token":".."}` or `{"kind":"old_host_not_imported"}`, and is required unless the pool is `single_attach`. Runs `zpool import -f` with the same `-d /dev/disk/by-id -R /pool -o cachefile=none`. UPID `zpoolimport`. Refused with 422 when `confirmed` is false, when evidence is required and absent, when the board is fenced, or when `last_hostid` is not the pool's current one. |
+| `POST /v1/appliance/pools/{name}/release` | Tier A. Body `{guid, taken_over_by}`. The stale-host guard, below: `zpool export -f` (valid on a suspended pool) when the pool is imported here, and records the marker. UPID `zpoolexport`, or `null` when the pool is not imported. |
 | `POST /v1/appliance/pools/{name}/export` | Refused while any guest whose bind or rootfs is on the pool is running. UPID `zpoolexport`. |
 | `POST /v1/appliance/pools/{name}/scrub` | Body `{action: "start" or "pause"}`. UPID `zpoolscrub`. |
 
@@ -242,22 +261,82 @@ Import is refused with 422 and the reason when:
 - `features_unsupported` is not empty;
 - a dedup table exists (`ddt_entries > 0`), or any dataset has `dedup` other than `off`: a dedup table on
   under 1 GiB of RAM would be fatal;
-- the pool was not cleanly exported.
+- the pool is `foreign_unexported` and not `single_attach` (use the takeover route with evidence), or the
+  board is fenced.
 
-The last refusal can be overridden only by a second call carrying `force_hostid` equal to the `last_hostid`
-the refusal showed. That needs the action token and exists for the crash-rollback case only. There is no
-`-f` anywhere else, **no upgrade endpoint**, and no import ever changes a pool or dataset property, so a
+A pool whose `last_hostid` is this board's own hostid (kept in `/state/concord/hostid`) imports normally
+even when it was not cleanly exported, for instance after a power cut: that is ZFS's own rule without `-f`,
+and it is what lets a file server come back with the controller down. The agent exports every pool it
+imported when it stops (the agent's `ExecStop`, ordered before shutdown, after the guests are shut down), so
+a clean stop leaves the pools exported. A clean export is preferred but never a precondition: migration and
+the emergency fallback do not wait for one, because a failed host or appliance cannot export.
+
+**Takeover.** A foreign pool that was not exported is brought in by `POST
+/v1/appliance/pools/{name}/takeover` (action token, tier A), which runs `zpool import -f`. For a
+**`single_attach`** pool (every member USB) it needs only the operator's one "take over pool" confirmation,
+because the disks cannot be cabled to two hosts at once, and the daemon also imports such a
+`foreign_unexported` pool by itself at unattended boot (migration day is moving the cable), unless the board
+is fenced: a fenced board never imports anything. A pool reachable by more than one host (shared SAS, iSCSI)
+needs evidence that its last importer is not using it: a confirmed fence record for that host, the owner's explicit
+"that host is off or unplugged" confirmation, or the old host answering that it does not have the pool
+imported (the clean export path is then used instead where it can be). The controller keeps a hostid to host
+map to name the last importer. The same route serves migration day (the old host alive or dead) and the
+emergency fallback in reverse. An unattended boot never forces a pool reachable by more than one host: it leaves it `foreign_unexported`. After
+a forced import this board's hostid is stamped on the pool, so a later power cut falls under the own-hostid
+rule above.
+
+**Stale-host guard.** The real USB hazard is disks returning to a host that still has the pool imported or
+SUSPENDED after a cable pull while another host wrote to it. On every takeover the controller records
+`taken_over_by=<host>` (its state store, keyed by pool guid) and, when the previous host is reachable, calls
+`POST /v1/appliance/pools/{name}/release` there (an agent on a PVE host does the equivalent) to drop the
+pool with `zpool export -f` (or the host reboots). Until that host confirms the pool is not imported there,
+the controller treats it as ineligible for the pool, and that host's agent refuses `zpool clear` and onlining
+of the pool's vdevs; the marker shows as `taken_over_by` on the pool in the node card. The agent on every
+host also checks at start-up and on hotplug for an imported pool whose guid the controller marks taken over
+elsewhere, and force-exports it. Open: whether ZED's device-add handling can resume a SUSPENDED pool when
+its USB disks reappear is not verified; if it can, the agent must also guard ZED's auto-online for
+single-attach pools on hosts that may lose the cable. `-f` is used nowhere else, there is **no upgrade endpoint**, and no import ever changes a pool or dataset property, so a
 pool exported on the appliance imports cleanly back on its old host.
 
 Pools mount under the `/pool` altroot (`/pool/<their own mountpoint>`); binds name datasets by identity
 (pool guid plus dataset name), never by path. Pools listed as expected in `/state/concord/appliance.toml`
-are imported read-write by the daemon at boot, before `onboot` guests start in `startup` order.
+are imported read-write by the daemon at boot, before `onboot` guests start in `startup` order, and only
+after the fence check (see [Fence](#fence-action-token)).
+
+### Fence (action token)
+
+The record of the emergency fallback: it keeps a board whose twin is running elsewhere from importing the
+pool and starting the same guests, which would run two copies of one identity and address.
+
+| Endpoint | Notes |
+|---|---|
+| `POST /v1/appliance/fence` | Body `{reason, by}`. Writes `/state/concord/fenced` with the time. Written by the controller before any fallback twin starts, while the board is reachable. |
+| `POST /v1/appliance/unfence` | No body. Clears the record. The controller asks for an admin confirmation first, after the reverse migration; the daemon needs only the action token. |
+
+**Boot order:** fence check, then pool import, then `onboot` guests. At every boot, before it imports a pool
+or starts a guest, the daemon asks the controllers in its `allow` list whether this board is fenced (a read
+of the controller's appliance record, with a short timeout). A "fenced" answer is persisted. If no
+controller answers, the local record decides: absent means the normal auto-import and start, so a power cut
+with the controller down still brings the services back. While fenced the daemon imports no pool and starts
+no guest (an explicit import call is refused with 422), still serves reads, and reports `fenced` on the
+node card.
 
 ## OS update (action token; one at a time)
 
 The record lives in `/state/concord/update.json` and is served as `update` on the node card
 (`concord_core::appliance::UpdateRecord`; `state` is one of `open`, `installed`, `rebooting`, `succeeded`,
-`rolled_back`, `cancelled`).
+`rolled_back`, `cancelled`, `auto_switched`, `failed`; the last five are terminal).
+
+- `open` -> `installed` when the image is written and verified; `installed` -> `rebooting` when the trial is
+  requested.
+- `cancel` closes `open` and `installed` as `cancelled`.
+- A failed install (the image does not match its `sha256`, a write error) or a trial that cannot be requested
+  ends the record as `failed`, with the reason in `message`.
+- After the reboot a `rebooting` record is resolved from the boot state, never left open: `succeeded`,
+  `rolled_back`, `auto_switched` or `failed` (below).
+- **A terminal record never blocks a later update.** Only `open`, `installed` and `rebooting` do ("another
+  update record is open" below). A controller that reads a state it does not know (`unknown`) infers no
+  refusal from it; the appliance's own answer to the request decides.
 
 1. `POST /v1/appliance/update` with `{version, image_sha256, image_bytes, manifest_sha256}`. Local
    pre-checks; refused with 422 or 423 and the reason when:
@@ -265,7 +344,7 @@ The record lives in `/state/concord/update.json` and is served as `update` on th
    - any guest task is running;
    - any pool is resilvering or scrubbing (pause the scrub first);
    - the boot-control writer lock is held (423 `locked`, `retry_after: 30`);
-   - another update record is open.
+   - another update record is open (`open`, `installed` or `rebooting`; a terminal record is replaced).
 
    Answers `{id, target_slot, upload: "/v1/appliance/update/{id}/image"}` and writes the record.
 2. `PUT /v1/appliance/update/{id}/image`: streamed `application/octet-stream`, raw or gzip, piped to the
@@ -273,11 +352,14 @@ The record lives in `/state/concord/update.json` and is served as `update` on th
    is `image_bytes` and the timeout 10 minutes. It answers `{slot, bytes, sha256}` once the written slot
    is read back and verified.
 3. `POST /v1/appliance/update/{id}/trial` with `{reboot: true}`: sets the trial, shuts guests down
-   (shutdown, then stop after the timeout), exports pools through the normal shutdown, and reboots. It
-   answers an `osupdate` UPID. After boot the outcome is reconciled from `update.json` and the boot
-   state: the target slot booted and confirmed is `succeeded`; the old slot booted with `last_trial_failed`
-   naming the target is `rolled_back`; `auto_switched=yes` is reported as such.
-4. `POST /v1/appliance/update/{id}/cancel`: before the reboot only; cancels the trial.
+   (shutdown, then stop after the timeout), exports the pools (the agent exports them when it stops; see
+   [Pools](#pools-action-token)), and reboots. It answers an `osupdate` UPID. After boot the outcome is
+   reconciled from `update.json` and the boot state: the target slot booted and confirmed is `succeeded`;
+   the old slot booted with `last_trial_failed` naming the target is `rolled_back`; `auto_switched=yes`
+   (the board came back on the other slot by itself) is `auto_switched`; anything else is `failed` with a
+   `message`.
+4. `POST /v1/appliance/update/{id}/cancel`: before the reboot only, from `open` or `installed`; cancels the
+   trial and the record.
 5. `POST /v1/appliance/ack`: clears `last_trial_failed` and `auto_switched` once an operator has seen them.
 6. `POST /v1/appliance/revert`: sets the other slot as the trial and reboots. For an update that confirmed
    but then broke something the health gate does not watch. Like `install`, it is refused unless the
@@ -311,6 +393,6 @@ show in `health.checks`. The daemon never marks a slot good itself; the boot-con
 - `api: 1` appears in `/v1/version` and `/v1/appliance`.
 - Within v1 changes are additive: new optional fields and new endpoints. A reader tolerates unknown fields
   and unknown enum values (an unknown update state is `unknown`, an unknown boot-script source is kept as
-  its text).
+  its text), and a value of an unexpected JSON type inside `bootctl_status.keys`.
 - A breaking change means `/v2`. The daemon serves the old version for at least one controller release,
   because appliances are updated less often than the controller.

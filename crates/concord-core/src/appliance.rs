@@ -53,9 +53,21 @@ pub struct ApplianceView {
     /// The running or last OS update; `null` when there has never been one.
     #[serde(default)]
     pub update: Option<UpdateRecord>,
-    /// The emergency x86 fallback (APPLIANCE.md); absent until a fallback host is designated.
+    /// The §12 fence record; `null` when the board is not fenced. While fenced the daemon never
+    /// imports pools or starts guests, and still serves every read.
     #[serde(default)]
-    pub fallback: Option<Fallback>,
+    pub fenced: Option<Fenced>,
+}
+
+/// `/state/concord/fenced`: written by a controller through `POST /v1/appliance/fence` before an
+/// emergency fallback twin may start, cleared only by `POST /v1/appliance/unfence`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fenced {
+    /// Unix seconds when the board recorded the fence.
+    pub since: u64,
+    pub reason: String,
+    /// The id of the controller that wrote it.
+    pub by: String,
 }
 
 /// Who a board is. The pin plus `base_mac` identify it, never its address.
@@ -202,8 +214,10 @@ pub struct BootctlCapability {
     pub commands: Vec<String>,
 }
 
-/// `concord-bootctl status`, kept verbatim as key to string so a key a newer bootctl adds
-/// survives a round trip, plus the two fields the daemon adds. The typed accessors parse on read.
+/// `concord-bootctl status` and the two fields the daemon adds. The bootctl keys are kept in their
+/// own object, so a key a newer bootctl adds survives a round trip; their values are JSON values
+/// because a future daemon may add a number or a flag, and an older controller must still read the
+/// card. The typed accessors read the keys they know as strings and ignore anything else.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BootctlStatus {
     /// Unix seconds when the daemon read the status.
@@ -212,8 +226,9 @@ pub struct BootctlStatus {
     /// `concord-boot-confirm.service` has finished; `script-check` is only trusted after that.
     #[serde(default)]
     pub boot_confirm_done: bool,
-    #[serde(flatten)]
-    pub keys: BTreeMap<String, String>,
+    /// The `key=value` lines of `concord-bootctl status`: strings today.
+    #[serde(default)]
+    pub keys: BTreeMap<String, serde_json::Value>,
 }
 
 /// An A/B slot.
@@ -268,15 +283,25 @@ impl BootctlStatus {
         Ok(BootctlStatus {
             read_at: None,
             boot_confirm_done: false,
-            keys: parse_bootctl(text)?,
+            keys: parse_bootctl(text)?
+                .into_iter()
+                .map(|(k, v)| (k, serde_json::Value::String(v)))
+                .collect(),
         })
     }
 
+    /// The value of a key, when it is a string. A key of another JSON type reads as absent here;
+    /// see [`BootctlStatus::get_value`].
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.keys.get(key).map(String::as_str)
+        self.keys.get(key)?.as_str()
     }
 
-    /// `None` when the board booted from removable media (`usb`) or the key is absent.
+    pub fn get_value(&self, key: &str) -> Option<&serde_json::Value> {
+        self.keys.get(key)
+    }
+
+    /// `None` when the board booted from removable media (`usb`), when the kernel command line has
+    /// no `concord.slot` (bootctl prints `?`), or when the key is absent.
     pub fn booted_slot(&self) -> Option<SlotId> {
         SlotId::parse(self.get("booted_slot")?)
     }
@@ -418,14 +443,18 @@ impl ScriptCheck {
         })
     }
 
-    /// Names of the copies that are damaged or missing.
+    /// Names of the copies that are damaged or missing. When partition 1 could not be read
+    /// bootctl never looked at the two FAT copies (it prints them `bad (absent)`), so they are
+    /// unchecked, not damaged, and only the raw copy on boot1 is judged.
     pub fn bad_copies(&self) -> Vec<&'static str> {
         let mut v = Vec::new();
-        if self.boot_scr != "ok" {
-            v.push("boot.scr");
-        }
-        if self.boot_scr_bak != "ok" {
-            v.push("boot.scr.bak");
+        if self.boot_partition.is_none() {
+            if self.boot_scr != "ok" {
+                v.push("boot.scr");
+            }
+            if self.boot_scr_bak != "ok" {
+                v.push("boot.scr.bak");
+            }
         }
         if self.raw != "ok" {
             v.push("raw");
@@ -508,6 +537,11 @@ pub struct Pool {
     /// Information only: there is no upgrade endpoint.
     #[serde(default)]
     pub upgrade_available: bool,
+    /// Set by a controller after it took the pool over on another host: the stale-host guard.
+    /// While set, this board refuses `zpool clear` and onlining of the pool's vdevs, and
+    /// force-exports the pool if it finds it imported, until the controller learns it is gone.
+    #[serde(default)]
+    pub taken_over_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -589,17 +623,36 @@ pub enum UpdateState {
     RolledBack,
     /// Cancelled before the reboot.
     Cancelled,
+    /// The board switched slots by itself during or after the trial (`auto_switched=yes`).
+    AutoSwitched,
+    /// The update did not complete and no trial ran or none can be told apart from this: the
+    /// image failed its sha256, or the trial could not be requested. `message` says why.
+    Failed,
     /// A newer appliance reports a state this controller does not know.
     #[serde(other)]
     Unknown,
 }
 
 impl UpdateState {
-    /// The record is closed: a new update may start.
+    /// The record is terminal. A terminal record never blocks a later update.
     pub fn is_final(self) -> bool {
         matches!(
             self,
-            UpdateState::Succeeded | UpdateState::RolledBack | UpdateState::Cancelled
+            UpdateState::Succeeded
+                | UpdateState::RolledBack
+                | UpdateState::Cancelled
+                | UpdateState::AutoSwitched
+                | UpdateState::Failed
+        )
+    }
+
+    /// The record is in flight and the appliance refuses a new update ("another update record is
+    /// open"). `Unknown` does not block: a state this controller cannot read is not a reason to
+    /// infer a refusal; the appliance's own answer to the request is authoritative.
+    pub fn blocks_update(self) -> bool {
+        matches!(
+            self,
+            UpdateState::Open | UpdateState::Installed | UpdateState::Rebooting
         )
     }
 }
@@ -624,8 +677,11 @@ pub struct UpdateRecord {
     pub message: Option<String>,
 }
 
-/// The emergency x86 fallback of this appliance. No behaviour hangs on it here; it is reported
-/// so the card can say each guest is "tied, with emergency fallback to <host>".
+/// The emergency x86 fallback of one appliance: the controller's own view, never served by the
+/// appliance. The twins live on the fallback host and the designated host is controller
+/// configuration, so the board has no source for any of it. It is not a field of
+/// [`ApplianceView`]; the controller keeps it in its appliance record and uses it to say a guest
+/// is "tied, with emergency fallback to <host>".
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fallback {
     /// The designated x86 PVE host, as the controller names it.
@@ -662,12 +718,69 @@ pub struct ImportablePool {
     #[serde(default)]
     pub last_hostid: Option<String>,
     pub cleanly_exported: bool,
+    /// What an import of this pool needs; see [`ImportState`].
+    #[serde(default)]
+    pub import_state: ImportState,
+    /// Every member is USB-attached, so the pool cannot be connected to two hosts at once.
+    /// Takeover then needs one confirmation and no fence evidence.
+    #[serde(default)]
+    pub single_attach: bool,
     #[serde(default)]
     pub vdevs: Vec<ImportableVdev>,
     #[serde(default)]
     pub features_unsupported: Vec<String>,
     #[serde(default)]
     pub ddt_entries: u64,
+}
+
+/// How a pool in the importable listing may be brought in. A clean export is the preferred path
+/// and never a precondition: a failed host cannot export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportState {
+    /// Cleanly exported: a plain import.
+    Exported,
+    /// Not exported, but this board imported it last (a power cut): imports normally, as ZFS
+    /// allows without `-f`.
+    OwnUnexported,
+    /// Not exported and last imported by another host. A multi-host-reachable pool is never
+    /// imported unattended and needs a takeover with fence evidence ([`TakeoverRequest`]); a
+    /// `single_attach` pool is imported at boot by the daemon unless the board is fenced, and
+    /// its takeover needs one confirmation only.
+    ForeignUnexported,
+    /// A state a newer appliance reports.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why it is safe to force the import of a pool another host last imported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TakeoverEvidence {
+    /// A confirmed fence record (the controller's id for it) for the pool's last importer.
+    FenceRecord { id: String },
+    /// The owner's explicit "that host is off or unplugged", as the controller's confirmation token.
+    OwnerConfirmation { token: String },
+    /// The old host answered that it does not have the pool imported.
+    OldHostNotImported,
+}
+
+/// Body of `POST /v1/appliance/pools/{name}/takeover`: `zpool import -f` of a foreign pool.
+/// `evidence` is required unless the pool is `single_attach`; `confirmed` always is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverRequest {
+    pub guid: String,
+    /// The `last_hostid` the listing showed; refused when the pool's differs now.
+    pub last_hostid: String,
+    /// The operator's "take over pool" confirmation.
+    pub confirmed: bool,
+    #[serde(default)]
+    pub evidence: Option<TakeoverEvidence>,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default = "yes")]
+    pub mount: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -777,7 +890,9 @@ pub enum AlertKind {
     UnconfirmedBoots { count: u32 },
     /// No valid boot state on the board.
     StateInvalid,
-    /// A pool is DEGRADED or FAULTED; `devices` names the disks that are not online.
+    /// A pool is in any state other than ONLINE (DEGRADED, FAULTED, UNAVAIL, SUSPENDED, REMOVED,
+    /// OFFLINE; on this hardware most likely the USB link); `devices` names the disks that are not
+    /// online.
     PoolUnhealthy {
         pool: String,
         state: String,
@@ -842,18 +957,20 @@ pub fn alerts(view: &ApplianceView) -> Vec<Alert> {
     if let Some(sc) = &view.script_check {
         if !sc.ok {
             let bad: Vec<String> = sc.bad_copies().iter().map(|s| s.to_string()).collect();
-            let mut message = if bad.is_empty() {
-                "the boot script check failed".to_string()
-            } else {
-                format!("damaged boot script copy: {}", bad.join(", "))
-            };
-            match sc.boot_partition.as_deref() {
+            let mut message = match sc.boot_partition.as_deref() {
                 Some("unreadable") => {
-                    message.push_str("; partition 1 is unreadable and needs repair")
+                    "boot partition 1 could not be read and needs repair".to_string()
                 }
-                Some("busy") => message.push_str("; partition 1 is busy, ask again"),
-                Some(o) => message.push_str(&format!("; partition 1: {o}")),
-                None => {}
+                Some("busy") => "boot partition 1 could not be read (busy), ask again".to_string(),
+                Some(o) => format!("boot partition 1 could not be read ({o})"),
+                None if bad.is_empty() => "the boot script check failed".to_string(),
+                None => String::new(),
+            };
+            if !bad.is_empty() {
+                if !message.is_empty() {
+                    message.push_str("; ");
+                }
+                message.push_str(&format!("damaged boot script copy: {}", bad.join(", ")));
             }
             out.push(Alert {
                 level: AlertLevel::Warning,
@@ -901,7 +1018,7 @@ pub fn alerts(view: &ApplianceView) -> Vec<Alert> {
     }
 
     for p in &view.pools {
-        if matches!(p.state.as_str(), "DEGRADED" | "FAULTED") {
+        if p.state != "ONLINE" {
             let mut devices = Vec::new();
             for v in &p.vdevs {
                 offline_devices(v, &mut devices);

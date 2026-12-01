@@ -1,0 +1,3 @@
+boot.scr=ok sha256=dd6ce8230d463fa3
+boot.scr.bak=ok sha256=dd6ce8230d463fa3
+raw=ok sha256=dd6ce8230d463fa3
