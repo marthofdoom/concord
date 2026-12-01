@@ -316,36 +316,89 @@ C3/C8, like the other boot queries.
 import, never by wall-clock time and never by the order the controller receives reports. Every import starts
 from the newest uberblock on the disks and a suspended pool writes nothing, so the host that imported later
 always reports the higher txg, with no clock and no controller needed at import time. The controller applies
-a report with `PoolOwnership::apply(report) -> ApplyOutcome`, for every report, the same host's included:
-- a higher txg than the record's: `Applied` (another host becoming owner makes the old owner the previous
-  one, unconfirmed);
-- a lower txg, or the same txg from the owner itself (a replay): `Ignored`; a late report from a host that
-  was cut off therefore changes nothing;
-- the same txg from two different hosts: `SplitBrain`. Both imported the same on-disk state, which only a
-  pool reachable by more than one host allows. The owner is left unchanged and the record is **contested**;
-- a report without `txg` (a host that could not read it, such as an older agent) from another host against a
-  record that has one: `Unordered`; a record that has no txg and another host's report (with or without one):
-  also `Unordered`, with the contest reason `no_txg_record`. The owner is never changed across hosts and the
-  record is **contested**, because the owner may be wrong. The same host's report without a txg changes
-  nothing, and a record that has no txg takes its owner's first txg. A pool with no record yet takes the first
-  report as it comes.
+a report with `PoolOwnership::apply(report) -> ApplyOutcome`, for every report, the same host's included.
+The record keeps each host's newest ingested report as that host's claim (`claims: {hostid: {seq, txg}}`,
+one entry per host that ever reported the pool) and the highest txg any report carried (`high_txg`).
 
-**Contested pools.** `PoolOwnership.contested` is `{since, reason: unordered|split_brain|no_txg_record, hosts, host_txgs}`
+A report whose `seq` is at or below its host's claim is a resend, or an older import by that host: `Ignored`.
+A resend leaves the record exactly as it was; an older report can only raise `high_txg`, since the disks did
+reach its txg. This is the only use of `seq`: it never orders one host against another.
+(One exception, as a safety net for a host that lost its `seq` store: against a claim that has a txg, a
+report with a txg above `high_txg` is taken as a later import whatever its `seq`, because a host's txg never
+goes down. Against a claim without a txg nothing proves which import is newer, so the contract stands that a
+`seq` is never reused under one hostid.) Any other report becomes its host's claim and is ordered.
+
+From the owner on record:
+- a higher txg than its last, or its first: `Applied`;
+- the same or a lower txg: `Ignored`;
+- a newer import without a `txg`: `Applied`, and `owner_txg` becomes absent. The owner's position is unknown
+  from then on. It may have imported after a host whose report has not arrived yet, so that report must not
+  be ordered against the owner's older txg.
+
+From any other host, in this order:
+- no `txg` (a host that could not read it, such as an older agent): `Unordered`;
+- a txg at or below the floor of the last decision (below): `Ignored`;
+- the owner has no txg: `Unordered`, with the contest reason `no_txg_record`;
+- the owner's txg: `SplitBrain`. Both imported the same on-disk state, which only a pool reachable by more
+  than one host allows;
+- below a txg already ingested from any host, the owner included: `Ignored`. Some host imported after this
+  one, so a late report from a host that was cut off changes nothing;
+- above the owner's txg and level with the highest txg ingested: `SplitBrain`, unless that txg was this
+  host's own earlier report (`Ignored`);
+- above every txg ingested so far: `Applied`. This host imported last and is the owner; the old owner
+  becomes the previous one, unconfirmed.
+
+`Unordered` and `SplitBrain` never change the owner and mark the record **contested**, because the owner may
+be wrong. A pool with no record yet takes the first report as it comes.
+
+**Contested pools.** `PoolOwnership.contested` is `{since, reason: unordered|split_brain|no_txg_record, hosts}`
 (`hosts` are the hostids: the owner on record, every host that reported against it, and a host that became
-owner by a higher txg while contested; `host_txgs` maps each of them to the highest txg it reported, absent
-when it never reported one). While it is set,
+owner by a higher txg while contested; each has a claim in `claims`, which is where the alert reads its txg).
+While it is set,
 `should_force_export` is false for every host: no agent force-exports the pool, the asking host's included and
 the recorded owner's. The controller's alert for the pool stays open
 and names every host in `hosts`; the agents do nothing. A later higher-txg report still orders the owner but
 never clears the contest. Only an explicit decision does, through `PoolOwnership::resolve(decision)`: an
 operator's call (`keep_hostid`, `by`) or fence evidence (a confirmed fence record `id` for `fenced_hostid`, with
-`keep_hostid` keeping the pool). The kept host must be one of the contested hosts. When the owner changes, `owner_txg` becomes the kept
-host's latest reported txg from `host_txgs` (absent if it never reported one), never the loser's: a late
-report from the host that lost is then ordered against the kept host's txg, so it cannot take the pool back
-unless its txg is higher, and without a comparable txg it contests the pool again. The decision is recorded on
-the record (`resolved: {contest, decision, at}`) and the previous owner is ineligible until it confirms, as for
-any owner change. Force-export stays possible only for a clear, txg-ordered, uncontested record naming another
-owner. The route that carries a decision is open for C3/C8.
+`keep_hostid` keeping the pool). The kept host must be one of the contested hosts. The decision is recorded on
+the record (`resolved: {contest, decision, at, floor}`) and the previous owner is ineligible until it confirms,
+as for any owner change.
+
+A decision rules on everything ingested up to then. `floor` is `high_txg` at the decision, and it stays in
+force. When the owner changes, `owner_txg` becomes the txg of the kept host's own newest import (absent if
+that had none), never the loser's and never the floor. From then on:
+- a report the decision had seen is a resend and is `Ignored`, so fetching a loser's report again neither
+  takes the pool back nor reopens the contest;
+- a report from a host other than the owner with a txg at or below the floor is `Ignored`, even when it is
+  above the kept host's own txg: it is not later than the states the decision ruled on;
+- only a report the decision had not seen can change anything. One with a txg above the floor is ordered by
+  the rules above (above every txg ingested, it is a later import and takes the pool); a newer one without a
+  txg contests the pool again;
+- the kept host's own reports are ordered like any owner's.
+
+The floor covers what had been reported. A report above it that a host wrote before the decision and the
+controller fetched only afterwards counts as a later import. The kept host does not lose a live pool to it:
+if it imported after that host, its own newest report carries a higher txg (or none, which contests the
+pool), and until the controller has ingested that report `should_force_export` is false for it.
+
+Force-export stays possible only for an uncontested record that names another owner. The route that carries
+a decision is open for C3/C8.
+
+*What the record guarantees.* For every order and repetition of reports and decisions
+(`concord_core::appliance`, checked over every interleaving of small sets of reports by the tests in
+`appliance/ownership_proof.rs`), given that a host never reuses a `seq` and its synced txg never goes down:
+- an agent is told to force-export only by an uncontested record that names another owner and has ingested
+  the agent's newest report; the owner is the first host that reported the pool, or got there by a decision
+  or by a txg above every txg ingested before it, and a report that cannot be ordered against the owner
+  never moves it;
+- a decision stands against every report it had seen and every report at or below its floor; nothing but a
+  decision clears a contest;
+- no outcome reads a clock, and when every report has a txg and no two hosts share one, the owner is the host
+  with the highest in whatever order the reports arrive;
+- a resend changes nothing;
+- the host that imported last is never told to export, unless a decision taken after its newest report was
+  ingested kept another host.
+
 The owner is never derived from which host lists the pool as imported: in the stale-host case both do.
 
 *Where the txg comes from.* The pool's last **synced** txg, read after the import's own writes have synced:
@@ -366,7 +419,7 @@ only be higher than the import's own, which does not change who imported later.
 **Stale-host guard.** The real USB hazard is disks returning to a host that still has the pool imported or
 SUSPENDED after a cable pull while another host wrote to it. Ownership is a **controller-side record**,
 `concord_core::appliance::PoolOwnership`, in the controller's state store keyed by pool guid:
-`{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed, owner_txg, contested, resolved}` (`at` is information only; `owner_txg` is the pool txg of the import that made the owner, or the kept host's latest reported txg after a contest is resolved to it, absent when it has none; `contested` and `resolved` are described above). The board keeps no
+`{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed, owner_txg, claims, high_txg, contested, resolved}` (`at` is information only; `owner_txg` is the txg of the owner's newest import, absent when that import had none; `claims`, `high_txg`, `contested` and `resolved` are described above). The board keeps no
 marker and serves none. "Taken over elsewhere" means the record's `owner_hostid` differs from the asking
 host's hostid. Every import, normal or forced (on a board or on a PVE host's agent), reaches the record as an
 import report applied with `PoolOwnership::apply`, so a reverse migration (the board imports the exported pool
