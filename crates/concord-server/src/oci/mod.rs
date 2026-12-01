@@ -217,6 +217,14 @@ struct Candidate {
     config: Option<Map<String, Value>>,
 }
 
+/// The ids [`Oci::claim`] holds a guest under for a write done in the
+/// request; they are not jobs.
+pub(crate) const CLAIMS: [&str; 2] = ["adopt", "binds"];
+
+pub(crate) fn is_claim(id: &str) -> bool {
+    CLAIMS.contains(&id)
+}
+
 /// Releases a guest claimed for a synchronous write.
 pub(crate) struct Claim<'a> {
     oci: &'a Oci,
@@ -528,7 +536,9 @@ impl Oci {
         vmid: u32,
         adopted: bool,
     ) -> (&'static str, Option<String>) {
-        if let Some(j) = self.running(host, vmid) {
+        // An adopt or a bind change holds the guest for a moment only, and
+        // has no job to show.
+        if let Some(j) = self.running(host, vmid).filter(|j| !is_claim(j)) {
             return ("job-running", Some(j));
         }
         let journal =

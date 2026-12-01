@@ -121,13 +121,17 @@ fn node(oci: &Oci, host: &str, vmid: u32) -> Result<String, Rej> {
 }
 
 fn busy(job: &str) -> Response {
+    let (error, job) = if super::is_claim(job) {
+        (
+            "another change to this guest is being made; try again",
+            None,
+        )
+    } else {
+        ("a job is already running for this guest", Some(job))
+    };
     (
         StatusCode::CONFLICT,
-        Json(json!({
-            "error": "a job is already running for this guest",
-            "code": "busy",
-            "job": job,
-        })),
+        Json(json!({ "error": error, "code": "busy", "job": job })),
     )
         .into_response()
 }
@@ -292,7 +296,7 @@ async fn adopt(
     let r = tri!(parse_ref(&b.reference, b.digest.as_deref()));
     let u = tri!(updater(&oci, &host));
     let node = tri!(node(&oci, &host, vmid));
-    let _claim = match oci.claim(&host, vmid, "adopt") {
+    let _claim = match oci.claim(&host, vmid, super::CLAIMS[0]) {
         Ok(c) => c,
         Err(j) => return busy(&j),
     };
@@ -376,7 +380,7 @@ async fn binds(
     }
     let snap = tri!(snapshot(&oci));
     let node = tri!(node(&oci, &host, vmid));
-    let _claim = match oci.claim(&host, vmid, "binds") {
+    let _claim = match oci.claim(&host, vmid, super::CLAIMS[1]) {
         Ok(c) => c,
         Err(j) => return busy(&j),
     };
