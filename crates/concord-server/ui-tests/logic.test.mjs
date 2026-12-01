@@ -126,3 +126,103 @@ test("work from an ended sign-in is not current", () => {
   assert.ok(!old());
   assert.ok(e.start()());
 });
+
+const og = (o = {}) => ({
+  host: "pve1", vmid: 100, name: "web", reference: "docker.io/library/nginx:1", platform_digest: "sha256:aaaaaaaaaaaaaaaa",
+  recorded_at: 1, latest: { platform_digest: "sha256:bbbbbbbbbbbbbbbb", checked_at: 2, error: null }, update_available: true,
+  state: "idle", job: null, binds: [], last: null, parked: [], ...o,
+});
+const byId = (acts) => Object.fromEntries(acts.map((a) => [a.id, a]));
+
+test("digests and badges", () => {
+  assert.equal(L.shortDigest("sha256:0123456789abcdef"), "0123456789ab");
+  assert.equal(L.shortDigest(null), "n/a");
+  assert.equal(L.digestBadge(og()).text, "update available");
+  assert.equal(L.digestBadge(og({ update_available: false, latest: null })).text, "not checked");
+  assert.equal(L.digestBadge(og({ update_available: false, latest: { error: "x" } })).text, "check failed");
+  assert.equal(L.digestBadge(og({ update_available: false, platform_digest: null })).text, "unknown");
+  assert.equal(L.ociStateBadge("needs-recover").cls, "bad");
+  assert.equal(L.ociStateBadge("weird").text, "weird");
+});
+
+test("last update text", () => {
+  assert.equal(L.lastUpdateText(null, 10), "never");
+  assert.equal(L.lastUpdateText({ kind: "update", at: 5, result: "ok", backup: "vzdump-1" }, 10), "update succeeded 5s ago, backup vzdump-1");
+  assert.match(L.lastUpdateText({ kind: "update", at: 5, result: "failed", backup: null }, 10), /failed 5s ago$/);
+});
+
+test("actions follow state and plan", () => {
+  const a = byId(L.ociActions(og(), { admin: true, planOk: false }));
+  assert.ok(a.check.enabled && a.plan.enabled);
+  assert.ok(!a.update.enabled && /plan/.test(a.update.why));
+  assert.ok(!a.commit.enabled && !a.recover.enabled && !a["discard-parked"].enabled && !a.adopt.enabled);
+  assert.ok(byId(L.ociActions(og(), { admin: true, planOk: true })).update.enabled);
+  const c = byId(L.ociActions(og({ state: "awaiting-commit" }), { admin: true, planOk: true }));
+  assert.ok(c.commit.enabled && c.rollback.enabled && !c.update.enabled);
+  assert.ok(byId(L.ociActions(og({ state: "needs-recover" }), { admin: true })).recover.enabled);
+  assert.ok(byId(L.ociActions(og({ parked: ["mp1"] }), { admin: true }))["discard-parked"].enabled);
+  assert.ok(byId(L.ociActions(og({ state: "unmanaged" }), { admin: true })).adopt.enabled);
+  assert.ok(!byId(L.ociActions(og({ state: "unmanaged" }), { admin: true })).check.enabled);
+});
+
+test("unclassified binds block plan and update", () => {
+  const g = og({ binds: [{ mp: "mp1", path: "/data", read_only: false, class: "unclassified" }] });
+  const a = byId(L.ociActions(g, { admin: true, planOk: true }));
+  assert.ok(!a.plan.enabled && !a.update.enabled);
+  assert.match(a.update.why, /Classify/);
+  assert.equal(L.bindsBody(g, {}), null);
+  assert.equal(L.bindsBody(g, { mp1: "read-only" }), null);
+  assert.deepEqual(L.bindsBody(g, { mp1: "bulk" }), { mp1: "bulk" });
+  assert.equal(L.bindsBody(og(), {}), null);
+});
+
+test("read-only users and running jobs disable actions with a reason", () => {
+  for (const a of L.ociActions(og(), { admin: false, planOk: true })) {
+    assert.ok(!a.enabled);
+    assert.match(a.why, /Read-only/);
+  }
+  const busy = byId(L.ociActions(og({ state: "job-running" }), { admin: true, planOk: true }));
+  assert.ok(!busy.update.enabled && !busy.check.enabled);
+  assert.match(busy.check.why, /job is already running/);
+  assert.ok(!byId(L.ociActions(og(), { admin: true, busy: true })).check.enabled);
+});
+
+test("confirm texts", () => {
+  assert.match(L.confirmText("update", og()), /restart.*protected backup/);
+  assert.match(L.confirmText("commit", og()), /old root.*bind snapshot/);
+  assert.ok(L.confirmText("rollback", og()) && L.confirmText("recover", og()));
+  assert.match(L.confirmText("discard-parked", og({ parked: ["mp1"] })), /mp1/);
+  assert.equal(L.confirmText("check", og()), null);
+});
+
+test("action outcomes carry the API's text", () => {
+  assert.deepEqual(L.ociOutcome(202, { job: "j1" }), { kind: "job", job: "j1" });
+  assert.equal(L.ociOutcome(202, {}).kind, "ok");
+  const p = L.ociOutcome(200, { ok: false, refusals: ["no"], steps: ["s"] });
+  assert.deepEqual([p.kind, p.ok, p.refusals], ["plan", false, ["no"]]);
+  assert.equal(L.ociOutcome(409, { error: "busy now" }).error, "busy now");
+  assert.equal(L.ociOutcome(409, null).kind, "busy");
+  assert.equal(L.ociOutcome(403, { error: "read-only: this needs an admin" }).kind, "denied");
+  assert.equal(L.ociOutcome(500, { error: "boom" }).error, "boom");
+  assert.match(L.ociOutcome(0, null).error, /no answer/);
+});
+
+test("job polling stops on done or failed only", () => {
+  assert.equal(L.jobOutcome(200, { state: "running", progress: [{ at: 1, msg: "a" }] }).kind, "running");
+  assert.equal(L.jobOutcome(200, { state: "done", result: null }).kind, "done");
+  assert.equal(L.jobOutcome(200, { state: "failed", error: "bad" }).error, "bad");
+  assert.equal(L.jobOutcome(200, { state: "??" }).kind, "error");
+  assert.equal(L.jobOutcome(404, { error: "no such job" }).error, "no such job");
+  assert.equal(L.jobOutcome(0, null).kind, "error");
+});
+
+test("adopt body, plan key, rows, hrefs", () => {
+  assert.deepEqual(L.adoptBody(" nginx:1 ", ""), { reference: "nginx:1", digest: null });
+  assert.deepEqual(L.adoptBody("nginx:1", "sha256:ab"), { reference: "nginx:1", digest: "sha256:ab" });
+  assert.equal(L.adoptBody("", ""), null);
+  assert.equal(L.adoptBody("a b", ""), null);
+  assert.notEqual(L.planKey(og()), L.planKey(og({ state: "awaiting-commit" })));
+  assert.notEqual(L.planKey(og()), L.planKey(og({ latest: { platform_digest: "sha256:c" } })));
+  assert.deepEqual(L.ociRows({ guests: [og({ host: "b", vmid: 1 }), og({ host: "a", vmid: 9 }), og({ host: "a", vmid: 2 })] }).map((r) => r.host + r.vmid), ["a2", "a9", "b1"]);
+  assert.equal(L.ociHref("pve 1", 5), "#/updates/pve%201/5");
+});

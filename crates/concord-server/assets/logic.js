@@ -221,3 +221,145 @@ export function epochs() {
   let n = 0;
   return { start() { const mine = n; return () => mine === n; }, end() { n++; } };
 }
+
+// ---- OCI updates ----
+
+export const JOB_POLL_MS = 2000;
+
+// "sha256:abcdef0123456789..." -> "abcdef012345"; the full digest stays in a tooltip.
+export function shortDigest(d) {
+  if (typeof d !== "string" || !d) return "n/a";
+  return d.replace(/^[a-z0-9]+:/i, "").slice(0, 12);
+}
+
+// An update is only claimed when the server says so: a missing digest on
+// either side is unknown, not "up to date".
+export function digestBadge(g) {
+  if (g.update_available) return { cls: "warn", glyph: "▲", text: "update available" };
+  if (!g.platform_digest) return { cls: "muted", glyph: "○", text: "unknown" };
+  if (!g.latest) return { cls: "muted", glyph: "○", text: "not checked" };
+  if (g.latest.error) return { cls: "bad", glyph: "✕", text: "check failed" };
+  return { cls: "ok", glyph: "●", text: "current" };
+}
+
+const OCI_STATES = {
+  unmanaged: { cls: "muted", glyph: "○", text: "not adopted" },
+  idle: { cls: "ok", glyph: "●", text: "idle" },
+  "job-running": { cls: "warn", glyph: "◆", text: "job running" },
+  "awaiting-commit": { cls: "warn", glyph: "▲", text: "awaiting commit" },
+  "needs-recover": { cls: "bad", glyph: "✕", text: "needs recovery" },
+};
+export function ociStateBadge(state) {
+  return OCI_STATES[state] || { cls: "warn", glyph: "◆", text: String(state) };
+}
+
+export function lastUpdateText(last, nowSecs) {
+  if (!last) return "never";
+  const what = last.kind || "update";
+  return `${what} ${last.result === "ok" ? "succeeded" : "failed"} ${fmtAgo(last.at, nowSecs)}` + (last.backup ? `, backup ${last.backup}` : "");
+}
+
+export function unclassifiedBinds(g) {
+  return (g.binds || []).filter((b) => b.class === "unclassified");
+}
+
+// The body for .../binds: only the choices made, as {"mp1":"config"}.
+// Null while any pending choice is missing or not one the server accepts.
+export function bindsBody(g, chosen) {
+  const out = {};
+  for (const b of unclassifiedBinds(g)) {
+    const c = chosen[b.mp];
+    if (c !== "config" && c !== "bulk") return null;
+    out[b.mp] = c;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+// Per-action rules. `ctx`: {admin, planOk, busy}. Each action says whether it
+// is enabled and, if not, why (shown as its tooltip).
+export const OCI_ACTIONS = ["adopt", "check", "plan", "update", "commit", "rollback", "recover", "discard-parked"];
+
+export function ociActions(g, ctx) {
+  const adopted = g.state !== "unmanaged";
+  const running = g.state === "job-running" || !!ctx.busy;
+  const need = (ok, why) => (ok ? null : why);
+  const rules = {
+    adopt: need(g.state === "unmanaged", "Already adopted."),
+    check: need(adopted, "Adopt the guest first."),
+    plan: need(adopted && g.state === "idle", adopted ? "A plan needs the guest to be idle." : "Adopt the guest first.")
+      || need(unclassifiedBinds(g).length === 0, "Classify every bind mount first."),
+    update: need(g.state === "idle", "An update needs the guest to be idle.")
+      || need(unclassifiedBinds(g).length === 0, "Classify every bind mount first.")
+      || need(ctx.planOk, "Run a plan first; it must pass."),
+    commit: need(g.state === "awaiting-commit", "Nothing is awaiting commit."),
+    rollback: need(g.state === "awaiting-commit" || g.state === "needs-recover", "Nothing to roll back."),
+    recover: need(g.state === "needs-recover", "The guest does not need recovery."),
+    "discard-parked": need((g.parked || []).length > 0, "No parked volumes."),
+  };
+  return OCI_ACTIONS.map((id) => {
+    let why = rules[id];
+    if (!why && running) why = "A job is already running for this guest.";
+    // Readers see the same controls; the role reason wins as the one to show.
+    if (!ctx.admin) why = "Read-only users cannot change anything; ask an admin.";
+    return { id, enabled: !why, why: why || "" };
+  });
+}
+
+const CONFIRMS = {
+  update: (g) => `Update ${g.name || g.vmid}? The guest will restart, and a protected backup is taken first.`,
+  commit: () => "Commit the update? This frees the old root and the bind snapshot, so rollback is no longer possible.",
+  rollback: (g) => `Roll ${g.name || g.vmid} back to its state before the update? The update is undone and the guest restarts.`,
+  recover: (g) => `Recover ${g.name || g.vmid}? This tries to restore the guest after an interrupted update.`,
+  "discard-parked": (g) => `Permanently discard the parked volumes (${(g.parked || []).join(", ")})? They cannot be brought back.`,
+};
+// Text for the confirm dialog, or null for actions that need none.
+export function confirmText(action, g) {
+  return CONFIRMS[action] ? CONFIRMS[action](g) : null;
+}
+
+// What a POST to an OCI action means: 'job' (202), 'plan' (200), 'ok' (other
+// 2xx), 'busy' (409), 'denied' (403) or 'failed', always with the API's text.
+export function ociOutcome(status, body) {
+  const b = body || {};
+  const err = typeof b.error === "string" && b.error ? b.error : null;
+  if (status === 202 && b.job !== undefined && b.job !== null) return { kind: "job", job: String(b.job) };
+  if (status === 200 && Array.isArray(b.steps) && typeof b.ok === "boolean") {
+    return { kind: "plan", ok: b.ok, refusals: (b.refusals || []).map(String), steps: b.steps.map(String) };
+  }
+  if (status >= 200 && status < 300) return { kind: "ok" };
+  if (status === 409) return { kind: "busy", error: err || "A job is already running for this guest." };
+  if (status === 403) return { kind: "denied", error: err || "Read-only users cannot change anything." };
+  return { kind: "failed", error: err || (status ? "HTTP " + status : "no answer from the controller") };
+}
+
+// 'running' keeps polling; anything else stops. An unknown state is not
+// treated as success.
+export function jobOutcome(status, body) {
+  if (status < 200 || status >= 300 || !body) {
+    return { kind: "error", error: (body && body.error) || (status ? "HTTP " + status : "no answer from the controller") };
+  }
+  if (body.state === "running") return { kind: "running", progress: body.progress || [] };
+  if (body.state === "done") return { kind: "done", progress: body.progress || [], result: body.result ?? null };
+  if (body.state === "failed") return { kind: "failed", progress: body.progress || [], error: body.error || "the job failed" };
+  return { kind: "error", error: "unexpected job state" };
+}
+
+// A plan is good for one guest at one image: any change since invalidates it.
+export function planKey(g) {
+  return [g.host, g.vmid, g.platform_digest || "", g.latest ? g.latest.platform_digest || "" : "", g.state].join("|");
+}
+
+export function ociRows(oci) {
+  return (oci.guests || []).slice().sort((a, b) => String(a.host).localeCompare(String(b.host)) || a.vmid - b.vmid);
+}
+
+export function adoptBody(reference, digest) {
+  const ref = String(reference || "").trim();
+  if (!ref || /\s/.test(ref)) return null;
+  const d = String(digest || "").trim();
+  return { reference: ref, digest: d || null };
+}
+
+export function ociHref(host, vmid) {
+  return `#/updates/${encodeURIComponent(host)}/${vmid}`;
+}
