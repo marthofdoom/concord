@@ -126,7 +126,7 @@ export function createMovePanel(deps) {
       h("h2", { text: "Move to another host" }),
       h("p", { class: "muted small", text: "A check only reads; nothing is changed. Every failed check says why, and how to fix it where that is possible." }),
       targets.length
-        ? h("div", {}, targets.map((t) => h("div", {},
+        ? h("div", {}, targets.map((t) => h("div", { "data-key": t },
           h("h3", { text: t }),
           result(t),
           h("button", { type: "button", class: "quiet", disabled: state.busy, text: "Check again", onclick: () => check(t) }))))

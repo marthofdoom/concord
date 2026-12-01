@@ -28,6 +28,13 @@ const API = {
   "GET /api/v1/guests/h1/101/placement": () => [200, placement],
   "GET /api/v1/guests/h1/101/lease": () => [200, { lease: null }],
   "GET /api/v1/placement/orphans": () => [200, { orphans: [] }],
+  "PUT /api/v1/guests/h1/101/placement": (body) => {
+    const b = JSON.parse(body);
+    if (b.version !== placement.rules_version) return [409, { error: "changed" }];
+    const rules = b.rules.map((r) => ({ created_at: 0, created_by: "smoke", evidence: "", hosts: r.hosts || [], group: r.group, kind: r.kind, reason: r.reason, recovery_override: !!r.recovery_override, source: "user" }));
+    placement = { ...placement, rules_version: placement.rules_version + 1, rules };
+    return [200, placement];
+  },
   "GET /api/v1/oci": () => [200, fx("list_adopted").body],
   "GET /api/v1/oci/h1/120": () => [200, fx("detail").body],
   "POST /api/v1/oci/h1/120/plan": () => [200, { ok: false, refusals: ["cannot read the old image's config; accept the new image's defaults explicitly"], steps: [] }],
@@ -48,7 +55,7 @@ const server = http.createServer((req, res) => {
     if (req.method !== "GET") posts.push(`${req.method} ${path}`);
     const f = API[`${req.method} ${path}`];
     if (!f) return send(404, JSON.stringify({ error: "no fixture" }), "application/json");
-    const [code, b] = f();
+    const [code, b] = f(body);
     send(code, JSON.stringify(b), "application/json");
   });
 });
@@ -117,7 +124,7 @@ try {
   // Re-adopt: ask, send, and show what it replaces.
   // The plan's end marks the guest stale until a fresh fetch lands; Re-adopt is off until then.
   await until("(() => { const b = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…'); return !!b && !b.disabled; })()", "Re-adopt to be enabled");
-  await run("window.confirm = () => true; document.getElementById('ar').value = 'docker.io/library/app1:2'");
+  await run("window.confirm = () => true; const r = document.getElementById('ar'); r.value = 'docker.io/library/app1:2'; r.dispatchEvent(new Event('input', { bubbles: true }))");
   await run("Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…').click()");
   await until("document.getElementById('main').innerText.includes('This replaces the earlier record')", "the adopt note");
   check(posts.includes("POST /api/v1/oci/h1/120/adopt"), "re-adopt posted to the adopt route and the note shows `replaces`");
@@ -148,9 +155,17 @@ try {
   placement = plfx("floating");
   await new Promise((r) => setTimeout(r, 7000));
   check(await run("window.getSelection().toString() === window.__sel && window.__sel === 'h2'") && /Held by its pin/.test(await run(`${panel}.innerText`)), "a refresh leaves the panel as it is while text in it is selected");
+  check(/paused while text is selected/.test(await run("document.querySelector('.updated').textContent")), "and the Updated line says the page is paused");
   await run("window.getSelection().removeAllRanges()");
   await until(`/Floating/.test(${panel}.innerText)`, "the page to catch up after the selection is dropped");
   check(true, "and the page catches up once the selection is dropped");
+  // Enter in Reason saves; the repaint that shows "Saved." keeps one form and the focus where it was.
+  await run(`(() => { const f = ${panel}.querySelector('form'); const k = f.querySelector('select'); k.value = 'anti'; k.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await until(`${panel}.querySelector('form').querySelector('input[maxlength="64"]') !== null`, "the group field");
+  await run(`(() => { const f = ${panel}.querySelector('form'); const [g, r] = f.querySelectorAll('input'); g.value = 'db'; g.dispatchEvent(new Event('input', { bubbles: true })); r.focus(); r.value = 'split'; r.dispatchEvent(new Event('input', { bubbles: true })); window.__reason = r; f.requestSubmit(); })()`);
+  await until(`/Saved\./.test(${panel}.innerText)`, "the save");
+  check(await run(`${panel}.querySelectorAll('form').length === 1 && document.activeElement === window.__reason && window.__reason.isConnected && window.__reason.value === ''`), "a save keeps one form, the focus in Reason, and clears the draft");
+  check(/anti\s+group db\s+split/.test(await run(`${panel}.innerText`)), "the saved rule is shown");
 
   // Read-only: no import panel, actions off.
   role = "readonly";

@@ -121,6 +121,7 @@ test("a plan that passes enables Update, and Update sends the plan's options aft
   });
   const hours = all(t.main(), (e) => e.tagName === "INPUT" && e.name === "reuse_backup_hours")[0];
   hours.value = "6";
+  hours.dispatch("input");
   assert.ok(button(t.main(), "Update…").disabled);
   button(t.main(), "Plan update").click();
   await settle();
@@ -145,6 +146,7 @@ test("adopt: the note shows what was recorded and the warnings; Re-adopt shows `
   assert.ok(form, "unmanaged guest has the adopt form");
   const ref = all(form, (e) => e.tagName === "INPUT" && e.name === "reference")[0];
   ref.value = "docker.io/library/app1:1";
+  ref.dispatch("input");
   form.dispatch("submit");
   await settle();
   assert.ok(heading(t.main(), "Adopted"));
@@ -161,7 +163,9 @@ test("adopt: the note shows what was recorded and the warnings; Re-adopt shows `
   re.click();
   await settle();
   assert.equal(t2.win.confirms.length, 0, "no reference yet: nothing is asked or sent");
-  all(t2.main(), (e) => e.tagName === "INPUT" && e.name === "reference")[0].value = "docker.io/library/app1:2";
+  const ref2 = all(t2.main(), (e) => e.tagName === "INPUT" && e.name === "reference")[0];
+  ref2.value = "docker.io/library/app1:2";
+  ref2.dispatch("input");
   button(t2.main(), "Re-adopt…").click();
   await settle();
   assert.match(t2.win.confirms[0], /Re-adopt app1 as docker\.io\/library\/app1:2/);

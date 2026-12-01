@@ -3,7 +3,15 @@
 // code runs end to end in `node --test` (and so in CI). Behaviour it does not
 // model (layout, focus, CSS, real form semantics) is out of what the tests claim.
 
-export class Node_ { }
+export class Node_ {
+  get nextSibling() { const p = this.parentNode; return p ? p.children[p.children.indexOf(this) + 1] || null : null; }
+}
+// A node that leaves its place takes the focus with it, as in a browser: the
+// focused element (or an ancestor of it) moved or removed is blurred.
+function leaves(n) {
+  const a = globalThis.document && globalThis.document.activeElement;
+  if (a && n instanceof Element && n.contains(a)) globalThis.document.activeElement = null;
+}
 class Text extends Node_ {
   constructor(t) { super(); this.data = String(t); this.parentNode = null; this.nodeType = 3; }
   get textContent() { return this.data; }
@@ -46,8 +54,9 @@ export class Element extends Node_ {
   // A node has one parent: appending one that is already placed moves it, as in a browser.
   append(...kids) { for (const k of kids) { if (k.parentNode) k.parentNode.removeChild(k); k.parentNode = this; this.children.push(k); } }
   appendChild(k) { this.append(k); return k; }
-  removeChild(k) { const i = this.children.indexOf(k); if (i >= 0) this.children.splice(i, 1); k.parentNode = null; return k; }
+  removeChild(k) { leaves(k); const i = this.children.indexOf(k); if (i >= 0) this.children.splice(i, 1); k.parentNode = null; return k; }
   replaceChild(nw, old) {
+    leaves(old);
     if (nw.parentNode) nw.parentNode.removeChild(nw);
     const i = this.children.indexOf(old);
     this.children[i] = nw; nw.parentNode = this; old.parentNode = null;
@@ -59,14 +68,15 @@ export class Element extends Node_ {
     this.children.splice(i, 0, nw); nw.parentNode = this;
     return nw;
   }
-  replaceChildren(...kids) { for (const c of this.children) c.parentNode = null; this.children = []; this.append(...kids); }
+  replaceChildren(...kids) { for (const c of this.children) { leaves(c); c.parentNode = null; } this.children = []; this.append(...kids); }
   get childNodes() { return this.children; }
+  get firstChild() { return this.children[0] || null; }
   get lastChild() { return this.children[this.children.length - 1] || null; }
   get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); }
   contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
   get ownerDocument() { return globalThis.document; }
   get textContent() { return this.children.map((c) => c.textContent).join(""); }
-  set textContent(t) { this.children = []; if (t !== "") this.append(new Text(t)); }
+  set textContent(t) { for (const c of this.children) leaves(c); this.children = []; if (t !== "") this.append(new Text(t)); }
   addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
   dispatch(t, ev = {}) { for (const f of this.listeners[t] || []) f({ preventDefault() {}, target: this, ...ev }); }
   // A click does nothing on a disabled control, as in a browser.

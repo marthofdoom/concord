@@ -11,11 +11,22 @@
 ### Fixed
 
 - The periodic refresh no longer takes the page from under you. A repaint now
-  updates the nodes that changed in place instead of rebuilding the panel, so an
-  open dropdown, typed text, the caret and focus stay as they were, and a panel
-  with text selected in it waits until the selection is dropped. The placement
-  and orphaned-rule panels also reread the server at most every 5 seconds
-  instead of on every one-second repaint.
+  updates the nodes that changed in place instead of rebuilding the panel. The
+  control that has the focus is never moved, replaced or removed, so its focus,
+  caret, typed text and open dropdown stay as they were; the Updates page's
+  reference, digest and advanced-option fields now take part in this too. Rows
+  of lists that can reorder (guests, hosts, attention items, placement rules
+  and verdicts, orphaned rules, move targets, bind mounts) are matched by their
+  identity (host and VMID for guests), so a focused link or button stays with
+  its own row. An opened
+  "Advanced options" section stays open. A panel with text selected in it waits
+  until the selection is dropped, and meanwhile the "Updated" line says the page
+  is paused. The placement and orphaned-rule panels reread the server at most
+  every 5 seconds instead of on every one-second repaint, backing off to once a
+  minute while reads fail. A placement change made from a control painted
+  before newer rules arrived quotes the rules version it was painted with, so
+  the server refuses it as a conflict instead of it writing the older rules
+  over the newer ones.
 - The placement panel says why a guest's configuration is unknown. PVE
   (pve-container 6.1.14) refuses the whole configuration of a container that sets
   environment variables to a read-only token, which makes the guest Unknown; the

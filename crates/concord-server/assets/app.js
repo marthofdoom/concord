@@ -11,7 +11,7 @@ import { createLeasePanel, leaseText } from "/ui/leases.js";
 import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 import { DEFAULT_WINDOW, pressureCard, pressureOutcome } from "/ui/pressure.js";
 import { createMovePanel } from "/ui/migrate.js";
-import { listen, mount, onSettled, patch, rendered } from "/ui/dom.js";
+import { listen, mount, onSettled, patch, paused, rendered } from "/ui/dom.js";
 
 const REFRESH_MS = 5000;
 const root = document.getElementById("app");
@@ -341,10 +341,12 @@ function paint() {
   if (S.waiting) notes.push(h("div", { class: "banner warn" }, h("strong", { text: "○ Starting up. " }), "The controller has not finished its first inventory cycle yet."));
   replace(els.banner, notes);
   els.main.classList.toggle("is-stale", fr !== "live");
-  const updated = S.fetchedAt ? "Updated " + fmtAgo(S.fetchedAt, t) : "Not updated yet";
+  if (S.view) S.view.update();
+  // A panel whose repaint waits on a text selection shows older data than the
+  // time here: say so, so it never passes for current.
+  const updated = (S.fetchedAt ? "Updated " + fmtAgo(S.fetchedAt, t) : "Not updated yet") + (paused() ? " · paused while text is selected" : "");
   if (els.updated.textContent !== updated) els.updated.textContent = updated;
   els.updated.className = "updated" + (fr !== "live" ? " bad" : "");
-  if (S.view) S.view.update();
 }
 setInterval(() => { if (S.user && !document.hidden) paint(); }, 1000);
 setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
@@ -404,7 +406,7 @@ function overviewView() {
       h("section", { class: "card attn", "aria-labelledby": "attn-h" },
         h("h2", { id: "attn-h", text: items.length ? "Needs attention (" + items.length + ")" : "Needs attention" }),
         items.length ? h("ul", { class: "attn-list" }, items.map((it) =>
-          h("li", { class: it.level }, h("span", { class: "badge " + it.level }, h("span", { "aria-hidden": "true", text: it.level === "bad" ? "✕" : "▲" }), it.level === "bad" ? " problem" : " warning"),
+          h("li", { "data-key": it.href + " " + it.text, class: it.level }, h("span", { class: "badge " + it.level }, h("span", { "aria-hidden": "true", text: it.level === "bad" ? "✕" : "▲" }), it.level === "bad" ? " problem" : " warning"),
             " ", link(it.href, it.text), h("div", { class: "why", text: it.why }))))
           : h("p", { class: "ok" }, h("span", { "aria-hidden": "true", text: "● " }), "Nothing needs attention.")),
       h("div", { class: "grid" },
@@ -439,7 +441,7 @@ function hostsView() {
       h("tbody", {}, e.hosts.map((x) => {
         const stale = x.guests.filter((g) => g.stale).length;
         const b = hostBadge({ ...x, stale_guests: stale });
-        return h("tr", {},
+        return h("tr", { "data-key": x.name },
           h("th", { scope: "row" }, link("#/hosts/" + encodeURIComponent(x.name), x.name)),
           h("td", {}, badge(b)), h("td", { text: x.pve_version || "n/a" }),
           h("td", { text: x.guests.length + (stale ? " (" + stale + " stale)" : "") }),
@@ -560,7 +562,9 @@ function guestTable(rows, sortState) {
   };
   return h("div", { class: "tablewrap" }, h("table", { class: "dense" },
     h("thead", {}, h("tr", {}, [th("VMID", "vmid"), th("Name", "name"), th("Host", "host"), th("Kind", "kind"), th("Status", "status"), th("CPUs", "cpus"), th("Memory", "mem"), th("Uptime", "uptime")])),
-    h("tbody", {}, rows.map((g) => h("tr", { class: g.stale ? "stale-row" : "" },
+    // Keyed by host and VMID (a VMID alone repeats across hosts), so a re-sort
+    // moves each row's own nodes and a focused link stays with its guest.
+    h("tbody", {}, rows.map((g) => h("tr", { "data-key": g.host + "/" + g.vmid, class: g.stale ? "stale-row" : "" },
       h("td", { class: "num" }, link(guestHref(g.host, g.vmid), String(g.vmid))),
       h("td", {}, g.name || h("span", { class: "muted", text: "(unnamed)" }), g.template ? h("span", { class: "tag", text: "template" }) : null),
       h("td", {}, link("#/hosts/" + encodeURIComponent(g.host), g.host)),
@@ -577,9 +581,9 @@ function guestsView(initial) {
     const q = buildQuery({ q: f.q, host: f.host, kind: f.kind, status: f.status, sort: f.sort === "vmid" ? "" : f.sort, dir: f.dir === "desc" ? "desc" : "" });
     history.replaceState(null, "", "#/guests" + q);
   };
-  const q = h("input", { type: "search", id: "gq", value: f.q, placeholder: "VMID, name, host, tag", "aria-label": "Search guests", oninput: () => { f.q = q.value; sync(); render(); } });
+  const q = h("input", { type: "search", id: "gq", value: f.q, placeholder: "VMID, name, host, tag", "aria-label": "Search guests", oninput: (e) => { f.q = e.target.value; sync(); render(); } });
   const mk = (id, label, key) => {
-    const sel = h("select", { id, "aria-label": label, onchange: () => { f[key] = sel.value; sync(); render(); } });
+    const sel = h("select", { id, "aria-label": label, onchange: (e) => { f[key] = e.target.value; sync(); render(); } });
     return sel;
   };
   const host = mk("gh", "Host", "host"), kind = mk("gk", "Kind", "kind"), status = mk("gs", "Status", "status");
@@ -750,14 +754,14 @@ function ociView() {
       h("h2", { text: "Hosts" }),
       h("div", { class: "tablewrap" }, h("table", { class: "dense" },
         h("thead", {}, h("tr", {}, ["Host", "Updates", "Reason"].map((x) => h("th", { scope: "col", text: x })))),
-        h("tbody", {}, (o.data.hosts || []).map((x) => h("tr", {},
+        h("tbody", {}, (o.data.hosts || []).map((x) => h("tr", { "data-key": x.host },
           h("th", { scope: "row" }, link("#/hosts/" + encodeURIComponent(x.host), x.host)),
           h("td", {}, x.updates_enabled ? badge({ cls: "ok", glyph: "●", text: "enabled" }) : badge({ cls: "warn", glyph: "▲", text: "disabled" })),
           h("td", { class: x.updates_enabled ? "muted" : "", text: x.reason || "" })))))),
       h("h2", { text: "Guests" }),
       rows.length ? h("div", { class: "tablewrap" }, h("table", { class: "dense" },
         h("thead", {}, h("tr", {}, ["Guest", "Host", "Image", "Current", "Latest", "Update", "State", "Last update", "Parked"].map((x) => h("th", { scope: "col", text: x })))),
-        h("tbody", {}, rows.map((g) => h("tr", {},
+        h("tbody", {}, rows.map((g) => h("tr", { "data-key": g.host + "/" + g.vmid },
           h("td", {}, link(ociHref(g.host, g.vmid), g.name || "(unnamed)"), " ", h("span", { class: "muted", text: "#" + g.vmid })),
           h("td", { text: g.host }),
           h("td", { class: "mono", text: g.reference || "not adopted" }),
@@ -854,25 +858,26 @@ function ociGuestView(host, vmid) {
   const box = h("div");
   const key = host + "/" + vmid;
   const chosen = {};
-  const ref = h("input", { id: "ar", name: "reference", placeholder: "docker.io/library/nginx:1.27", autocomplete: "off", "aria-label": "Image reference" });
-  const dig = h("input", { id: "ad", name: "digest", placeholder: "sha256:… (optional)", autocomplete: "off", "aria-label": "Digest (optional)" });
   let sig = "";
   // An action's POST is outstanding: every control is off until it ends.
   let pending = false;
-  const err = h("p", { class: "err", role: "alert" });
-  // Advanced options for plan (and, through the plan that passed, update). Kept
-  // outside the repainted markup so what is typed survives it.
-  const advTo = h("input", { id: "ato", name: "to", placeholder: "follow another reference, e.g. docker.io/library/nginx:1.28", autocomplete: "off", "aria-label": "Follow this image reference instead" });
-  const advHours = h("input", { id: "ahr", name: "reuse_backup_hours", type: "number", min: "1", step: "1", placeholder: "hours, blank = take a new backup", autocomplete: "off", "aria-label": "Reuse a backup at most this many hours old" });
-  const advAccept = h("input", { id: "aac", name: "accept_image_defaults", type: "checkbox" });
-  const advAcceptLabel = h("label", { hidden: true }, advAccept, " Take the new image's entrypoint and environment as they are (the old image's config could not be fetched)");
+  // What is typed in the action fields (the image reference and digest, and the
+  // plan's advanced options) and the last error. Each rebuild makes the fields
+  // from these, and the reconciler keeps the live ones in place, so a field
+  // being typed in is never moved out of the page (which would take its focus).
+  const typed = { ref: "", dig: "", to: "", hours: "", accept: false };
+  let errText = "";
+  const setErr = (t) => { errText = t; sig = ""; paint(); };
+  const field = (key, props) => h("input", { autocomplete: "off", ...props, value: typed[key], oninput: (e) => { typed[key] = e.target.value; } });
+  const refField = () => field("ref", { id: "ar", name: "reference", placeholder: "docker.io/library/nginx:1.27", "aria-label": "Image reference" });
+  const digField = () => field("dig", { id: "ad", name: "digest", placeholder: "sha256:… (optional)", "aria-label": "Digest (optional)" });
 
   // Run one action: confirm if it needs one, post, then follow the job it starts.
   async function run(action, g, body) {
     if (pending) return;
-    err.textContent = "";
     const ask = confirmText(action, g, body);
-    if (ask && !window.confirm(ask)) return;
+    if (ask && !window.confirm(ask)) { setErr(""); return; }
+    errText = "";
     // Before the first await, so a second click finds the controls off.
     pending = true; sig = ""; paint();
     try {
@@ -891,12 +896,12 @@ function ociGuestView(host, vmid) {
       }
       else if (o.kind === "ok") { S.plan = null; }
       else {
-        err.textContent = o.error;
+        errText = o.error;
         if (o.kind === "busy" && o.job && (!S.job || S.job.key !== key || S.job.id !== o.job)) trackJob(key, o.job, "job");
       }
     } catch (e) {
       if (e instanceof Unauthorized) return;
-      err.textContent = "No answer from the controller; the action may or may not have started. Check the state before retrying.";
+      errText = "No answer from the controller; the action may or may not have started. Check the state before retrying.";
     } finally { pending = false; }
     sig = ""; changed(); paint();
   }
@@ -905,7 +910,8 @@ function ociGuestView(host, vmid) {
     if (!(g.binds || []).length) return h("p", { class: "muted", text: "This guest has no bind mounts." });
     const pending = unclassifiedBinds(g);
     const sel = (b) => {
-      const s = h("select", { "aria-label": "Class for " + b.mp, disabled: !admin, title: admin ? "" : "Read-only users cannot change this.", onchange: () => { chosen[b.mp] = s.value; sig = ""; paint(); } },
+      // The handler runs on the live select (dom.js), not on `s`: read e.target.
+      const s = h("select", { "aria-label": "Class for " + b.mp, disabled: !admin, title: admin ? "" : "Read-only users cannot change this.", onchange: (e) => { chosen[b.mp] = e.target.value; sig = ""; paint(); } },
         h("option", { value: "", text: "choose…" }), h("option", { value: "config", text: "config (backed up with the guest)" }), h("option", { value: "bulk", text: "bulk (large data, not copied)" }));
       s.value = chosen[b.mp] || "";
       return s;
@@ -916,7 +922,7 @@ function ociGuestView(host, vmid) {
         "Choose config or bulk for each before an update can be planned. This is asked once and remembered.") : h("p", { class: "ok" }, h("span", { "aria-hidden": "true", text: "● " }), "Every bind mount is classified."),
       h("div", { class: "tablewrap" }, h("table", { class: "dense" },
         h("thead", {}, h("tr", {}, ["Mount", "Path", "Class"].map((x) => h("th", { scope: "col", text: x })))),
-        h("tbody", {}, g.binds.map((b) => h("tr", {}, h("th", { scope: "row", class: "mono", text: b.mp }),
+        h("tbody", {}, g.binds.map((b) => h("tr", { "data-key": b.mp }, h("th", { scope: "row", class: "mono", text: b.mp }),
           h("td", { class: "mono", text: b.path + (b.read_only ? " (read-only)" : "") }),
           h("td", {}, b.class === "unclassified" ? sel(b) : badge({ cls: "muted", glyph: "●", text: b.class }))))))),
       pending.length ? h("p", {}, h("button", { type: "button", text: "Save classification", disabled: !admin || !body, title: !admin ? "Read-only users cannot change this." : body ? "" : "Choose a class for every unclassified bind.",
@@ -926,32 +932,33 @@ function ociGuestView(host, vmid) {
   function actions(g) {
     const planOk = !!S.plan && S.plan.key === planKey(g) && S.plan.ok;
     const busy = !!S.job && S.job.key === key && S.job.state === "running";
+    const p = S.plan && S.plan.key === planKey(g) ? S.plan : null;
     const acts = Object.fromEntries(ociActions(g, { admin: isAdmin(), planOk, busy, stale: !!(S.ociGuest && S.ociGuest.stale), pending }).map((a) => [a.id, a]));
     const btn = (id, label, onclick, quiet) => h("button", { type: "button", class: quiet ? "quiet" : "", text: label, disabled: !acts[id].enabled, title: acts[id].why, onclick });
     return h("div", {},
       g.state === "unmanaged" ? h("form", { class: "filters", onsubmit: (e) => {
         e.preventDefault();
-        const b = adoptBody(ref.value, dig.value);
-        if (!b) { err.textContent = "Enter an image reference with no spaces."; return; }
+        const b = adoptBody(typed.ref, typed.dig);
+        if (!b) { setErr("Enter an image reference with no spaces."); return; }
         run("adopt", g, b);
       } },
-        h("label", { class: "grow" }, h("span", { text: "Image reference" }), ref),
-        h("label", { class: "grow" }, h("span", { text: "Digest (optional)" }), dig),
+        h("label", { class: "grow" }, h("span", { text: "Image reference" }), refField()),
+        h("label", { class: "grow" }, h("span", { text: "Digest (optional)" }), digField()),
         h("button", { type: "submit", text: "Adopt", disabled: !acts.adopt.enabled, title: acts.adopt.why })) : null,
       g.state !== "unmanaged" && isAdmin() ? h("div", { class: "filters" },
-        h("label", { class: "grow" }, h("span", { text: "Re-adopt as: image reference" }), ref),
-        h("label", { class: "grow" }, h("span", { text: "Digest (optional)" }), dig)) : null,
+        h("label", { class: "grow" }, h("span", { text: "Re-adopt as: image reference" }), refField()),
+        h("label", { class: "grow" }, h("span", { text: "Digest (optional)" }), digField())) : null,
       h("div", { class: "filters" },
         btn("check", "Check now", () => run("check", g), true),
         btn("plan", "Plan update", () => {
-          const o = planOptions({ to: advTo.value, hours: advHours.value, accept: advAccept.checked });
-          if (o.error) { err.textContent = o.error; return; }
+          const o = planOptions({ to: typed.to, hours: typed.hours, accept: typed.accept });
+          if (o.error) { setErr(o.error); return; }
           run("plan", g, o.body);
         }, true),
         btn("update", "Update…", () => run("update", g, S.plan && S.plan.opts)),
         btn("readopt", "Re-adopt…", () => {
-          const b = adoptBody(ref.value, dig.value);
-          if (!b) { err.textContent = "Enter the image reference to re-adopt as, with no spaces."; return; }
+          const b = adoptBody(typed.ref, typed.dig);
+          if (!b) { setErr("Enter the image reference to re-adopt as, with no spaces."); return; }
           run("readopt", g, b);
         }, true),
         btn("commit", "Commit…", () => run("commit", g)),
@@ -960,17 +967,20 @@ function ociGuestView(host, vmid) {
         btn("discard-parked", "Discard parked…", () => run("discard-parked", g), true)),
       h("details", {}, h("summary", { text: "Advanced options for the plan" }),
         h("p", { class: "muted small", text: "The update uses the options of the plan that passed. Changing one means planning again." }),
-        h("label", { for: "ato", text: "Follow this reference instead " }), advTo,
-        h("label", { for: "ahr", text: "Reuse a backup at most this many hours old " }), advHours,
-        advAcceptLabel),
+        h("label", { for: "ato", text: "Follow this reference instead " }),
+        field("to", { id: "ato", name: "to", placeholder: "follow another reference, e.g. docker.io/library/nginx:1.28", "aria-label": "Follow this image reference instead" }),
+        h("label", { for: "ahr", text: "Reuse a backup at most this many hours old " }),
+        field("hours", { id: "ahr", name: "reuse_backup_hours", type: "number", min: "1", step: "1", placeholder: "hours, blank = take a new backup", "aria-label": "Reuse a backup at most this many hours old" }),
+        // Offered only once a plan says the image's defaults are what stands in the way.
+        h("label", { hidden: !(typed.accept || (p && wantsImageDefaults(p.refusals))) },
+          h("input", { id: "aac", name: "accept_image_defaults", type: "checkbox", checked: typed.accept, onchange: (e) => { typed.accept = e.target.checked; sig = ""; paint(); } }),
+          " Take the new image's entrypoint and environment as they are (the old image's config could not be fetched)")),
       isAdmin() ? null : h("p", { class: "muted small", text: "You are signed in read-only: the actions are disabled." }),
-      err);
+      h("p", { class: "err", role: "alert", text: errText }));
   }
 
   function plan(g) {
     const p = S.plan && S.plan.key === planKey(g) ? S.plan : null;
-    // Offered only once a plan says the image's defaults are what stands in the way.
-    advAcceptLabel.hidden = !(advAccept.checked || (p && wantsImageDefaults(p.refusals)));
     if (!p) return h("p", { class: "muted small", text: "No current plan. Update stays disabled until a plan passes." });
     return h("div", {},
       h("p", {}, badge(p.ok ? { cls: "ok", glyph: "●", text: "plan passes" } : { cls: "bad", glyph: "✕", text: "plan refused" })),
