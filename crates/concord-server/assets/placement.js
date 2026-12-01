@@ -7,6 +7,13 @@
 
 export const KINDS = ["prefer", "hard", "anti"];
 const MAX_REASON = 500;
+// How long an answer is reused by the once-a-second repaint, and how a failed
+// read backs off: 5, 10, 20 and 40 s, then every 60 s until one succeeds.
+const RELOAD_MS = 5000;
+const RETRY_MAX_MS = 60000;
+export function reloadDelay(failures) {
+  return failures > 0 ? Math.min(RELOAD_MS * 2 ** Math.min(failures - 1, 10), RETRY_MAX_MS) : RELOAD_MS;
+}
 const GROUP_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export function placementPath(host, vmid) {
@@ -69,6 +76,14 @@ export function ruleView(r) {
   return { source: r.source === "auto" ? "detected" : "operator", kind: r.kind, what, why, removable: r.source === "user" };
 }
 
+// Why the hardware ties could not be looked for. Older servers say nothing of
+// the cause: `config_restricted` is then absent and the wording stays neutral.
+export function configNote(view) {
+  return view.config_restricted === true
+    ? "Proxmox refuses this container's configuration to Concord's read-only token because the container sets environment variables, so hardware ties in it could not be looked for."
+    : "Concord has no configuration for this guest, so hardware ties in it could not be looked for.";
+}
+
 export function recoveryView(view) {
   const r = view.recovery || {};
   if (r.action === "restart_elsewhere") {
@@ -79,7 +94,7 @@ export function recoveryView(view) {
     return { cls: "warn", text: "Waits for " + (r.host || "its host") + " to return" + ((r.reasons || []).length ? " (" + r.reasons.join(", ") + ")" : "") + "." };
   }
   if (r.action === "decide_from_backup") {
-    return { cls: "warn", text: "Check the backup's configuration before restoring it" + ((r.reasons || []).length ? " (" + r.reasons.join(", ") + ")" : "") + ": what ties it to " + (r.host || "its host") + " is not known." };
+    return { cls: "warn", text: "Check the backup's configuration before restoring it" + ((r.reasons || []).length ? " (not seen: " + r.reasons.map((k) => (k === "config" ? "its configuration" : k)).join(", ") + ")" : "") + ": what ties it to " + (r.host || "its host") + " is not known." };
   }
   if (r.action === "blocked") {
     return { cls: "warn", text: "Held by its pin" + (r.reason ? " (" + r.reason + ")" : "") + ": it is not restored elsewhere unless the pin allows it." };
@@ -133,13 +148,15 @@ export function draftToRule(d, known) {
 
 // ---- the panel ----
 
-// deps: h, replace, badge-like helpers from app.js, `api(path, opts)` (a
+// deps: h, replace, badge-like helpers from app.js, optional `nowMs()` (a
+// clock for the reload throttle), `api(path, opts)` (a
 // fetch that signs the page out on 401), `json(response)`, `user()` (the
 // signed-in {user, role}), `hosts()` (host names in the inventory), host, vmid.
 export function createPlacementPanel(deps) {
   const { h, replace, api, json, host, vmid } = deps;
+  const clock = deps.nowMs || (() => Date.now());
   const box = h("div");
-  const state = { view: null, error: null, busy: false, loading: false, notice: null, draft: { kind: "prefer", hostsText: "", host: "", group: "", reason: "", recoveryOverride: false } };
+  const state = { view: null, error: null, busy: false, loading: false, failures: 0, notice: null, draft: { kind: "prefer", hostsText: "", host: "", group: "", reason: "", recoveryOverride: false } };
 
   async function load() {
     try {
@@ -152,14 +169,20 @@ export function createPlacementPanel(deps) {
       state.view = null;
       state.error = "no answer from the controller";
     }
+    state.failures = state.error ? state.failures + 1 : 0;
   }
 
-  async function save(rules, done) {
+  // `version` is the rules_version of the view `rules` was built from, captured
+  // with it when the control was painted, not read now: a click on a control
+  // painted before a newer answer arrived (a repaint deferred by a selection,
+  // say) then quotes the old version and is refused with 409, instead of
+  // writing old rules over the new ones.
+  async function save(rules, version, done) {
     state.busy = true; state.notice = null; paint();
     try {
-      const r = await api(placementPath(host, vmid), { method: "PUT", body: JSON.stringify({ version: state.view.rules_version, rules }) });
+      const r = await api(placementPath(host, vmid), { method: "PUT", body: JSON.stringify({ version, rules }) });
       const o = saveResult(r.status, await json(r));
-      if (o.data) { state.view = o.data; state.error = null; state.notice = { cls: "ok", text: "Saved." }; done && done(); }
+      if (o.data) { state.view = o.data; state.error = null; state.failures = 0; state.loadedAt = clock(); state.notice = { cls: "ok", text: "Saved." }; done && done(); }
       else {
         state.notice = { cls: "bad", text: "Not saved: " + o.error + "." };
         // The rules shown are out of date: show the current ones.
@@ -186,33 +209,35 @@ export function createPlacementPanel(deps) {
     let nextUser = 0;
     for (const r of rows) r.userIndex = r.removable ? nextUser++ : -1;
     const mine = userRules(v);
+    const version = v.rules_version;
     replace(box,
       h("h2", { text: "Placement" }),
       h("p", {}, h("span", { class: "badge " + p.cls }, h("span", { "aria-hidden": "true", text: p.glyph }), " " + p.text), " " + p.note),
       p.reasons.length ? h("ul", { class: "tally" }, p.reasons.map((r) => h("li", {}, h("span", { class: "mono", text: r.key }), h("span", { class: "muted", text: r.reason })))) : null,
-      !v.config_known ? h("p", { class: "banner warn", text: "Proxmox withholds this guest's configuration, so hardware ties in it could not be looked for." }) : null,
+      !v.config_known ? h("p", { class: "banner warn", text: configNote(v) }) : null,
       h("p", { class: rec.cls, text: "If its host is lost: " + rec.text }),
       h("h3", { text: "Rules" }),
       rows.length ? h("div", { class: "tablewrap" }, h("table", { class: "dense" },
         h("thead", {}, h("tr", {}, ["Source", "Kind", "What", "Why", edit ? "" : null].filter((c) => c !== null).map((c) => h("th", { scope: "col", text: c })))),
-        h("tbody", {}, rows.map((r) => h("tr", {},
+        // Keyed by the rule, so a focused Remove stays with its own rule when another admin's edit reorders the list.
+        h("tbody", {}, rows.map((r) => h("tr", { "data-key": [r.source, r.kind, r.what].join(" ") },
           h("td", { text: r.source }), h("td", { text: r.kind }), h("td", { class: "mono", text: r.what }), h("td", { text: r.why }),
-          edit ? h("td", {}, r.removable ? h("button", { type: "button", class: "quiet", disabled: state.busy, text: "Remove", onclick: () => save(withoutRule(mine, r.userIndex)) }) : null) : null)))))
+          edit ? h("td", {}, r.removable ? h("button", { type: "button", class: "quiet", disabled: state.busy, text: "Remove", onclick: () => save(withoutRule(mine, r.userIndex), version) }) : null) : null)))))
       : h("p", { class: "muted", text: "No rules." }),
       h("h3", { text: "Each host" }),
       h("div", { class: "tablewrap" }, h("table", { class: "dense" },
         h("thead", {}, h("tr", {}, ["Host", "May it run there", "Why not"].map((c) => h("th", { scope: "col", text: c })))),
         h("tbody", {}, v.verdicts.map((x) => {
           const vv = verdictView(x);
-          return h("tr", {}, h("th", { scope: "row", text: x.host }),
+          return h("tr", { "data-key": x.host }, h("th", { scope: "row", text: x.host }),
             h("td", {}, h("span", { class: "badge " + vv.cls }, h("span", { "aria-hidden": "true", text: vv.glyph }), " " + vv.text)),
             h("td", { text: vv.detail }));
         })))),
       state.notice ? h("p", { class: state.notice.cls, role: "status", text: state.notice.text }) : null,
-      edit ? form(mine) : h("p", { class: "muted small", text: "Read-only: an admin changes the rules." }));
+      edit ? form(mine, version) : h("p", { class: "muted small", text: "Read-only: an admin changes the rules." }));
   }
 
-  function form(mine) {
+  function form(mine, version) {
     const d = state.draft;
     const known = deps.hosts();
     const kind = h("select", { id: "pl-kind", onchange: (e) => { d.kind = e.target.value; paint(); } },
@@ -231,22 +256,25 @@ export function createPlacementPanel(deps) {
       e.preventDefault();
       const o = draftToRule(d, known);
       if (o.error) { state.notice = { cls: "bad", text: o.error }; paint(); return null; }
-      return save(withRule(mine, o.rule), () => { d.hostsText = ""; d.group = ""; d.reason = ""; d.recoveryOverride = false; });
+      return save(withRule(mine, o.rule), version, () => { d.hostsText = ""; d.group = ""; d.reason = ""; d.recoveryOverride = false; });
     } },
       h("label", {}, h("span", { text: "Rule" }), kind), field, reason, override,
       h("button", { type: "submit", disabled: state.busy, text: "Set rule" }),
-      mine.length ? h("button", { type: "button", class: "quiet", disabled: state.busy, text: "Clear all mine", onclick: () => save([]) }) : null);
+      mine.length ? h("button", { type: "button", class: "quiet", disabled: state.busy, text: "Clear all mine", onclick: () => save([], version) }) : null);
   }
 
   return {
     el: h("section", { class: "card", "aria-label": "Placement" }, box),
-    // Called on every page refresh; it does not repaint while a form has focus.
+    // Called on every page repaint (each second); the rules are fetched at most
+    // every RELOAD_MS, or after reloadDelay() while reads fail. A repaint never
+    // takes the form from under the cursor: patching leaves the control that has
+    // focus in place, and a panel with text selected in it as it is.
     async update() {
       if (state.busy || state.loading) return;
-      const typing = box.contains(document.activeElement) && document.activeElement && ["INPUT", "SELECT"].includes(document.activeElement.tagName);
-      if (typing && state.view) return;
+      if (state.loadedAt && clock() - state.loadedAt < reloadDelay(state.failures)) { paint(); return; }
       state.loading = true;
       try { await load(); } finally { state.loading = false; }
+      state.loadedAt = clock();
       paint();
     },
   };
@@ -290,8 +318,9 @@ export function discardConfirmText(o) {
 // there is something to show.
 export function createOrphanPanel(deps) {
   const { h, replace, api, json } = deps;
+  const clock = deps.nowMs || (() => Date.now());
   const box = h("div");
-  const state = { rows: null, error: null, busy: false, notice: null };
+  const state = { rows: null, error: null, busy: false, loading: false, failures: 0, notice: null };
 
   async function load() {
     try {
@@ -301,6 +330,7 @@ export function createOrphanPanel(deps) {
     } catch (e) {
       state.rows = null; state.error = "no answer from the controller";
     }
+    state.failures = state.error ? state.failures + 1 : 0;
   }
 
   async function discard(o) {
@@ -310,6 +340,7 @@ export function createOrphanPanel(deps) {
       const r = await api(orphanPath(o), { method: "DELETE" });
       state.notice = r.status >= 200 && r.status < 300 ? { cls: "ok", text: "Discarded." } : { cls: "bad", text: "Not discarded: HTTP " + r.status + "." };
       await load();
+      state.loadedAt = clock();
     } catch (e) {
       state.notice = { cls: "bad", text: "Not discarded: no answer from the controller." };
     }
@@ -329,7 +360,7 @@ export function createOrphanPanel(deps) {
         h("thead", {}, h("tr", {}, ["Guest", "Rules", "Orphaned", edit ? "" : null].filter((c) => c !== null).map((c) => h("th", { scope: "col", text: c })))),
         h("tbody", {}, rows.map((o) => {
           const v = orphanRow(o);
-          return h("tr", {}, h("td", { class: "mono", text: v.guest }), h("td", { text: v.rules }), h("td", { text: deps.fmtAgo(v.since) }),
+          return h("tr", { "data-key": orphanPath(o) }, h("td", { class: "mono", text: v.guest }), h("td", { text: v.rules }), h("td", { text: deps.fmtAgo(v.since) }),
             edit ? h("td", {}, h("button", { type: "button", class: "quiet", disabled: state.busy, text: "Discard", onclick: () => discard(o) })) : null);
         })))),
       state.notice ? h("p", { class: state.notice.cls, role: "status", text: state.notice.text }) : null);
@@ -337,9 +368,14 @@ export function createOrphanPanel(deps) {
 
   return {
     el: h("section", { class: "card", "aria-label": "Orphaned placement rules" }, box),
+    // Called on every page repaint (each second); fetched at most every
+    // RELOAD_MS, or after reloadDelay() while reads fail.
     async update() {
-      if (state.busy) return;
-      await load();
+      if (state.busy || state.loading) return;
+      if (state.loadedAt && clock() - state.loadedAt < reloadDelay(state.failures)) { paint(); return; }
+      state.loading = true;
+      try { await load(); } finally { state.loading = false; }
+      state.loadedAt = clock();
       paint();
     },
   };

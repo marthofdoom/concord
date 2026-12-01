@@ -18,6 +18,7 @@ fn prof(kind: GuestKind, c: Value) -> Profile {
         omitted: &[],
         ha: false,
         replicated: false,
+        config_restricted: false,
     })
 }
 
@@ -175,6 +176,7 @@ fn raw_lxc_settings_tie_only_when_they_map_a_device_or_mount() {
         omitted: &[],
         ha: false,
         replicated: false,
+        config_restricted: false,
     });
     assert_eq!(
         keys(&p),
@@ -194,6 +196,7 @@ fn raw_lxc_settings_tie_only_when_they_map_a_device_or_mount() {
         omitted: &[],
         ha: false,
         replicated: false,
+        config_restricted: false,
     });
     assert!(p.is_tied());
 }
@@ -206,6 +209,7 @@ fn facts<'a>(c: Option<&'a Map<String, Value>>, ha: bool, replicated: bool) -> G
         omitted: &[],
         ha,
         replicated,
+        config_restricted: false,
     }
 }
 
@@ -263,6 +267,7 @@ fn opaque_settings_make_the_guest_unknown() {
         omitted: &[],
         ha: false,
         replicated: false,
+        config_restricted: false,
     });
     assert_eq!(
         keys(&p),
@@ -284,6 +289,7 @@ fn opaque_settings_make_the_guest_unknown() {
             omitted: &omitted,
             ha: false,
             replicated: false,
+            config_restricted: false,
         });
         assert_eq!(p.is_unknown(), want, "{kind:?} {omitted:?}");
     }
@@ -300,6 +306,7 @@ fn a_known_tie_outranks_an_unknown() {
         omitted: &[],
         ha: false,
         replicated: false,
+        config_restricted: false,
     });
     assert!(p.is_tied());
 }
@@ -338,6 +345,7 @@ fn sev_and_tdx_need_a_host_cpu_feature() {
             omitted: &om,
             ha: false,
             replicated: false,
+            config_restricted: false,
         });
         assert_eq!(keys(&p), [k]);
         assert!(p.is_tied());
@@ -356,6 +364,7 @@ fn an_unrecognised_key_makes_the_guest_unknown() {
             omitted: &om,
             ha: false,
             replicated: false,
+            config_restricted: false,
         });
         assert!(p.is_unknown(), "{kind:?}");
         match p {

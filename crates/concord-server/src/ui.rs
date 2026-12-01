@@ -33,6 +33,11 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../assets/logic.js"),
     },
     Asset {
+        path: "/ui/dom.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../assets/dom.js"),
+    },
+    Asset {
         path: "/ui/leases.js",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../assets/leases.js"),

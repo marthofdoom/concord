@@ -22,12 +22,27 @@ let role = "admin";
 const posts = [];
 const API = {
   "GET /api/v1/session": () => [200, { user: "smoke", role }],
-  "GET /api/v1/estate": () => [200, { hosts: [], guests: [], taken_at: Math.floor(Date.now() / 1000) }],
+  "GET /api/v1/estate": () => [200, { cycle: 1, conflicts: [], taken_at: Math.floor(Date.now() / 1000),
+    hosts: [{ name: "h1", status: "ok", last_success: 1, guests: [gst] }, { name: "h2", status: "ok", last_success: 1, guests: [] }] }],
+  "GET /api/v1/guests/h1/101": () => [200, gst],
+  "GET /api/v1/guests/h1/101/placement": () => [200, placement],
+  "GET /api/v1/guests/h1/101/lease": () => [200, { lease: null }],
+  "GET /api/v1/placement/orphans": () => [200, { orphans: [] }],
+  "PUT /api/v1/guests/h1/101/placement": (body) => {
+    const b = JSON.parse(body);
+    if (b.version !== placement.rules_version) return [409, { error: "changed" }];
+    const rules = b.rules.map((r) => ({ created_at: 0, created_by: "smoke", evidence: "", hosts: r.hosts || [], group: r.group, kind: r.kind, reason: r.reason, recovery_override: !!r.recovery_override, source: "user" }));
+    placement = { ...placement, rules_version: placement.rules_version + 1, rules };
+    return [200, placement];
+  },
   "GET /api/v1/oci": () => [200, fx("list_adopted").body],
   "GET /api/v1/oci/h1/120": () => [200, fx("detail").body],
   "POST /api/v1/oci/h1/120/plan": () => [200, { ok: false, refusals: ["cannot read the old image's config; accept the new image's defaults explicitly"], steps: [] }],
   "POST /api/v1/oci/h1/120/adopt": () => [200, fx("adopt_again").body],
 };
+const plfx = (n) => JSON.parse(readFileSync(new URL(`../ui-tests/fixtures/placement/${n}.json`, here), "utf8"));
+let placement = plfx("floating");
+const gst = { vmid: 101, kind: "qemu", node: "n1", name: "web", status: "running", cpus: 1, mem: 1, maxmem: 2, uptime: 5, template: false, tags: [], stale: false, config: { cores: 1 }, config_omitted: [], config_restricted: false };
 const types = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", html: "text/html" };
 const server = http.createServer((req, res) => {
   let body = "";
@@ -40,7 +55,7 @@ const server = http.createServer((req, res) => {
     if (req.method !== "GET") posts.push(`${req.method} ${path}`);
     const f = API[`${req.method} ${path}`];
     if (!f) return send(404, JSON.stringify({ error: "no fixture" }), "application/json");
-    const [code, b] = f();
+    const [code, b] = f(body);
     send(code, JSON.stringify(b), "application/json");
   });
 });
@@ -109,10 +124,103 @@ try {
   // Re-adopt: ask, send, and show what it replaces.
   // The plan's end marks the guest stale until a fresh fetch lands; Re-adopt is off until then.
   await until("(() => { const b = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…'); return !!b && !b.disabled; })()", "Re-adopt to be enabled");
-  await run("window.confirm = () => true; document.getElementById('ar').value = 'docker.io/library/app1:2'");
+  await run("window.confirm = () => true; const r = document.getElementById('ar'); r.value = 'docker.io/library/app1:2'; r.dispatchEvent(new Event('input', { bubbles: true }))");
   await run("Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…').click()");
   await until("document.getElementById('main').innerText.includes('This replaces the earlier record')", "the adopt note");
   check(posts.includes("POST /api/v1/oci/h1/120/adopt"), "re-adopt posted to the adopt route and the note shows `replaces`");
+
+  // Placement: every readout of the server's own answers, then a refresh while the person is typing,
+  // has a dropdown chosen and has text selected. The page refreshes every 5 s; the waits below span two.
+  await open("/guests/h1/101");
+  const panel = "[...document.querySelectorAll('section')].find((s) => s.getAttribute('aria-label') === 'Placement')";
+  await until(`(() => { const p = ${panel}; return !!p && /Floating/.test(p.innerText); })()`, "the placement panel");
+  t = await run(`${panel}.innerText`);
+  check(/prefer\s+h2 > h1\s+fast disks/.test(t) && /anti\s+group web\s+spread/.test(t) && /h2 first/.test(t) && !/undefined|null|NaN/.test(t), "placement readouts: rules, verdicts and recovery render from the server's answer");
+  for (const [name, want] of [["tied", /Hardware-tied[\s\S]*hostpci0[\s\S]*Waits for h1 to return/], ["restricted", /refuses this container's configuration to Concord's read-only token/], ["unreadable", /Concord has no configuration/], ["pinned", /Held by its pin \(licence\)/]]) {
+    placement = plfx(name);
+    await until(`/${want.source.replace(/\//g, "\\/")}/.test(${panel}.innerText)`, "the " + name + " answer");
+    check(!/undefined|null|NaN/.test(await run(`${panel}.innerText`)), "placement " + name + ": shown, nothing blank");
+  }
+  placement = plfx("floating");
+  await until(`/Floating/.test(${panel}.innerText)`, "floating again");
+  await run(`(() => { const f = ${panel}.querySelector('form'); const [, reason] = f.querySelectorAll('input'); reason.focus(); reason.value = 'half a sen'; reason.setSelectionRange(3, 3); reason.dispatchEvent(new Event('input', { bubbles: true })); window.__reason = reason; })()`);
+  placement = plfx("tied");
+  await until(`/Hardware-tied/.test(${panel}.innerText)`, "new data while typing");
+  check(await run("document.activeElement === window.__reason && window.__reason.value === 'half a sen' && window.__reason.selectionStart === 3"), "refresh while typing keeps the node, focus, text and caret");
+  await run(`(() => { const sel = ${panel}.querySelector('select'); sel.value = 'anti'; sel.dispatchEvent(new Event('change', { bubbles: true })); window.__kind = ${panel}.querySelector('select'); window.__kind.focus(); })()`);
+  placement = plfx("pinned");
+  await until(`/licence/.test(${panel}.innerText)`, "new data with a dropdown chosen");
+  check(await run("window.__kind.isConnected && document.activeElement === window.__kind && window.__kind.value === 'anti'"), "refresh keeps the chosen, focused dropdown");
+  await run(`(() => { document.activeElement.blur(); const c = [...${panel}.querySelectorAll('th')].find((x) => x.textContent === 'h2'); window.getSelection().selectAllChildren(c); window.__sel = window.getSelection().toString(); })()`);
+  placement = plfx("floating");
+  await new Promise((r) => setTimeout(r, 7000));
+  check(await run("window.getSelection().toString() === window.__sel && window.__sel === 'h2'") && /Held by its pin/.test(await run(`${panel}.innerText`)), "a refresh leaves the panel as it is while text in it is selected");
+  check(/paused while text is selected/.test(await run("document.querySelector('.updated').textContent")), "and the Updated line says the page is paused");
+  await run("window.getSelection().removeAllRanges()");
+  await until(`/Floating/.test(${panel}.innerText)`, "the page to catch up after the selection is dropped");
+  check(true, "and the page catches up once the selection is dropped");
+  // Enter in Reason saves; the repaint that shows "Saved." keeps one form and the focus where it was.
+  await run(`(() => { const f = ${panel}.querySelector('form'); const k = f.querySelector('select'); k.value = 'anti'; k.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await until(`${panel}.querySelector('form').querySelector('input[maxlength="64"]') !== null`, "the group field");
+  await run(`(() => { const f = ${panel}.querySelector('form'); const [g, r] = f.querySelectorAll('input'); g.value = 'db'; g.dispatchEvent(new Event('input', { bubbles: true })); r.focus(); r.value = 'split'; r.dispatchEvent(new Event('input', { bubbles: true })); window.__reason = r; f.requestSubmit(); })()`);
+  await until(`/Saved\./.test(${panel}.innerText)`, "the save");
+  check(await run(`${panel}.querySelectorAll('form').length === 1 && document.activeElement === window.__reason && window.__reason.isConnected && window.__reason.value === ''`), "a save keeps one form, the focus in Reason, and clears the draft");
+  check(/anti\s+group db\s+split/.test(await run(`${panel}.innerText`)), "the saved rule is shown");
+
+  // dom.js against a real DOM, where an <option>'s and a <meter>'s value are attributes and focus is the
+  // browser's: options that shift under a select (unfocused, and focused as the guests filter patches it),
+  // a meter, a retired form, and the focus passing to a successor with its caret.
+  const r = JSON.parse(await run(`(async () => {
+    const { assign, listen, patch, rendered } = await import('/ui/dom.js');
+    const h = (tag, props = {}, ...kids) => {
+      const el = document.createElement(tag);
+      for (const [k, v] of Object.entries(props)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'text') el.textContent = v; else if (k.startsWith('on')) listen(el, k.slice(2), v); else if (k in el) assign(el, k, v); else el.setAttribute(k, v);
+      }
+      for (const kid of kids.flat()) if (kid) el.append(kid);
+      rendered(el);
+      return el;
+    };
+    const root = document.createElement('div');
+    document.getElementById('main').append(root);
+    const out = {};
+    const opts = (vals) => vals.map((v) => h('option', { value: v, text: v || 'All' }));
+    const pairs = (sel) => [...sel.options].map((o) => o.value + '=' + o.textContent).join(' ') + ' chosen ' + sel.value + '=' + sel.selectedOptions[0].textContent;
+    patch(root, h('select', {}, opts(['', 'a', 'c'])), h('meter', { min: 0, max: 100, value: 10 }));
+    const sel = root.querySelector('select');
+    sel.value = 'c';
+    patch(root, h('select', {}, opts(['', 'a', 'b', 'c'])), h('meter', { min: 0, max: 100, value: 80 }));
+    out.unfocused = pairs(sel);
+    out.meter = root.querySelector('meter').value;
+    sel.focus();
+    patch(sel, opts(['', 'a', 'a2', 'b', 'c']));
+    out.focused = pairs(sel) + (document.activeElement === sel ? ' focused' : ' blurred');
+    const form = (on) => [on ? h('form', { 'data-key': 'old' }, h('input', { id: 'x1', type: 'text' }), h('input', { id: 'x2', type: 'text' }), h('button', { type: 'submit', text: 'Go' })) : null, h('p', { text: 'after' })];
+    patch(root, form(true));
+    const x2 = root.querySelector('#x2'), f = root.querySelector('form');
+    x2.focus();
+    patch(root, form(false));
+    out.retired = [document.activeElement === x2, f.isConnected, f.querySelector('button').disabled, f.querySelectorAll('[id]').length, f.getAttribute('aria-disabled'), getComputedStyle(f).opacity].join(' ');
+    x2.blur();
+    patch(root, form(false));
+    out.gone = !f.isConnected;
+    const swap = (old) => [old ? h('form', { 'data-key': 'adopt' }, h('input', { id: 'sw', type: 'text', value: 'hello' })) : h('div', { 'data-key': 'readopt' }, h('input', { id: 'sw', type: 'text', value: 'hello' }))];
+    patch(root, swap(true));
+    const from = root.querySelector('#sw');
+    from.focus(); from.setSelectionRange(2, 2);
+    patch(root, swap(false));
+    const to = root.querySelector('#sw');
+    out.passed = [to !== from, document.activeElement === to, to.selectionStart, root.querySelectorAll('form').length, root.querySelectorAll('.retired').length].join(' ');
+    document.activeElement.blur();
+    root.remove();
+    return JSON.stringify(out);
+  })()`));
+  check(r.unfocused === "=All a=a b=b c=c chosen c=c", "options shifting under a select keep value with label, and the choice by value: " + r.unfocused);
+  check(r.focused === "=All a=a a2=a2 b=b c=c chosen c=c focused", "the same under a focused select patched directly: " + r.focused);
+  check(r.meter === 80, "a meter follows the page: " + r.meter);
+  check(r.retired === "true true true 0 true 0.55" && r.gone === true, "a retired form keeps the focus, is dimmed and off, has no ids, and goes on blur: " + r.retired);
+  check(r.passed === "true true 2 0 0", "the focus passes to the successor with the same id, caret included, and nothing is retired: " + r.passed);
 
   // Read-only: no import panel, actions off.
   role = "readonly";

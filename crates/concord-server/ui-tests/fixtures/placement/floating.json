@@ -1,0 +1,55 @@
+{
+  "config_known": true,
+  "config_restricted": false,
+  "host": "h1",
+  "kind": "qemu",
+  "profile": {
+    "kind": "floating"
+  },
+  "recovery": {
+    "action": "restart_elsewhere",
+    "prefer_first": [
+      "h2"
+    ]
+  },
+  "rules": [
+    {
+      "created_at": 0,
+      "created_by": "admin1",
+      "evidence": "",
+      "hosts": [
+        "h2",
+        "h1"
+      ],
+      "kind": "prefer",
+      "reason": "fast disks",
+      "recovery_override": false,
+      "source": "user"
+    },
+    {
+      "created_at": 0,
+      "created_by": "admin1",
+      "evidence": "",
+      "group": "web",
+      "hosts": [],
+      "kind": "anti",
+      "reason": "spread",
+      "recovery_override": false,
+      "source": "user"
+    }
+  ],
+  "rules_version": 1,
+  "verdicts": [
+    {
+      "host": "h1",
+      "rank": 1,
+      "verdict": "prefer"
+    },
+    {
+      "host": "h2",
+      "rank": 0,
+      "verdict": "prefer"
+    }
+  ],
+  "vmid": 101
+}

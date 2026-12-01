@@ -151,7 +151,8 @@ function fakeDeps(role, answers) {
     return { status: a[0], body: a[1] };
   };
   const json = async (r) => r.body;
-  return { calls, deps: { h, replace, api, json, host: "h1", vmid: "100", user: () => ({ user: "u", role }), hosts: () => ["h1", "h2"] } };
+  let ms = 1e6;
+  return { calls, tick: () => { ms += 10000; }, deps: { nowMs: () => ms, h, replace, api, json, host: "h1", vmid: "100", user: () => ({ user: "u", role }), hosts: () => ["h1", "h2"] } };
 }
 const walk = (n, f) => { f(n); for (const k of n.kids || []) if (typeof k === "object") walk(k, f); };
 const texts = (n) => {
@@ -217,10 +218,11 @@ test("a refused save is shown and the old picture stays", async () => {
 
 test("a failed load says so and shows no stale picture", async () => {
   globalThis.document = { activeElement: null };
-  const { deps } = fakeDeps("admin", [[200, view()], [500, { error: "boom" }]]);
+  const { deps, tick } = fakeDeps("admin", [[200, view()], [500, { error: "boom" }]]);
   const panel = P.createPlacementPanel(deps);
   await panel.update();
   assert.match(texts(panel.el), /Floating/);
+  tick();
   await panel.update();
   assert.match(texts(panel.el), /could not be loaded: boom/);
   assert.doesNotMatch(texts(panel.el), /Floating/);
@@ -304,4 +306,43 @@ test("declining the confirmation discards nothing", async () => {
   assert.match(asked[0], /hard pin/);
   assert.match(asked[0], /recovery_override/);
   assert.doesNotMatch(texts(panel.el), /Discarded/);
+});
+
+test("a failing read backs off, 5 s doubling to a 60 s cap, and a success resets it", async () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 50].map(P.reloadDelay), [5000, 5000, 10000, 20000, 40000, 60000, 60000, 60000]);
+  globalThis.document = { activeElement: null };
+  const answers = [[500, { error: "boom" }], [500, { error: "boom" }], [500, { error: "boom" }], [500, { error: "boom" }], [500, { error: "boom" }], [500, { error: "boom" }], [200, view()], [200, view()]];
+  const { deps, calls } = fakeDeps("admin", answers);
+  const t0 = 1e6;
+  let ms = t0;
+  deps.nowMs = () => ms;
+  const panel = P.createPlacementPanel(deps);
+  // The gap between each read and the one before it, on the once-a-second repaint.
+  const gaps = [];
+  let last = t0;
+  await panel.update();
+  for (let s = 1; s <= 400 && calls.length < 8; s++) {
+    ms = t0 + s * 1000;
+    const n = calls.length;
+    await panel.update();
+    if (calls.length > n) { gaps.push(ms - last); last = ms; }
+  }
+  assert.deepEqual(gaps, [5000, 10000, 20000, 40000, 60000, 60000, 5000]);
+});
+
+test("a control painted before a newer answer quotes the version it was painted with, so the server refuses it", async () => {
+  globalThis.document = { activeElement: null };
+  const mine = { kind: "prefer", hosts: ["h2"], source: "user", reason: "" };
+  const newer = view({ rules_version: 4, rules: [mine, { kind: "anti", group: "db", hosts: [], source: "user", reason: "" }] });
+  const { deps, calls, tick } = fakeDeps("admin", [[200, view({ rules: [mine] })], [200, newer], [409, { error: "changed" }], [200, newer]]);
+  const panel = P.createPlacementPanel(deps);
+  await panel.update();
+  // The Remove button as it was painted from version 3 (a repaint since then was deferred, say).
+  const old = buttons(panel.el).find((b) => b.props.text === "Remove");
+  tick();
+  await panel.update();
+  await old.props.onclick();
+  assert.equal(calls[2].method, "PUT");
+  assert.equal(JSON.parse(calls[2].body).version, 3, "the old control's write is checked against the rules it was built from");
+  assert.match(texts(panel.el), /Not saved: changed by someone else/);
 });

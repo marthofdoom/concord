@@ -1,0 +1,37 @@
+{
+  "config_known": false,
+  "config_restricted": true,
+  "host": "h1",
+  "kind": "lxc",
+  "profile": {
+    "kind": "unknown",
+    "reasons": [
+      {
+        "key": "config",
+        "reason": "PVE refuses this container's configuration to the read-only token because it sets environment variables, so what ties it to its host is not known"
+      }
+    ]
+  },
+  "recovery": {
+    "action": "decide_from_backup",
+    "host": "h1",
+    "reasons": [
+      "config"
+    ]
+  },
+  "rules": [],
+  "rules_version": 0,
+  "verdicts": [
+    {
+      "host": "h1",
+      "reason": "ties unknown (config): only an operator's preflight may move it",
+      "verdict": "deny"
+    },
+    {
+      "host": "h2",
+      "reason": "ties unknown (config): only an operator's preflight may move it",
+      "verdict": "deny"
+    }
+  ],
+  "vmid": 107
+}

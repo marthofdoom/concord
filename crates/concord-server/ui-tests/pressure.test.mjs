@@ -129,6 +129,7 @@ async function boot({ role = "readonly", routes = {}, hash = "#/hosts/h1" } = {}
     .replace('"/ui/leases.js"', JSON.stringify(new URL("leases.js", assets).href))
     .replace('"/ui/placement.js"', JSON.stringify(new URL("placement.js", assets).href))
     .replace('"/ui/pressure.js"', JSON.stringify(new URL("pressure.js", assets).href))
+    .replace('"/ui/dom.js"', JSON.stringify(new URL("dom.js", assets).href))
     .replace('"/ui/migrate.js"', JSON.stringify(new URL("migrate.js", assets).href));
   const file = join(dir, "app.js");
   writeFileSync(file, src);

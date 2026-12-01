@@ -316,7 +316,11 @@ fn render(cli: &Cli, v: &Value) -> Result<String, CtlError> {
         out.push("profile   floating: nothing ties it to a host".into());
     }
     if v["config_known"] == false {
-        out.push("note      PVE withholds this guest's config, so ties in it are not known".into());
+        out.push(if v["config_restricted"] == true {
+            "note      PVE refuses this container's config to the read-only token (it sets environment variables), so ties in it are not known".into()
+        } else {
+            "note      Concord has no config for this guest, so ties in it are not known".into()
+        });
     }
     let r = &v["recovery"];
     out.push(format!(

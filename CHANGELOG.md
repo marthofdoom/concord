@@ -8,6 +8,39 @@
   appliance node card and importable pools, a strict `concord-bootctl` output parser, and the typed alerts
   derived from a card. Types and docs only; no server or agent behaviour changes.
 
+### Fixed
+
+- The periodic refresh no longer takes the page from under you. A repaint now
+  updates the nodes that changed in place instead of rebuilding the panel. The
+  control that has the focus is never moved or replaced, so its focus, caret,
+  typed text and open dropdown stay as they were; the Updates page's
+  reference, digest and advanced-option fields now take part in this too. Rows
+  of lists that can reorder (guests, hosts, attention items, placement rules
+  and verdicts, orphaned rules, move targets, bind mounts) are matched by their
+  identity (host and VMID for guests), so a focused link or button stays with
+  its own row. An opened
+  "Advanced options" section stays open, also when a section appears above it.
+  Only what you change yourself is kept from a repaint (what a field holds, a
+  ticked box, the chosen option, an unfolded section); everything else follows
+  the page, and a dropdown whose options change keeps your choice by its
+  value. If the page drops the form you are in, the focus passes to the field
+  or button that replaces it (after Adopt, to the same field under "Re-adopt
+  as"); where nothing replaces it, the old form stays until you leave it,
+  dimmed and switched off. A panel with text selected in it waits
+  until the selection is dropped, and meanwhile the "Updated" line says the page
+  is paused. The placement and orphaned-rule panels reread the server at most
+  every 5 seconds instead of on every one-second repaint, backing off to once a
+  minute while reads fail. A placement change made from a control painted
+  before newer rules arrived quotes the rules version it was painted with, so
+  the server refuses it as a conflict instead of it writing the older rules
+  over the newer ones.
+- The placement panel says why a guest's configuration is unknown. PVE
+  (pve-container 6.1.14) refuses the whole configuration of a container that sets
+  environment variables to a read-only token, which makes the guest Unknown; the
+  panel, `concordctl pin show` and the API (`config_restricted`) now say that,
+  instead of "PVE shows no config" for every case. A configuration Concord simply
+  has not read says "Concord has no configuration for this guest".
+
 ## 0.3.0 (2026-12-01)
 
 OCI updates run from the Concord server, through its API and the web console,

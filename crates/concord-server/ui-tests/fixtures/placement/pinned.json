@@ -1,0 +1,41 @@
+{
+  "config_known": true,
+  "config_restricted": false,
+  "host": "h2",
+  "kind": "qemu",
+  "profile": {
+    "kind": "floating"
+  },
+  "recovery": {
+    "action": "blocked",
+    "host": "h2",
+    "reason": "licence"
+  },
+  "rules": [
+    {
+      "created_at": 0,
+      "created_by": "admin1",
+      "evidence": "",
+      "hosts": [
+        "h2"
+      ],
+      "kind": "hard",
+      "reason": "licence",
+      "recovery_override": false,
+      "source": "user"
+    }
+  ],
+  "rules_version": 1,
+  "verdicts": [
+    {
+      "host": "h1",
+      "reason": "pinned to h2: licence",
+      "verdict": "deny"
+    },
+    {
+      "host": "h2",
+      "verdict": "allow"
+    }
+  ],
+  "vmid": 103
+}
