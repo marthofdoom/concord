@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand};
 use concord_agent::auth::{hash_token, hex, new_token, Auth};
 use concord_agent::config::{Config, DEFAULT_PATH};
 use concord_agent::guest::PveHost;
+use concord_agent::hostfacts::HostFactsSource;
 use concord_agent::http::{router, serve, App};
 use concord_agent::store::Store;
 use rustls::pki_types::pem::PemObject;
@@ -140,6 +141,7 @@ async fn run(path: &Path) -> anyhow::Result<()> {
     let app = router(App {
         store: Arc::new(store),
         auth: Arc::new(auth),
+        facts: Arc::new(HostFactsSource::new(c.required_modules.clone())),
     });
     let listener = tokio::net::TcpListener::bind(c.listen).await?;
     tracing::info!(version = concord_core::VERSION, listen = %c.listen, store = %c.store.display(), "concord-agent serving");

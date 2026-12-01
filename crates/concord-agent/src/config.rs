@@ -29,6 +29,10 @@ pub struct Config {
     /// Bytes left free on the target filesystem beyond a full copy.
     #[serde(default = "default_margin")]
     pub margin_bytes: u64,
+    /// Kernel modules the host must have loaded (e.g. a DKMS filesystem);
+    /// `/v1/host/report` says whether they are. Empty asks for none.
+    #[serde(default)]
+    pub required_modules: Vec<String>,
 }
 
 fn default_lxc_dir() -> PathBuf {
@@ -57,6 +61,7 @@ impl Config {
             pct: default_pct(),
             cp: default_cp(),
             margin_bytes: default_margin(),
+            required_modules: Vec::new(),
         }
     }
 
@@ -75,6 +80,18 @@ impl Config {
             if !p.is_absolute() {
                 anyhow::bail!("{}: {what} must be an absolute path", path.display());
             }
+        }
+        // Matched against /proc/modules names, so only a module name fits.
+        if let Some(m) = c.required_modules.iter().find(|m| {
+            m.is_empty()
+                || !m
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }) {
+            anyhow::bail!(
+                "{}: required_modules: {m:?} is not a module name",
+                path.display()
+            );
         }
         Ok(c)
     }
@@ -95,6 +112,11 @@ mod tests {
         std::fs::write(&p, format!("{text}\nextra = 1\n")).unwrap();
         assert!(Config::load(&p).is_err());
         std::fs::write(&p, text.replace("/var/lib/concord-agent", "rel")).unwrap();
+        assert!(Config::load(&p).is_err());
+        let ok = text.replace("required_modules = []", "required_modules = [\"bcachefs\"]");
+        std::fs::write(&p, &ok).unwrap();
+        assert_eq!(Config::load(&p).unwrap().required_modules, ["bcachefs"]);
+        std::fs::write(&p, ok.replace("bcachefs", "../x")).unwrap();
         assert!(Config::load(&p).is_err());
     }
 }
