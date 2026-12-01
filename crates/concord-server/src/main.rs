@@ -49,6 +49,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(path) = &cli.update_harness {
         confine(&config, &secrets, &mut oci_hosts, path).await?;
     }
+    for (host, why) in oci::updates_off(&config, &oci_hosts) {
+        tracing::warn!(%host, reason = %why, "OCI updates are off on this host");
+    }
     drop(secrets);
 
     let addr = config.listen;

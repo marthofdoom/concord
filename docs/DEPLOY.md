@@ -336,6 +336,24 @@ token).
 
 ### Through the Concord server
 
+The setup below is by hand, and is a stopgap: one-step enrolment
+(`deploy.sh --enroll`) does not write the server's side yet. Making it do so
+is the next step, so that nobody copies tokens or reinstalls the agent by hand.
+
+**One Concord instance per host's updates.** Until one Concord instance is
+active and the others dormant (leases, state sync and roles: CON-16 to CON-18,
+not built yet), every instance accepts updates, and each knows only its own
+jobs and journals. Put a host's `[hosts.updates]` in exactly one Concord instance's configuration (leave it
+out of the copy a second container gets), and update that host's guests only
+through that instance, never also with `concordctl --target` while the server
+has the host. Before it starts an update the server refuses with 409
+`busy_elsewhere` when PVE shows another run on the guest: the guest is locked
+(a backup or volume move in progress), or a container in the scratch range
+carries the marker of a scratch container made for this guest. That covers
+the backup and the scratch container, not the swap, the restart or an update
+awaiting commit elsewhere, so it narrows the overlap and does not replace the
+rule.
+
 The server runs updates once a host's configuration has a `[hosts.updates]`
 table (right after that host's `[[hosts]]` entry) and the secrets file holds
 the update token's secret:
@@ -369,9 +387,11 @@ last two, as `CONCORD_TOKEN_<NAME>` does the first. These are the values of the
 target config `deploy.sh --enroll` writes for `concordctl`
 (`~/.config/concord/NODE.toml` and its two secret files): copy them over. That
 config reaches the API and the agent on the host's loopback; the server, in its
-own container, needs the host's address for both, and an agent listening where
-the container can reach it (`concord-agent-install.sh --listen ADDR:8017`, or
-its default `0.0.0.0:8017`). A host without `[hosts.updates]`, or whose
+own container, needs the host's address for both, and an agent listening on
+the address of the bridge the container reaches the host through
+(`concord-agent-install.sh --listen BRIDGE_ADDR:8017`, the host's address on
+that bridge). Do not let it listen on every interface: the agent runs as root
+and reads and writes host paths, and only the container needs to reach it. A host without `[hosts.updates]`, or whose
 secrets are missing, shows `updates_enabled: false` and the reason, and the
 rest of Concord runs as before. `oci_check_interval_secs` (top level, default
 21600, 300 to 604800) is how often every adopted guest's reference is resolved
@@ -404,7 +424,9 @@ The API (every write needs an admin; each is in the audit log):
   optional): the dry run, `{"ok", "refusals", "steps"}`.
 - `POST .../check`, `.../update` (same body as plan), `.../commit`,
   `.../rollback`, `.../recover`, `.../discard-parked`: each starts a job and
-  answers 202 `{"job"}`; 409 while the guest has a job.
+  answers 202 `{"job"}`; 409 while the guest has a job (`busy`), and for
+  `update` also while PVE shows a run this instance is not making
+  (`busy_elsewhere`).
 - `GET /api/v1/jobs/ID`, `GET /api/v1/jobs?active=1`.
 - `POST /api/v1/oci/import` with a `concordctl` record file as its body.
 

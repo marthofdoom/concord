@@ -523,6 +523,70 @@ async fn plan(
     }
 }
 
+/// What PVE shows of a change to the guest that this instance is not
+/// making. The job map, the journal and the engine's lock all live in this
+/// instance's state directory, so another Concord instance with this host's
+/// `[hosts.updates]`, or `concordctl --target` with its own journal, is
+/// invisible to them until one instance is active and the rest dormant
+/// (CON-16 to CON-18).
+/// Two traces of such a run are in PVE: the guest's `lock` (its backup, a
+/// move) and a scratch container carrying the marker for this guest. Neither
+/// covers the swap, the restart or an update awaiting commit elsewhere, so
+/// this narrows the overlap and the rule in DEPLOY ("one instance per host's
+/// updates") still holds. A scratch container left by an abandoned run counts
+/// too: the update would otherwise start beside it.
+async fn elsewhere(
+    u: &Updater,
+    node: &str,
+    vmid: u32,
+) -> Result<Option<String>, concord_pve::PveError> {
+    use concord_pve::Method;
+    let lxc = |rest: &[&str]| {
+        let mut p = format!("/nodes/{node}/lxc");
+        for r in rest {
+            p.push('/');
+            p.push_str(r);
+        }
+        p
+    };
+    let id = vmid.to_string();
+    let cfg = u
+        .api
+        .request(Method::Get, &lxc(&[&id, "config"]), &[])
+        .await?;
+    if let Some(lock) = cfg.get("lock").and_then(Value::as_str) {
+        return Ok(Some(format!(
+            "guest {vmid} is locked ({lock}) by a task this Concord is not running: a backup, or an update from another Concord instance or concordctl; try again once it ends"
+        )));
+    }
+    let marker = update::scratch_marker(node, vmid);
+    let list = u.api.request(Method::Get, &lxc(&[]), &[]).await?;
+    let scratch = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        // As the inventory reads it: PVE has sent the VMID as a number and as
+        // a string.
+        .filter_map(|c| match c.get("vmid")? {
+            Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+            Value::String(t) => t.parse().ok(),
+            _ => None,
+        })
+        .filter(|v| u.scratch.contains(v));
+    for s in scratch {
+        let c = u
+            .api
+            .request(Method::Get, &lxc(&[&s.to_string(), "config"]), &[])
+            .await?;
+        if c.get("description").and_then(Value::as_str).map(str::trim) == Some(marker.as_str()) {
+            return Ok(Some(format!(
+                "scratch container {s} was made for an update of guest {vmid} that this Concord holds no journal of: another Concord instance or concordctl is updating it, or a run was abandoned (recover it where it ran, or delete {s} if that run is gone)"
+            )));
+        }
+    }
+    Ok(None)
+}
+
 async fn action(
     State(oci): State<Arc<Oci>>,
     Extension(who): Extension<Identity>,
@@ -555,7 +619,7 @@ async fn action(
         }
         String::new()
     } else {
-        tri!(updater(&oci, &host));
+        let u = tri!(updater(&oci, &host));
         let node = tri!(node(&oci, &host, vmid));
         let journal = journal_path(&oci.settings.journal_dir, &node, vmid).exists();
         if let Some(j) = oci.running(&host, vmid) {
@@ -575,6 +639,19 @@ async fn action(
                 "update_in_progress",
                 "an update of this guest is in progress or awaiting commit; recover, commit or roll it back first",
             );
+        }
+        // A guest inside the scratch range is refused by the job itself.
+        if kind == Kind::Update && !u.scratch.contains(&vmid) {
+            match elsewhere(u, &node, vmid).await {
+                Ok(None) => {}
+                Ok(Some(why)) => return coded(StatusCode::CONFLICT, "busy_elsewhere", why),
+                Err(e) => {
+                    return error(
+                        StatusCode::BAD_GATEWAY,
+                        format!("reading guest {vmid} and the scratch range from PVE: {e}"),
+                    )
+                }
+            }
         }
         node
     };

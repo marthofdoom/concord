@@ -543,6 +543,17 @@ journal it finds makes the guest `needs-recover`, which only an operator's
 `recover` acts on. Adopting is an explicit request (a tag records what it
 resolves to then), and the guest must be in the update pool, read from PVE.
 
+Jobs, journals and the per-guest lock all belong to one instance's state
+directory, so two instances (or an instance and `concordctl --target`) do not
+see each other's runs. Until one instance is active and the rest dormant (CON-16 to CON-18),
+a host's `[hosts.updates]` belongs in exactly one Concord instance, and its
+guests are updated only through it, not also through `concordctl --target`
+while the server has the host. As a partial guard, an update is refused
+(`busy_elsewhere`) when PVE shows the guest locked or a scratch container
+carrying this guest's marker; neither trace exists during the swap, the
+restart or an update awaiting commit elsewhere, so the rule is what keeps
+those apart.
+
 ## Design review
 
 Findings about the original design intent, in order of how much they change the

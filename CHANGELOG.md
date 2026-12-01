@@ -24,7 +24,11 @@ OCI updates run from the Concord server, through its API, so the web UI and
   discard-parked; `GET /api/v1/jobs/{id}` and `/api/v1/jobs?active=1`; `POST
   /api/v1/oci/import` for a `concordctl` record file. Every write needs an
   admin and is audited. Long steps are background jobs: one per guest (409
-  otherwise), two at once, and they outlive the request. A journal found when
+  otherwise), two at once, and they outlive the request. An update is refused
+  (409 `busy_elsewhere`) while PVE shows the guest locked or a scratch
+  container made for it that this instance has no journal of: a host's
+  updates belong in one Concord instance until instances elect an active one
+  (docs/DEPLOY.md). A journal found when
   the server starts shows the guest as `needs-recover`; nothing acts on it but
   an operator's `recover`.
 - `concordctl oci adopt|update|commit|rollback|recover|discard-parked --host

@@ -623,6 +623,13 @@ impl Pve<'_> {
     }
 }
 
+/// The description every update's scratch container is created with, and
+/// what deleting one checks first. Public so a caller can tell a scratch
+/// container made for a guest by a run it holds no journal of.
+pub fn scratch_marker(node: &str, vmid: u32) -> String {
+    format!("concord-oci-update scratch for {node}/{vmid}")
+}
+
 fn pve<'a>(api: &'a dyn PveApi, o: &'a UpdateOptions) -> Pve<'a> {
     Pve {
         api,
@@ -936,7 +943,7 @@ pub async fn preflight(
             scratch_vmid: scratch,
             storage,
             template_storage: o.template_storage.clone(),
-            marker: format!("concord-oci-update scratch for {}/{}", o.node, o.vmid),
+            marker: scratch_marker(&o.node, o.vmid),
             new_size: None,
             old_rootfs,
             old_volid,

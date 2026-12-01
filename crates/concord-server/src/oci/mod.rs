@@ -735,15 +735,25 @@ pub fn hosts(config: &Config, secrets: &Secrets) -> Vec<OciHost> {
     config
         .hosts
         .iter()
-        .map(|h| {
-            let updates = updater(h, secrets);
-            if let (Some(_), Err(why)) = (&h.updates, &updates) {
-                tracing::warn!(host = %h.name, reason = %why, "OCI updates are off on this host");
-            }
-            OciHost {
-                name: h.name.clone(),
-                updates,
-            }
+        .map(|h| OciHost {
+            name: h.name.clone(),
+            updates: updater(h, secrets),
+        })
+        .collect()
+}
+
+/// The hosts whose configuration asks for updates that are off, with why.
+/// Read once the test harness has put its client in (which needs no update
+/// secret), so a harness run is not told that the host it updates is off.
+pub fn updates_off<'a>(config: &Config, hosts: &'a [OciHost]) -> Vec<(&'a str, &'a str)> {
+    config
+        .hosts
+        .iter()
+        .zip(hosts)
+        .filter(|(c, _)| c.updates.is_some())
+        .filter_map(|(_, h)| match &h.updates {
+            Err(why) => Some((h.name.as_str(), why.as_str())),
+            Ok(_) => None,
         })
         .collect()
 }

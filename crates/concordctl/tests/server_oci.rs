@@ -53,6 +53,12 @@ async fn start() -> Server {
         Poller::new(vec![("h1".into(), client)], InventoryConfig::default());
     poller.run_cycle().await;
     let update = MockPve::new()
+        // Read before an update starts, for a run another instance is making.
+        .on(
+            Method::Get,
+            "/nodes/node1/lxc",
+            json!([{"vmid": 120, "status": "running", "type": "lxc"}]),
+        )
         .on(
             Method::Get,
             "/nodes/node1/lxc/120/config",

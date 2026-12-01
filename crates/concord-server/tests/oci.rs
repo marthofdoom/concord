@@ -39,12 +39,15 @@ fn fixture(name: &str) -> Value {
 struct FakeRegistry {
     digest: Mutex<String>,
     gate: tokio::sync::Semaphore,
+    /// Resolves asked for so far, held at the gate or not.
+    asked: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeRegistry {
     fn new(open: bool) -> Arc<Self> {
         Arc::new(FakeRegistry {
             digest: Mutex::new(D_OLD.into()),
+            asked: std::sync::atomic::AtomicUsize::new(0),
             gate: tokio::sync::Semaphore::new(if open {
                 tokio::sync::Semaphore::MAX_PERMITS
             } else {
@@ -57,6 +60,7 @@ impl FakeRegistry {
 #[async_trait]
 impl ImageResolver for FakeRegistry {
     async fn resolve(&self, image: &ImageRef, platform: &Platform) -> Result<Resolved, OciError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _p = self.gate.acquire().await.expect("gate");
         let d: Digest = self.digest.lock().unwrap().parse().expect("digest");
         Ok(Resolved {
@@ -126,18 +130,25 @@ fn app_config() -> Value {
 
 /// What the update token sees.
 fn update_pve() -> Arc<MockPve> {
-    Arc::new(
-        MockPve::new()
-            .on(Method::Get, "/nodes/node1/lxc/120/config", app_config())
-            .on(
-                Method::Get,
-                "/pools",
-                serde_json::from_str(include_str!(
-                    "../../concordctl/src/fixtures/pools_member.json"
-                ))
-                .expect("pools"),
-            ),
-    )
+    Arc::new(update_routes())
+}
+
+fn update_routes() -> MockPve {
+    MockPve::new()
+        .on(Method::Get, "/nodes/node1/lxc/120/config", app_config())
+        .on(
+            Method::Get,
+            "/nodes/node1/lxc",
+            json!([{"vmid": 120, "name": "app1", "status": "running", "type": "lxc"}]),
+        )
+        .on(
+            Method::Get,
+            "/pools",
+            serde_json::from_str(include_str!(
+                "../../concordctl/src/fixtures/pools_member.json"
+            ))
+            .expect("pools"),
+        )
 }
 
 struct App {
@@ -174,6 +185,15 @@ impl Env {
 
     /// The server as it starts, over the store and journals in this env.
     async fn start(&self, registry: Arc<FakeRegistry>) -> App {
+        self.start_with(registry, 4, update_pve()).await
+    }
+
+    async fn start_with(
+        &self,
+        registry: Arc<FakeRegistry>,
+        max_jobs: usize,
+        update: Arc<MockPve>,
+    ) -> App {
         let users = self.dir.path().join("users.toml");
         let auth = Auth::new(AuthConfig::new(users, false)).expect("auth");
         let inv: Arc<dyn PveApi> = Arc::new(inventory_pve());
@@ -183,7 +203,6 @@ impl Env {
         );
         poller.run_cycle().await;
         let store = Arc::new(Store::open(&self.dir.path().join("concord.db")).expect("store"));
-        let update = update_pve();
         let hosts = vec![
             OciHost {
                 name: "h1".into(),
@@ -205,7 +224,7 @@ impl Env {
             },
         ];
         let mut settings = Settings::new(self.journal_dir(), Duration::from_secs(3600));
-        settings.max_jobs = 4;
+        settings.max_jobs = max_jobs;
         let oci =
             Oci::new(store, inventory.clone(), registry.clone(), hosts, settings).expect("oci");
         App {
@@ -714,4 +733,162 @@ fn image() -> concord_oci::DeployedImage {
         template_volid: String::new(),
         recorded_at: 1,
     }
+}
+
+#[tokio::test]
+async fn no_more_than_max_jobs_run_at_once_and_the_rest_wait() {
+    let env = Env::new();
+    let app = env
+        .start_with(FakeRegistry::new(false), 2, update_pve())
+        .await;
+    let mut ids = Vec::new();
+    // A check needs only a record, so three guests can each hold one.
+    for vmid in [120, 121, 122] {
+        app.oci
+            .store()
+            .put_image("h1", vmid, &image())
+            .expect("put");
+        let (s, v) = post(&app, &format!("/api/v1/oci/h1/{vmid}/check"), json!({})).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        ids.push(v["job"].as_str().expect("id").to_string());
+    }
+    let asked = || app.registry.asked.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..500 {
+        if asked() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Long enough for a third to reach the registry if it were let through.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(asked(), 2);
+    let active = get(&app, "/api/v1/jobs?active=1").await;
+    assert_eq!(
+        active["jobs"].as_array().expect("jobs").len(),
+        3,
+        "{active}"
+    );
+    let waiting: Vec<&Value> = active["jobs"]
+        .as_array()
+        .expect("jobs")
+        .iter()
+        .filter(|j| {
+            j["progress"]
+                .as_array()
+                .expect("progress")
+                .iter()
+                .any(|p| p.to_string().contains("waiting for a free job slot"))
+        })
+        .collect();
+    assert_eq!(waiting.len(), 1, "{active}");
+
+    app.registry
+        .gate
+        .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    for id in &ids {
+        assert_eq!(wait_job(&app, id).await["state"], "done");
+    }
+    assert_eq!(asked(), 3);
+}
+
+#[tokio::test]
+async fn an_update_another_instance_is_making_is_refused_before_a_job() {
+    let mut locked = app_config();
+    locked["lock"] = json!("backup");
+    let scratch = |marker: &str| {
+        json!({"hostname": "s", "rootfs": "local:9183/vm-9183-disk-0.raw,size=1G",
+               "description": format!("{marker}\n"), "digest": "0"})
+    };
+    let cases = [
+        (
+            // Its backup, say, holds the guest's lock.
+            MockPve::new().on(Method::Get, "/nodes/node1/lxc/120/config", locked),
+            "locked (backup)",
+        ),
+        (
+            // A scratch container made for this guest, with no journal here;
+            // one made for another guest does not count.
+            MockPve::new()
+                .on(Method::Get, "/nodes/node1/lxc/120/config", app_config())
+                .on(
+                    Method::Get,
+                    "/nodes/node1/lxc",
+                    json!([
+                        {"vmid": 120, "status": "running", "type": "lxc"},
+                        {"vmid": 9182, "status": "stopped", "type": "lxc"},
+                        {"vmid": "9183", "status": "stopped", "type": "lxc"},
+                    ]),
+                )
+                .on(
+                    Method::Get,
+                    "/nodes/node1/lxc/9182/config",
+                    scratch("concord-oci-update scratch for node1/121"),
+                )
+                .on(
+                    Method::Get,
+                    "/nodes/node1/lxc/9183/config",
+                    scratch(&concord_oci::update::scratch_marker("node1", 120)),
+                ),
+            "scratch container 9183",
+        ),
+    ];
+    for (pve, why) in cases {
+        let env = Env::new();
+        let app = env
+            .start_with(FakeRegistry::new(true), 4, Arc::new(pve))
+            .await;
+        app.oci.store().put_image("h1", 120, &image()).expect("put");
+        let (s, v) = post(&app, "/api/v1/oci/h1/120/update", json!({})).await;
+        assert_eq!(
+            (s, v["code"].clone()),
+            (StatusCode::CONFLICT, json!("busy_elsewhere")),
+            "{v}"
+        );
+        assert!(v["error"].as_str().expect("error").contains(why), "{v}");
+        let jobs = get(&app, "/api/v1/jobs").await;
+        assert!(jobs["jobs"].as_array().expect("jobs").is_empty(), "{jobs}");
+        assert!(app.update.calls().iter().all(|c| c.method == Method::Get));
+    }
+}
+
+#[test]
+fn a_host_the_harness_takes_over_is_not_reported_as_off() {
+    use concord_config::{Config, Secrets};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tmp");
+    let secrets = dir.path().join("secrets.toml");
+    // No "pve2/update": the harness supplies its own client instead.
+    std::fs::write(&secrets, "pve1 = \"a\"\npve2 = \"b\"\n").expect("write");
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    let example = include_str!("../../../concord.example.toml")
+        .replace(
+            "secrets_file = \"concord-secrets.toml\"",
+            &format!("secrets_file = {:?}", secrets.display().to_string()),
+        )
+        .replace(
+            "# Backup and sync traffic",
+            "[hosts.updates]\ntoken_id = \"user2@pve!token-2\"\npool = \"pool1\"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\ntemplate_storage = \"local\"\nbackup_storage = \"bk1\"\nplatform = \"linux/amd64\"\n\n# Backup and sync traffic",
+        );
+    let config = Config::parse(&example).expect("config");
+    let secrets = Secrets::load(&config).expect("secrets");
+    let mut hosts = oci::hosts(&config, &secrets);
+    let off = oci::updates_off(&config, &hosts);
+    // pve1 has no [hosts.updates], so it was never asked for.
+    assert_eq!(off.len(), 1, "{off:?}");
+    assert_eq!(off[0].0, "pve2");
+    assert!(off[0].1.contains("no update token secret"), "{}", off[0].1);
+
+    // What `--update-harness` does before the warning is logged.
+    hosts[1].updates = Ok(Updater {
+        api: update_pve(),
+        agent: None,
+        pool: "pool1".into(),
+        scratch: 9180..=9189,
+        template_storage: "local".into(),
+        backup_storage: "bk1".into(),
+        platform: Platform::linux_amd64(),
+        template_prefix: "concord-it-".into(),
+        check_pool: false,
+    });
+    assert!(oci::updates_off(&config, &hosts).is_empty());
 }
