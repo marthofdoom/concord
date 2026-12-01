@@ -13,25 +13,50 @@ agent facts. Nothing here moves a guest yet: the preflight only reads.
 - Upgrade the server's container with `deploy.sh --upgrade` and the 0.3.0
   template; re-run `concord-agent-install.sh` from this release on each host,
   checked against `SHA256SUMS`. The agent keeps its token, certificate and
-  config. An agent left on 0.2.3 still works for updates, but has no host
-  report (so no host PSI or pressure history for that host) and no bind path
-  check.
-- The state directory gains migrations 2 to 4 of `concord.db` (placement
-  rules, enrolments, leases), applied automatically and transactionally at the
-  first start; a store from a newer Concord is still refused. `samples.db`, the
-  pressure history, is a new file beside it, created when the sampler first
-  runs. 0.2.3 refuses a `concord.db` migrated by 0.3.0, so copy the state
-  directory first if you may roll back.
+  config. An agent left on 0.2.3 still serves updates, but has no host report:
+  no host PSI in the pressure history for that host, and a migration preflight
+  involving it cannot compare CPU flags (a `cpu: host` VM gets a warning and an
+  offline plan) or use its memory and NIC facts. Enrolment (`deploy.sh
+  --enroll --server`) checks the agent with `GET /v1/host/report`, so it needs
+  the 0.3.0 agent.
+- `concord.db` (the server's store: images, placement rules, enrolments,
+  leases) and `samples.db` (the pressure history) are new files in the state
+  directory. 0.2.3 had neither; 0.3.0 creates `concord.db` at schema 4 at the
+  first start, and `samples.db` when the sampler first runs. A store from a
+  newer Concord is refused.
+- Rolling back to 0.2.3 needs care, and copying the state directory does not
+  cover it. 0.2.3's server refuses a config with the new keys (`[hosts.updates]`,
+  `[hosts.migrate]`, `sampler_interval_secs`, `oci_check_interval_secs`,
+  `samples_*`). 0.2.3's agent refuses an `agent.toml` with `allow` or
+  `required_modules`, and a token hash file with more than one hash (from
+  `--add-token`, or `--rotate` with `--server`). Updates run by the 0.3.0 server
+  live in `concord.db` and `oci-journal/`, which neither a 0.2.3 server nor a
+  local `concordctl --record/--journal-dir` reads, so an update left awaiting
+  commit or needing recovery is invisible after the rollback. Finish, commit or
+  recover every server-run update first, and roll the server back from the
+  snapshot `deploy.sh --upgrade` takes of the container (`pre-upgrade-...`, which
+  holds its config and state; the upgrade only warns if the storage cannot
+  snapshot).
+- In 0.2.3 updates ran only from `concordctl --target`, with a local record file
+  and journal directory, which the 0.3.0 server does not read (`--target` still
+  works). To move a guest's updates to the server, finish, commit or recover any
+  update in flight locally, run `oci import --record`, classify the binds again,
+  and copy the `parked-*` and `protected-*` lists into the server's
+  `oci-journal/`; skipping the copy loses parked-volume cleanup and leaves the
+  last protected backup protected. docs/DEPLOY.md, "Moving from `concordctl
+  --target` to the server", has the steps.
 - The agent's token hash file may now hold several hashes, one per line, and is
   read again when it changes. Existing single-token files work as they are.
 - To bring a host under the server in one step, run `deploy.sh --enroll
   --server https://ADDR:8010` on it with a one-time code from `concordctl
   enrol code --host NAME`, the host page in the console, or `POST
-  /api/v1/enrol/codes`. A `[hosts.updates]` section by hand keeps working and
-  wins over an enrolment.
-- Migration preflight needs an optional `[hosts.migrate] token_id` and its
-  secret per host; without it the preflight's privilege checks report that no migration token
-  is configured. See docs/DEPLOY.md for the role the token needs.
+  /api/v1/enrol/codes`. Alternatively, a `[hosts.updates]` section by hand
+  (docs/DEPLOY.md; new in 0.3.0) works and wins over an enrolment.
+- Migration preflight needs a `[hosts.migrate] token_id` and its secret per
+  host. Without it the preflight still runs every other check, but always
+  reports that the guest cannot move: the `token:source` and `token:target`
+  checks fail and name the section, so `concordctl migrate check` exits
+  non-zero. See docs/DEPLOY.md for the role the token needs.
 
 ### Added
 
@@ -46,15 +71,19 @@ agent facts. Nothing here moves a guest yet: the preflight only reads.
   read-only users), `concordctl migrate check --guest HOST/VMID --target HOST
   [--json]` (non-zero exit when the guest cannot move) and a "Move..." section
   on the guest page, run on demand. It reports named checks, each with a
-  status, a reason and a fix, and a plan (live, offline or restart) for
-  storages and sizes against the target's free space, bridges, CPU and QEMU
-  versions, bind and device mounts, the token's privileges on both hosts,
-  memory headroom, locks, HA, replication, snapshots, linked clones, VMID
-  availability, and the guest's pins. It never fails as a whole: a read that
+  status, a reason and a fix, and a plan (live, offline or restart). Among
+  others, the checks cover storages and sizes against the target's free space,
+  bridges, CPU and QEMU versions and the PVE version floor (9.2, no move
+  across majors), bind and device mounts, keys only root@pam may set, cicustom
+  snippets, tags, the token's privileges on both hosts, memory headroom, locks,
+  HA, replication, snapshots, linked clones, VMID availability, and the guest's
+  pins. It never fails as a whole: a read that
   fails is a failed check with its reason. Containers with bind or device
   mount points fail until the agent re-bind path exists (not built yet).
-  The checks read from the server's inventory token and, for privileges,
-  from an optional `[hosts.migrate]` token (`token_id`; secret under
+  The checks read from the server's inventory token and, for privileges
+  (and to re-read a withheld config or cicustom, and the tags check), from a
+  per-host `[hosts.migrate]` token; without it every guest reports as unable to
+  move (`token_id`; secret under
   `"<host>/migrate"` or `CONCORD_MIGRATE_TOKEN_<HOST>`). Nothing is stored and
   nothing moves.
 - Host agent: `GET /v1/host/report` (PSI, memory, KSM, ZFS ARC, CPU model and
