@@ -503,7 +503,9 @@ creation time that comes back takes its rules back; a container that vanished
 and returned is a new guest. A host that is down says nothing about its guests.
 A QEMU guest whose config is visible and has no `meta` is a different guest
 from one stored under a creation time: PVE writes `meta` when it creates a VM
-(`API2/Qemu.pm`, `new_meta_info_string`) and no API call removes it, so its
+(`API2/Qemu.pm`, `new_meta_info_string`) and only root can delete it
+(`qm set <vmid> --delete meta`), after which Concord treats the VM as a
+different guest, like a restore of a backup made before `meta` existed, so its
 rules are orphaned and the guest is known by when it was first seen. A guest
 first seen without a creation time that later shows one is the same guest
 only if the creation time is not later than the first sight (plus 120 s for

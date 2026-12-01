@@ -738,8 +738,10 @@ impl Store {
     /// orphaned rather than inheriting a pin it never had:
     /// - its creation time differs;
     /// - the stored identity is a creation time and the config is visible
-    ///   without one (PVE sets `meta` when it creates a VM, and the API cannot
-    ///   remove it, so only a different VM lacks it);
+    ///   without one (PVE sets `meta` when it creates a VM, and root can
+    ///   delete it (`qm set <vmid> --delete meta`), and Concord then treats
+    ///   the VM as a different guest, like a restore of a backup made before
+    ///   `meta` existed, so its rules go to `pin orphans`);
     /// - the stored identity is "first seen at T" and a creation time later
     ///   than T shows up (the same guest had its `meta` from the start, so
     ///   its creation predates T; `SKEW` allows for the clocks of PVE and

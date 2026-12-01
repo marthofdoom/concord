@@ -722,6 +722,8 @@ limits: a container (or a VM that has no `meta`, such as one restored from an
 old backup) that is deleted and recreated under the same VMID within one
 inventory cycle, or while Concord is not running, is taken for the same guest
 and keeps the rules; so does a VM created with the same `meta: ctime`.
+Removing a VM's `meta` sends its rules to `concordctl pin orphans`, where they
+can be reviewed and re-applied.
 
 ## Removal
 
