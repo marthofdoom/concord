@@ -106,6 +106,23 @@ pub enum AgentCommand {
         #[arg(long)]
         size: Vec<u16>,
     },
+    /// What the host itself reports: pressure, memory, CPU, disks, NICs and
+    /// whether the required kernel modules are loaded.
+    Report {
+        #[command(flatten)]
+        agent: AgentArgs,
+    },
+    /// Whether a guest's bind mount source exists on the node, by the guest
+    /// and mount index only (the agent reads the path from the config).
+    Path {
+        #[command(flatten)]
+        agent: AgentArgs,
+        #[arg(long)]
+        vmid: u32,
+        /// The mount, as `mp0`, `mp1`, ...
+        #[arg(long, value_parser = parse_mp)]
+        mp: u16,
+    },
     /// Deletes a bind snapshot and what its restores set aside beside the
     /// bind. Without --yes it only shows the snapshot.
     DeleteSnapshot {
@@ -137,7 +154,22 @@ pub struct AgentArgs {
     pub agent_timeout_secs: u64,
 }
 
+/// `mp3` is 3. The agent takes the same strict form: no sign, no leading zero.
+fn parse_mp(s: &str) -> Result<u16, String> {
+    let n = s
+        .strip_prefix("mp")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|n| *n == "0" || !n.starts_with('0'))
+        .and_then(|n| n.parse::<u16>().ok())
+        .filter(|n| *n <= 255);
+    n.ok_or_else(|| format!("{s:?} is not a mount like mp0 (0-255)"))
+}
+
 fn host_agent(a: &AgentArgs) -> Result<Option<std::sync::Arc<dyn update::BindAgent>>, CtlError> {
+    Ok(http_agent(a)?.map(|h| std::sync::Arc::new(h) as std::sync::Arc<dyn update::BindAgent>))
+}
+
+fn http_agent(a: &AgentArgs) -> Result<Option<update::HttpAgent>, CtlError> {
     let (url, pin, token) = match (&a.agent_url, &a.agent_fingerprint, &a.agent_token_file) {
         (None, None, None) => return Ok(None),
         (Some(u), Some(f), Some(t)) => (u, f, t),
@@ -161,28 +193,150 @@ fn host_agent(a: &AgentArgs) -> Result<Option<std::sync::Arc<dyn update::BindAge
         Duration::from_secs(a.agent_timeout_secs),
     )
     .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
-    Ok(Some(std::sync::Arc::new(agent)))
+    Ok(Some(agent))
 }
 
-async fn agent_cmd(cmd: &AgentCommand) -> Result<String, CtlError> {
-    let (a, vmid) = match cmd {
-        AgentCommand::Binds { agent, vmid, .. }
-        | AgentCommand::DeleteSnapshot { agent, vmid, .. } => (agent, *vmid),
-    };
-    let agent = host_agent(a)?.ok_or_else(|| {
+fn pretty<T: serde::Serialize>(v: &T) -> Result<String, CtlError> {
+    serde_json::to_string_pretty(v)
+        .map(|j| escape_json(&j))
+        .map_err(|e| CtlError::Decode(e.to_string()))
+}
+
+fn mib(b: u64) -> String {
+    format!("{} MiB", b / (1024 * 1024))
+}
+
+fn hopt<T: std::fmt::Display>(v: &Option<T>) -> String {
+    v.as_ref().map_or("-".into(), |v| sanitize(&v.to_string()))
+}
+
+fn psi_text(p: &Option<concord_core::agent::Psi>) -> String {
+    p.as_ref().map_or("-".into(), |p| {
+        format!(
+            "some avg10 {:.2} avg60 {:.2}{}",
+            p.some.avg10,
+            p.some.avg60,
+            p.full
+                .as_ref()
+                .map_or(String::new(), |f| format!(", full avg10 {:.2}", f.avg10))
+        )
+    })
+}
+
+fn report_text(r: &concord_core::agent::HostFacts) -> String {
+    let mut l = vec![
+        format!("pressure cpu: {}", psi_text(&r.pressure.cpu)),
+        format!("pressure memory: {}", psi_text(&r.pressure.memory)),
+        format!("pressure io: {}", psi_text(&r.pressure.io)),
+        format!(
+            "memory: {} available of {}",
+            r.mem_available_bytes.map_or("-".into(), mib),
+            r.mem_total_bytes.map_or("-".into(), mib)
+        ),
+        format!("ksm pages shared: {}", hopt(&r.ksm_pages_shared)),
+        format!(
+            "zfs arc: {}",
+            r.zfs_arc.as_ref().map_or("none".into(), |z| format!(
+                "{} of max {}",
+                mib(z.size),
+                mib(z.c_max)
+            ))
+        ),
+        format!(
+            "cpu: {} ({} threads, {} flags)",
+            hopt(&r.cpu.model),
+            r.cpu.threads,
+            r.cpu.flags.len()
+        ),
+        format!("io.cost supported: {}", r.io_cost_supported),
+    ];
+    for b in &r.block_devices {
+        l.push(format!(
+            "disk {}: scheduler {}, io.cost enabled {}",
+            sanitize(&b.name),
+            hopt(&b.scheduler),
+            hopt(&b.io_cost_enabled)
+        ));
+    }
+    for n in &r.nics {
+        l.push(format!(
+            "nic {}: {} Mb/s, {}",
+            sanitize(&n.name),
+            hopt(&n.speed_mbps),
+            hopt(&n.operstate)
+        ));
+    }
+    l.push(format!(
+        "uptime: {} s",
+        hopt(&r.uptime_secs.map(|u| u as u64))
+    ));
+    l.push(format!("boot id: {}", hopt(&r.boot_id)));
+    l.push(format!(
+        "required modules: {}",
+        if r.storage_module_ok {
+            "all loaded".to_string()
+        } else {
+            format!("missing {}", sanitize(&r.missing_modules.join(", ")))
+        }
+    ));
+    sanitize_lines(&l)
+}
+
+fn path_text(vmid: u32, mp: u16, p: &concord_core::agent::PathCheck) -> String {
+    let path = sanitize(&p.path);
+    if !p.exists {
+        return format!("guest {vmid} mp{mp}: {path} does not exist on this node");
+    }
+    format!(
+        "guest {vmid} mp{mp}: {path} exists ({}, {})",
+        if p.is_dir {
+            "directory"
+        } else {
+            "not a directory"
+        },
+        p.fs_type.as_deref().map_or("unknown fs".into(), sanitize)
+    )
+}
+
+async fn agent_cmd(cmd: &AgentCommand, json: bool) -> Result<String, CtlError> {
+    let fail = |e: update::AgentCallError| CtlError::Config(sanitize(&e.to_string()));
+    let missing = || {
         CtlError::Config(
             "--agent-url, --agent-fingerprint and --agent-token-file are required".into(),
         )
-    })?;
-    let fail = |e: update::AgentCallError| CtlError::Config(sanitize(&e.to_string()));
+    };
     match cmd {
-        AgentCommand::Binds { size, .. } => {
-            let b = agent.binds(vmid, size).await.map_err(fail)?;
-            Ok(sanitize(
-                &serde_json::to_string_pretty(&b).map_err(|e| CtlError::Decode(e.to_string()))?,
-            ))
+        AgentCommand::Report { agent } => {
+            let h = http_agent(agent)?.ok_or_else(missing)?;
+            let r = h.host_report().await.map_err(fail)?;
+            if json {
+                pretty(&r)
+            } else {
+                Ok(report_text(&r))
+            }
         }
-        AgentCommand::DeleteSnapshot { id, yes, .. } => {
+        AgentCommand::Path { agent, vmid, mp } => {
+            let h = http_agent(agent)?.ok_or_else(missing)?;
+            let p = h.path_check(*vmid, *mp).await.map_err(fail)?;
+            if json {
+                pretty(&p)
+            } else {
+                Ok(path_text(*vmid, *mp, &p))
+            }
+        }
+        AgentCommand::Binds { agent, vmid, size } => {
+            let agent = host_agent(agent)?.ok_or_else(missing)?;
+            let b = agent.binds(*vmid, size).await.map_err(fail)?;
+            pretty(&b)
+        }
+        AgentCommand::DeleteSnapshot {
+            agent,
+            vmid,
+            id,
+            yes,
+        } => {
+            let agent = host_agent(agent)?.ok_or_else(missing)?;
+            let vmid = *vmid;
             let b = agent.binds(vmid, &[]).await.map_err(fail)?;
             let Some(s) = b.snapshots.iter().find(|s| &s.id == id) else {
                 return Ok(format!(
@@ -565,7 +719,7 @@ fn decode<T: for<'de> Deserialize<'de>>(v: Value) -> Result<T, CtlError> {
 pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
     let (path, query): (String, Vec<(&str, &str)>) = match &cli.command {
         Command::Agent(cmd) => {
-            let text = agent_cmd(cmd).await?;
+            let text = agent_cmd(cmd, cli.json).await?;
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
         }
         Command::Oci(cmd) => {
@@ -1610,6 +1764,69 @@ fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
 mod tests {
     use super::*;
     use concord_pve::MockPve;
+
+    #[test]
+    fn agent_report_and_path_arguments() {
+        let base = ["concordctl", "agent"];
+        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
+        let Command::Agent(AgentCommand::Path { vmid, mp, .. }) = parse(&[
+            "path",
+            "--vmid",
+            "181",
+            "--mp",
+            "mp3",
+            "--agent-url",
+            "https://x:8017",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        assert_eq!((vmid, mp), (181, 3));
+        for bad in ["mp", "3", "mp03", "mp256", "mp-1", "rootfs", "mp1x"] {
+            assert!(
+                parse(&["path", "--vmid", "181", "--mp", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse(&["path", "--vmid", "181"]).is_err());
+        assert!(parse(&["path", "--vmid", "181", "--mp", "mp0"]).is_ok());
+        let cli = parse(&["report", "--json"]).unwrap();
+        assert!(cli.json && matches!(cli.command, Command::Agent(AgentCommand::Report { .. })));
+    }
+
+    #[test]
+    fn agent_text_output() {
+        let p = concord_core::agent::PathCheck {
+            exists: true,
+            path: "/srv/a\x1b".into(),
+            is_dir: true,
+            fs_type: Some("zfs".into()),
+        };
+        assert_eq!(
+            path_text(181, 0, &p),
+            "guest 181 mp0: /srv/a? exists (directory, zfs)"
+        );
+        let gone = concord_core::agent::PathCheck {
+            exists: false,
+            is_dir: false,
+            fs_type: None,
+            ..p
+        };
+        assert!(path_text(181, 1, &gone).contains("does not exist"));
+    }
+
+    #[test]
+    fn agent_binds_json_is_valid_json() {
+        // `agent binds` once ran pretty JSON through `sanitize`, which turned
+        // every newline into `?`; it now uses `pretty`, as the other commands.
+        let v = serde_json::json!({"vmid": 181, "binds": [{"source": "/srv/a\x1b"}]});
+        let out = pretty(&v).unwrap();
+        assert!(out.contains('\n') && !out.contains('?'));
+        let back: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(back["vmid"], 181);
+    }
 
     #[test]
     fn sanitize_removes_control_characters() {

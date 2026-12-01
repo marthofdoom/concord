@@ -104,6 +104,102 @@ pub struct GuestBinds {
     pub snapshots: Vec<SnapshotInfo>,
 }
 
+/// One `some` or `full` line of a pressure file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PsiLine {
+    pub avg10: f64,
+    pub avg60: f64,
+    pub avg300: f64,
+    /// Microseconds stalled since boot.
+    pub total: u64,
+}
+
+/// One `/proc/pressure/*` file. Older kernels give cpu no `full` line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Psi {
+    pub some: PsiLine,
+    pub full: Option<PsiLine>,
+}
+
+/// A resource a pressure file is missing for (PSI off, or unreadable) is `None`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pressure {
+    pub cpu: Option<Psi>,
+    pub memory: Option<Psi>,
+    pub io: Option<Psi>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsArc {
+    pub c_max: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuFacts {
+    pub model: Option<String>,
+    /// The first processor's flags; migration needs the target to have them.
+    pub flags: Vec<String>,
+    pub threads: u32,
+}
+
+/// A physical block device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockFacts {
+    pub name: String,
+    /// The active scheduler, e.g. `none` or `mq-deadline`.
+    pub scheduler: Option<String>,
+    /// Whether `io.cost` is switched on for this device (`enable=1` in the
+    /// root cgroup's `io.cost.qos`); `None` when the file or the device's
+    /// `MAJ:MIN` cannot be read.
+    pub io_cost_enabled: Option<bool>,
+}
+
+/// A physical network interface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NicFacts {
+    pub name: String,
+    /// `None` when the link is down or the driver reports no speed.
+    pub speed_mbps: Option<u32>,
+    pub operstate: Option<String>,
+}
+
+/// `GET /v1/host/report`: what the host itself can tell, read-only. Every
+/// fact that cannot be read is `None` or empty, never an error.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostFacts {
+    pub pressure: Pressure,
+    pub mem_total_bytes: Option<u64>,
+    pub mem_available_bytes: Option<u64>,
+    pub ksm_pages_shared: Option<u64>,
+    /// `None` when the host has no ZFS.
+    pub zfs_arc: Option<ZfsArc>,
+    pub cpu: CpuFacts,
+    /// The kernel offers `io.cost` (the root cgroup has `io.cost.qos`); whether
+    /// it is enabled is per device, in `block_devices`.
+    pub io_cost_supported: bool,
+    pub block_devices: Vec<BlockFacts>,
+    pub nics: Vec<NicFacts>,
+    pub uptime_secs: Option<f64>,
+    pub boot_id: Option<String>,
+    /// Every module the agent's `required_modules` names is loaded (true
+    /// when none are configured).
+    pub storage_module_ok: bool,
+    pub missing_modules: Vec<String>,
+}
+
+/// `GET /v1/paths/{vmid}/{mpN}`: whether the guest's bind source exists here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathCheck {
+    pub exists: bool,
+    /// The source as the guest's config has it, trailing slashes dropped.
+    pub path: String,
+    pub is_dir: bool,
+    /// The filesystem it is on (`ext4`, `zfs`, ...), or `0x...` for one the
+    /// agent has no name for; `None` when the path does not exist.
+    pub fs_type: Option<String>,
+}
+
 /// The body of every error answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {

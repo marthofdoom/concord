@@ -10,7 +10,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use concord_core::agent::{ApiError, Health, SnapshotRequest};
+use concord_core::agent::{ApiError, Health, HostFacts, SnapshotRequest};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
@@ -20,12 +20,14 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
 use crate::auth::{Auth, Verdict};
+use crate::hostfacts::HostFactsSource;
 use crate::store::{AgentError, Store};
 
 #[derive(Clone)]
 pub struct App {
     pub store: Arc<Store>,
     pub auth: Arc<Auth>,
+    pub facts: Arc<HostFactsSource>,
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +145,37 @@ async fn remove(State(app): State<App>, Path((vmid, id)): Path<(u32, String)>) -
     }
 }
 
+/// `mpN` as PVE spells a mount point key: no sign, no leading zero, 0-255.
+fn parse_mp(s: &str) -> Option<u16> {
+    let n = s.strip_prefix("mp")?;
+    if n.is_empty() || n.len() > 3 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if n.len() > 1 && n.starts_with('0') {
+        return None;
+    }
+    n.parse().ok().filter(|i| *i <= 255)
+}
+
+async fn host_report(State(app): State<App>) -> Response {
+    let f = app.facts.clone();
+    match tokio::task::spawn_blocking(move || f.report()).await {
+        Ok(r) => Json::<HostFacts>(r).into_response(),
+        Err(e) => AgentError::Internal(e.to_string()).into_response(),
+    }
+}
+
+async fn path_check(State(app): State<App>, Path((vmid, mp)): Path<(u32, String)>) -> Response {
+    let Some(index) = parse_mp(&mp) else {
+        return AgentError::BadRequest("the mount is mp0 to mp255".into()).into_response();
+    };
+    let s = app.store.clone();
+    match blocking(move || s.path_check(vmid, index)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 async fn health() -> Json<Health> {
     Json(Health {
         ok: true,
@@ -156,6 +189,8 @@ pub fn router(app: App) -> Router {
         .route("/v1/binds/{vmid}/snapshot", post(snapshot))
         .route("/v1/binds/{vmid}/restore/{id}", post(restore))
         .route("/v1/binds/{vmid}/snapshot/{id}", delete(remove))
+        .route("/v1/host/report", get(host_report))
+        .route("/v1/paths/{vmid}/{mp}", get(path_check))
         .route_layer(middleware::from_fn_with_state(app.clone(), gate));
     Router::new()
         .route("/v1/health", get(health))

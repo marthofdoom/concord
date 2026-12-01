@@ -58,11 +58,10 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "/tmp", "/srv", "/mnt", "/opt",
 ];
 
-/// Checks a bind source taken from a guest config and returns it as a path.
-/// It must be absolute and already canonical (no `.`, `..`, `//`, or
-/// symlink anywhere along it) apart from trailing slashes, a directory
-/// itself, outside the system trees and unrelated to the agent's own store.
-pub fn check_bind_dir(typed: &str, store: &Path) -> Result<PathBuf, String> {
+/// The path-shape rules every bind source passes before it is touched:
+/// absolute, plain and outside the system trees. Returns the source without
+/// trailing slashes.
+pub fn vet_source(typed: &str) -> Result<&str, String> {
     // PVE keeps an mp source as typed, and `/srv/conf/` is a common way to
     // type a directory; it is the same bind as `/srv/conf`. Everything else
     // below is checked on the path without them, so `/` stays `/`.
@@ -88,6 +87,16 @@ pub fn check_bind_dir(typed: &str, store: &Path) -> Result<PathBuf, String> {
     {
         return Err(format!("{src}: a system path; the agent does not copy it"));
     }
+    Ok(src)
+}
+
+/// Checks a bind source taken from a guest config and returns it as a path.
+/// It must be absolute and already canonical (no `.`, `..`, `//`, or
+/// symlink anywhere along it) apart from trailing slashes, a directory
+/// itself, outside the system trees and unrelated to the agent's own store.
+pub fn check_bind_dir(typed: &str, store: &Path) -> Result<PathBuf, String> {
+    let src = vet_source(typed)?;
+    let p = Path::new(src);
     let meta = fs::symlink_metadata(p).map_err(|e| format!("{src}: {e}"))?;
     if meta.file_type().is_symlink() {
         return Err(format!("{src}: a symlink"));
@@ -108,6 +117,46 @@ pub fn check_bind_dir(typed: &str, store: &Path) -> Result<PathBuf, String> {
         return Err(format!("{src}: overlaps the agent's store"));
     }
     Ok(canon)
+}
+
+/// A filesystem's name from its `statfs` magic, as `stat -f` prints it for
+/// the ones a bind source is likely on; anything else as `0x` and the magic.
+fn fs_name(magic: i64) -> String {
+    match magic as u32 {
+        0xEF53 => "ext4",
+        0x5846_5342 => "xfs",
+        0x9123_683E => "btrfs",
+        0x2FC1_2FC1 => "zfs",
+        0xCA45_1A4E => "bcachefs",
+        0x6969 => "nfs",
+        0x0102_1994 => "tmpfs",
+        0x794c_7630 => "overlayfs",
+        0x6573_5546 => "fuse",
+        0xFF53_4D42 => "cifs",
+        0xFE53_4D42 => "smb2",
+        0xF2F5_2010 => "f2fs",
+        0x5346_544E => "ntfs",
+        0x00C3_6400 => "ceph",
+        m => return format!("{m:#x}"),
+    }
+    .to_string()
+}
+
+/// The filesystem `p` is on. `ext4` covers ext2 and ext3 too: the kernel
+/// reports one magic for all three.
+pub fn fs_type(p: &Path) -> Result<String, String> {
+    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
+        .map_err(|_| format!("{}: not a usable path", p.display()))?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a NUL-terminated path and `st` a valid statfs buffer.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(format!(
+            "{}: {}",
+            p.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(fs_name(st.f_type as i64))
 }
 
 /// One entry of a tree, everything a faithful copy must reproduce.

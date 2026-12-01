@@ -98,7 +98,14 @@ because host paths cannot be read through the API. Its shape:
   and that address is refused for the rest of the minute.
 - A versioned, minimal API: `GET /v1/health` (the only route without the token),
   `GET /v1/binds/{vmid}`, `POST /v1/binds/{vmid}/snapshot`,
-  `POST /v1/binds/{vmid}/restore/{id}`, `DELETE /v1/binds/{vmid}/snapshot/{id}`.
+  `POST /v1/binds/{vmid}/restore/{id}`, `DELETE /v1/binds/{vmid}/snapshot/{id}`, and two read-only routes:
+  `GET /v1/host/report` (pressure, memory, CPU flags, block and network
+  devices, `io.cost` support and per-device state, and whether every module in
+  the agent's `required_modules` config key, default empty, is loaded) and
+  `GET /v1/paths/{vmid}/{mpN}` (whether that bind's source exists on this host,
+  and on what filesystem; a symlinked source, or a missing one under a
+  symlinked parent, is a 422). The path route takes the guest and the index
+  only, never a path: the config stays the source.
 - **It never takes a path from the caller.** The caller names binds by `mpN`
   index and the source it expects; the agent reads `/etc/pve/lxc/{vmid}.conf`
   itself (current section only), and refuses a mismatch, a volume or device

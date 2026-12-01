@@ -444,6 +444,7 @@ async fn the_api_wants_the_token() {
     let app = router(App {
         store: Arc::new(store_with(&host, t.path())),
         auth: Arc::new(Auth::new(hash_token("tok"))),
+        facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
     });
     let call = |uri: &str, auth: Option<&str>| {
         let mut r = Request::get(uri);
@@ -1535,6 +1536,7 @@ async fn the_api_reports_a_casefold_tree_as_refused() {
     let app = router(App {
         store: Arc::new(s),
         auth: Arc::new(Auth::new(hash_token("tok"))),
+        facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
     });
     let call = |r: axum::http::request::Builder, body: Body| {
         let mut r = r.header("authorization", "Bearer tok").body(body).unwrap();
@@ -1841,5 +1843,102 @@ fn a_bind_at_the_default_is_judged_by_the_filesystems_value() {
         );
         assert_eq!(fs::read_to_string(bind.join("a.conf")).unwrap(), "changed");
         restore_with(fs_value).unwrap();
+    }
+}
+
+#[test]
+fn path_check_reports_the_configs_own_source() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, bind, _, _) = one_bind(&base);
+    let gone = base.join("binds/gone");
+    let link = base.join("binds/link");
+    std::os::unix::fs::symlink(&bind, &link).unwrap();
+    let dangling = base.join("binds/dangling");
+    std::os::unix::fs::symlink(base.join("binds/nowhere"), &dangling).unwrap();
+    fs::write(base.join("binds/file"), "x").unwrap();
+    host.set(
+        182,
+        &format!(
+            "mp0: {}/,mp=/a\nmp1: {},mp=/b\nmp2: {},mp=/c\nmp3: {}/file,mp=/d\n\
+             mp4: /etc,mp=/e\nmp5: local:100/vm-1.raw,mp=/f\n\
+             mp6: {}/new,mp=/g\nmp7: {}/new,mp=/h\n",
+            bind.display(),
+            gone.display(),
+            link.display(),
+            base.join("binds").display(),
+            link.display(),
+            dangling.display()
+        ),
+        "stopped",
+    );
+    let s = store_with(&host, &base.join("store"));
+    let ok = s.path_check(182, 0).unwrap();
+    assert!(ok.exists && ok.is_dir);
+    // Trailing slash dropped, as the caller compares it.
+    assert_eq!(ok.path, bind.display().to_string());
+    assert!(ok.fs_type.is_some());
+    let missing = s.path_check(182, 1).unwrap();
+    assert!(!missing.exists && !missing.is_dir && missing.fs_type.is_none());
+    assert!(matches!(s.path_check(182, 2), Err(AgentError::Refused(_))));
+    let file = s.path_check(182, 3).unwrap();
+    assert!(file.exists && !file.is_dir);
+    assert!(matches!(s.path_check(182, 4), Err(AgentError::Refused(_))));
+    // A missing leaf under a symlinked parent is refused like a symlinked source.
+    assert!(matches!(s.path_check(182, 6), Err(AgentError::Refused(_))));
+    // ...and so is one under a dangling symlink, not an internal error.
+    assert!(matches!(s.path_check(182, 7), Err(AgentError::Refused(_))));
+    // A volume mount is not a bind, so it has no host path to check.
+    assert!(matches!(s.path_check(182, 5), Err(AgentError::NotFound(_))));
+    assert!(matches!(s.path_check(182, 9), Err(AgentError::NotFound(_))));
+    assert!(matches!(s.path_check(999, 0), Err(AgentError::NotFound(_))));
+    assert!(matches!(s.path_check(5, 0), Err(AgentError::BadRequest(_))));
+}
+
+#[tokio::test]
+async fn the_new_routes_are_gated_and_strict() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (host, _, _, _) = one_bind(&base);
+    let app = router(App {
+        store: Arc::new(store_with(&host, &base.join("store"))),
+        auth: Arc::new(Auth::new(hash_token("tok"))),
+        facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+    });
+    let call = |uri: &str, auth: Option<&str>| {
+        let mut r = Request::get(uri);
+        if let Some(a) = auth {
+            r = r.header("authorization", a);
+        }
+        let mut r = r.body(Body::empty()).unwrap();
+        test_peer(&mut r, "192.0.2.9");
+        app.clone().oneshot(r)
+    };
+    for uri in ["/v1/host/report", "/v1/paths/181/mp0"] {
+        assert_eq!(
+            call(uri, None).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri}"
+        );
+    }
+    let r = call("/v1/host/report", Some("Bearer tok")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: concord_core::agent::HostFacts =
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap())
+            .unwrap();
+    assert!(v.storage_module_ok);
+    for (uri, want) in [
+        ("/v1/paths/181/mp0", StatusCode::OK),
+        ("/v1/paths/181/mp7", StatusCode::NOT_FOUND),
+        ("/v1/paths/999/mp0", StatusCode::NOT_FOUND),
+        ("/v1/paths/181/mp00", StatusCode::BAD_REQUEST),
+        ("/v1/paths/181/mp256", StatusCode::BAD_REQUEST),
+        ("/v1/paths/181/mp-1", StatusCode::BAD_REQUEST),
+        ("/v1/paths/181/rootfs", StatusCode::BAD_REQUEST),
+        ("/v1/paths/181/%2Fetc", StatusCode::BAD_REQUEST),
+        ("/v1/paths/50/mp0", StatusCode::BAD_REQUEST),
+    ] {
+        let r = call(uri, Some("Bearer tok")).await.unwrap();
+        assert_eq!(r.status(), want, "{uri}");
     }
 }

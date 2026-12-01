@@ -13,7 +13,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_core::agent::{
-    bind_source, valid_snapshot_id, BindInfo, GuestBinds, MountCopy, SnapshotInfo, SnapshotRequest,
+    bind_source, valid_snapshot_id, BindInfo, GuestBinds, MountCopy, PathCheck, SnapshotInfo,
+    SnapshotRequest,
 };
 
 use crate::fsops::{self, Manifest};
@@ -449,6 +450,73 @@ impl Store {
             store_free: fsops::free_bytes(&self.root).map_err(|e| Internal(e.to_string()))?,
             margin: self.margin,
             snapshots: self.snapshots(vmid)?,
+        })
+    }
+
+    /// Whether the guest's bind `mpN` has its source on this host. The
+    /// caller names the guest and the index only; the path is the config's.
+    pub fn path_check(&self, vmid: u32, index: u16) -> Result<PathCheck, AgentError> {
+        valid_vmid(vmid)?;
+        let b = self
+            .guest_binds(vmid)?
+            .into_iter()
+            .find(|b| b.index == index)
+            .ok_or_else(|| NotFound(format!("guest {vmid} has no bind mount mp{index}")))?;
+        let src = fsops::vet_source(&b.source).map_err(Refused)?;
+        let p = Path::new(src);
+        let meta = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                // symlink_metadata follows the parents, so a missing leaf under
+                // a symlinked directory must be refused here too; otherwise the
+                // answer flips to 422 the moment the leaf is created.
+                if let Some(anc) = p
+                    .ancestors()
+                    .skip(1)
+                    .find(|a| fs::symlink_metadata(a).is_ok())
+                {
+                    // A dangling symlink cannot be canonicalized (that would be
+                    // a 500), and it is a symlink all the same.
+                    if fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return Err(Refused(format!(
+                            "{src}: reached through a symlink ({})",
+                            anc.display()
+                        )));
+                    }
+                    let canon =
+                        fs::canonicalize(anc).map_err(|e| Internal(format!("{src}: {e}")))?;
+                    if canon.as_os_str() != anc.as_os_str() {
+                        return Err(Refused(format!(
+                            "{src}: reached through a symlink ({} resolves to {})",
+                            anc.display(),
+                            canon.display()
+                        )));
+                    }
+                }
+                return Ok(PathCheck {
+                    exists: false,
+                    path: src.to_string(),
+                    is_dir: false,
+                    fs_type: None,
+                });
+            }
+            Err(e) => return Err(Internal(format!("{src}: {e}"))),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(Refused(format!("{src}: a symlink")));
+        }
+        let canon = fs::canonicalize(p).map_err(|e| Internal(format!("{src}: {e}")))?;
+        if canon.as_os_str() != p.as_os_str() {
+            return Err(Refused(format!(
+                "{src}: reached through a symlink (it resolves to {})",
+                canon.display()
+            )));
+        }
+        Ok(PathCheck {
+            exists: true,
+            path: src.to_string(),
+            is_dir: meta.is_dir(),
+            fs_type: fsops::fs_type(p).ok(),
         })
     }
 
