@@ -23,11 +23,15 @@
 //! 5. **IPv6**, deprioritised as in the original (the transfer paths speak IPv4).
 //!
 //! Loopback, link-local, unspecified and multicast addresses, and any address
-//! that is one of this host's own interface addresses, are ranked (last) but
+//! that is one of this host's own interface addresses (IPv4 or IPv6, when the
+//! caller lists it in `local`), are ranked (last) but
 //! never chosen: they cannot reach a different host, so [`best_address`] skips
 //! them rather than return one the way the original would. The own-address
 //! rule matters for the common NAT-bridge recipe, where two standalone hosts
 //! both carry the same private address on an isolated bridge.
+//!
+//! Only IPv4 interfaces take part in the same-subnet ranking; an IPv6 entry in
+//! `local` serves the own-address check alone.
 //!
 //! One limit remains: two hosts with the same isolated *subnet* (not the same
 //! address) look like one shared subnet. Telling those apart needs more than
@@ -46,9 +50,10 @@ use std::net::{IpAddr, Ipv4Addr};
 pub struct LocalNet {
     /// The interface name, for the reason string (`vmbr0`).
     pub iface: String,
-    /// The interface's own address.
-    pub addr: Ipv4Addr,
-    /// Prefix length of the subnet it is on.
+    /// The interface's own address. An IPv6 one counts only for the
+    /// own-address check, never as a shared subnet.
+    pub addr: IpAddr,
+    /// Prefix length of the subnet it is on (IPv4 only).
     pub prefix: u8,
     /// Negotiated link speed in Mb/s, when known (a bridge or a virtual NIC
     /// often reports none).
@@ -59,20 +64,24 @@ impl LocalNet {
     fn mask(&self) -> Option<u32> {
         // /0 would claim every address is "on the same subnet"; an interface
         // is never really on it, so it counts for nothing.
-        match self.prefix {
-            1..=32 => Some(u32::MAX << (32 - u32::from(self.prefix))),
+        match (self.addr, self.prefix) {
+            (IpAddr::V4(_), 1..=32) => Some(u32::MAX << (32 - u32::from(self.prefix))),
             _ => None,
         }
     }
 
     fn contains(&self, ip: Ipv4Addr) -> bool {
-        self.mask()
-            .is_some_and(|m| u32::from(ip) & m == u32::from(self.addr) & m)
+        match (self.addr, self.mask()) {
+            (IpAddr::V4(a), Some(m)) => u32::from(ip) & m == u32::from(a) & m,
+            _ => false,
+        }
     }
 
     fn network(&self) -> Option<Ipv4Addr> {
-        self.mask()
-            .map(|m| Ipv4Addr::from(u32::from(self.addr) & m))
+        match (self.addr, self.mask()) {
+            (IpAddr::V4(a), Some(m)) => Some(Ipv4Addr::from(u32::from(a) & m)),
+            _ => None,
+        }
     }
 }
 
@@ -165,6 +174,10 @@ pub fn classify(addr: IpAddr, local: &[LocalNet]) -> RankedAddress {
                 AddressClass::Unusable
             } else if v6.segments()[0] & 0xFFC0 == 0xFE80 {
                 AddressClass::LinkLocal
+            } else if local.iter().any(|n| n.addr == addr) {
+                // The same own-address rule as for IPv4 below (a shared ULA
+                // on a NAT or container bridge).
+                AddressClass::Own
             } else {
                 AddressClass::Ipv6
             };
@@ -192,7 +205,7 @@ pub fn classify(addr: IpAddr, local: &[LocalNet]) -> RankedAddress {
     }
     // A peer that carries the same address as one of ours (a shared NAT
     // bridge, docker0) would send the migration back to this host.
-    if local.iter().any(|n| n.addr == ip) {
+    if local.iter().any(|n| n.addr == addr) {
         return plain(AddressClass::Own);
     }
     // The fastest link on the subnet; unknown speed loses to any known one,
@@ -291,9 +304,6 @@ mod tests {
     }
 
     fn net(iface: &str, addr: IpAddr, prefix: u8, speed: Option<u32>) -> LocalNet {
-        let IpAddr::V4(addr) = addr else {
-            panic!("a local interface is IPv4 here")
-        };
         LocalNet {
             iface: iface.into(),
             addr,
@@ -481,6 +491,19 @@ mod tests {
         assert_eq!(best_address(&[nat], &local), None);
         assert_eq!(classify(nat, &local).class, AddressClass::Own);
         assert!(!AddressClass::Own.is_routable());
+    }
+
+    #[test]
+    fn a_shared_ipv6_address_is_never_the_peer() {
+        // Both hosts carry the same ULA (a NAT or container bridge).
+        let mut local = lan();
+        local.push(net("br6", ula(), 64, None));
+        assert_eq!(classify(ula(), &local).class, AddressClass::Own);
+        assert_eq!(best_address(&[ula()], &local), None);
+        // An IPv6 interface never claims a shared subnet.
+        let other = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2));
+        assert_eq!(classify(other, &local).class, AddressClass::Ipv6);
+        assert_eq!(best_address(&[ula(), other], &local).unwrap().0, other);
     }
 
     #[test]

@@ -142,7 +142,10 @@ Captured (PVE 9.2.11, 9.2.21, 9.2.28):
 - **A fresh node has empty `/pools`, `/nodes/{n}/qemu` and `/lxc`** (`[]`), which is a shape
   too. The 9.2.28 set once was exactly that; since the recapture with scratch guests it has
   none of the three empty. Only the 9.2.11 `pools.json` is still `[]`; the empty guest list
-  is pinned by a hand-written test (`an_empty_guest_list_is_a_valid_answer`), not a capture.
+  is pinned by the inventory poller's tests, which decode an empty list through the typed
+  path (`crates/concord-inventory/src/tests.rs`: `simple()` answers an empty LXC list at
+  line 65, `lxc_failure_fails_the_host_and_keeps_containers` an empty QEMU list at line 186),
+  not by a capture.
 
 ## Migration reads (`src/reads.rs`)
 
@@ -152,7 +155,8 @@ checked against pve-manager 9.2's `apidoc.js` and against 9.2.28 responses.
 
 - **Node status is decoded leniently:** only `memory`, `cpu` and `pveversion` are required
   (what planning uses); `boot-info`, `current-kernel`, `cpuinfo`, `rootfs`, `loadavg` are
-  `Option`. Several schema-required fields are `Option` on purpose (`memory.available`, `ha`).
+  `Option` and decoded leniently: absent, null or reshaped (a field of the wrong type or
+  missing inside) gives `None`, never a failed read. Several schema-required fields are `Option` on purpose (`memory.available`, `ha`).
 - **Observed, not in the schema:** a node's `uptime`, `swap`, `ksm`; QEMU and LXC
   `ha.managed`; LXC `pressurecpufull`. All are `Option`.
 - **PSI wire shapes differ:** QEMU sends pressure as numbers, LXC as strings

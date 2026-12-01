@@ -60,26 +60,46 @@ fn flex_f64_req<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
 
 // ---- node status ----
 
+/// Decodes `T` if the value has that shape, else `None`: for informational
+/// fields whose absence or reshaping must not fail the read.
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 /// `GET /nodes/{node}/status`, decoded leniently. Migration planning needs
 /// only `memory`, `cpu` and `pveversion`, so those are required; every
-/// informational sub-object is `Option`, so one that a PVE release lacks or
-/// reshapes (`current-kernel` is missing on older releases) cannot fail the
-/// whole read and with it the preflight of that host. `uptime`, `swap` and
+/// informational sub-object (`boot-info`, `cpuinfo`, `current-kernel`,
+/// `loadavg`, `rootfs`) is `Option` and decoded leniently, so one
+/// that a PVE release lacks (`current-kernel` is missing on older releases),
+/// sets to null or reshapes (a missing inner field, another type) becomes
+/// `None` and cannot fail the whole read and with it the preflight of that
+/// host. `uptime`, `swap` and `ksm` are also `Option`, but a present value of
+/// the wrong shape in those still fails the read. `uptime`, `swap` and
 /// `ksm` are not in the schema but captured responses have them; `Option`
 /// here also covers schema-required fields that the types treat leniently.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct NodeStatusInfo {
     #[serde(rename = "boot-info")]
+    #[serde(default, deserialize_with = "lenient")]
     pub boot_info: Option<BootInfo>,
     #[serde(deserialize_with = "flex_f64_req")]
     pub cpu: f64,
+    #[serde(default, deserialize_with = "lenient")]
     pub cpuinfo: Option<CpuInfo>,
     #[serde(rename = "current-kernel")]
+    #[serde(default, deserialize_with = "lenient")]
     pub current_kernel: Option<KernelInfo>,
     /// Load averages, as PVE's strings (`"0.00"`).
+    #[serde(default, deserialize_with = "lenient")]
     pub loadavg: Option<Vec<String>>,
     pub memory: MemoryUsage,
     pub pveversion: String,
+    #[serde(default, deserialize_with = "lenient")]
     pub rootfs: Option<DiskUsage>,
     pub uptime: Option<u64>,
     pub swap: Option<MemoryUsage>,

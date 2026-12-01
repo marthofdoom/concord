@@ -119,9 +119,10 @@ pub trait PveApi: Send + Sync {
     /// `GET /nodes/{node}/network?type=any_bridge`: the bridges a guest NIC
     /// can attach to, SDN vnets included.
     ///
-    /// PVE filters the list by the caller's privileges: a bridge or vnet the
-    /// caller lacks `SDN.Audit` or `SDN.Use` on (the bridge's
-    /// path under the SDN zones, for local bridges) is dropped, and only `root@pam` is exempt. An empty
+    /// PVE filters the list by the caller's privileges: a bridge or vnet is
+    /// kept if the caller holds `SDN.Audit` **or** `SDN.Use` on it (the
+    /// bridge's path under the SDN zones, for local bridges), and dropped only
+    /// when both are missing; `root@pam` is exempt. An empty
     /// list can therefore mean a missing privilege, not that the node has no
     /// bridge. Preflight must treat `[]` as "unknown, check the token's
     /// privileges" and never as the fact "no bridge".
@@ -157,7 +158,7 @@ pub trait PveApi: Send + Sync {
     /// PVE makes up a line when it has nothing to show, and answers HTTP 200:
     /// `no content` for an empty log, and `unable to open file - ...` when the
     /// log cannot be opened (it does not check that the task exists). Both
-    /// come back as line 1. Run a page through [`real_log_lines`] before
+    /// come back as line 1. Run a page through [`real_log_lines`](crate::real_log_lines) before
     /// reading it as task output, progress or a failure reason.
     async fn task_log(
         &self,

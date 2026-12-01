@@ -822,7 +822,8 @@ mod tests {
         ];
         normalise(&mut es);
         let log = es[1].result.as_ref().unwrap()[0]["t"].as_str().unwrap();
-        // Fresh ids in order of first sight; the guest list agrees on the first.
+        // Fresh ids in ascending numeric order (Seen.ids is a BTreeSet), not the
+        // order they arrive in; the guest list agrees on the first.
         assert!(log.contains("vzdump 9101 9102 9103 --mode"), "{log}");
         assert_eq!(es[0].result.as_ref().unwrap()[0]["vmid"], 9101);
         for real in ["4242", "4343", "4444"] {

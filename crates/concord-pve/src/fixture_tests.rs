@@ -635,6 +635,17 @@ async fn node_status_needs_only_memory_cpu_and_version() {
     let st = m.node_status("node1").await.unwrap();
     assert!(st.boot_info.is_none() && st.current_kernel.is_none() && st.cpuinfo.is_none());
     assert!(st.rootfs.is_none() && st.loadavg.is_none());
+    // A reshaped informational sub-object is None, not a failed read.
+    let m = MockPve::new().on(
+        Method::Get,
+        "/nodes/node1/status",
+        json!({"cpu": 0.5, "memory": {"free": 1, "total": 4, "used": 3},
+               "pveversion": "x",
+               "cpuinfo": {"cores": 4, "cpus": 8, "model": "m"},
+               "loadavg": [0.1, 0.2, 0.3]}),
+    );
+    let st = m.node_status("node1").await.unwrap();
+    assert!(st.cpuinfo.is_none() && st.loadavg.is_none());
     // The planning fields stay required.
     let m = MockPve::new().on(
         Method::Get,
@@ -645,22 +656,6 @@ async fn node_status_needs_only_memory_cpu_and_version() {
         m.node_status("node1").await,
         Err(PveError::Decode(_))
     ));
-}
-
-#[tokio::test]
-async fn an_empty_guest_list_is_a_valid_answer() {
-    // Hand-written, not captured: a fresh node lists no guests (`[]`). No
-    // committed capture has this shape any more, so it is pinned here.
-    let m = MockPve::new()
-        .on(Method::Get, "/nodes/node1/qemu", json!([]))
-        .on(Method::Get, "/nodes/node1/lxc", json!([]));
-    for kind in ["qemu", "lxc"] {
-        let v = m
-            .request(Method::Get, &format!("/nodes/node1/{kind}"), &[])
-            .await
-            .unwrap();
-        assert_eq!(v, json!([]));
-    }
 }
 
 #[test]
