@@ -1515,6 +1515,57 @@ async fn a_lease_of_a_reporting_hosts_same_numbered_guest_is_not_bridged_for_a_d
     migration_refused(&app, 120);
 }
 
+/// The good snapshot with every host not named in `up` down (no node, no guests).
+async fn only_up(up: &[&str]) -> concord_inventory::EstateSnapshot {
+    let mut s = good_snapshot().await;
+    for h in &mut s.hosts {
+        if !up.contains(&h.name.as_str()) {
+            h.node = None;
+            h.guests.clear();
+        }
+    }
+    s
+}
+
+#[tokio::test]
+async fn a_bridge_ends_for_a_host_that_comes_back_while_the_journals_host_stays_down() {
+    let env = Env::new();
+    // h1 and h2 are both down at restart, so either could own the journal and
+    // both previous-run rows are bridged.
+    write_journal(&env, "node1", 120, "swap-requested");
+    seed_lease(&env, 120, "old1");
+    seed_lease_on(&env, "h2", 120, "old2");
+    let app = env.start_blind(FakeRegistry::new(true)).await;
+    assert!(!app.oci.reconcile_leases(&only_up(&[]).await));
+    let l = get(&app, "/api/v1/leases").await;
+    assert_eq!(l["leases"].as_array().expect("l").len(), 2, "{l}");
+    // h2 reports (and is not the journal's node); h1 is still down. The h2 row
+    // already left the row list, so only the bridge's retain can end it.
+    assert!(!app.oci.reconcile_leases(&only_up(&["h2"]).await));
+    app.oci
+        .leases()
+        .acquire(
+            "h2",
+            120,
+            leases::Purpose::Migration,
+            "m1",
+            leases::DEFAULT_TTL,
+        )
+        .expect("h2/120 is free");
+    let l = get(&app, "/api/v1/leases").await;
+    let a = l["leases"]
+        .as_array()
+        .expect("l")
+        .iter()
+        .find(|a| a["host"] == json!("h1"))
+        .expect("h1/120 still held");
+    assert_eq!(
+        (a["job"].clone(), a["live"].clone()),
+        (json!("old1"), json!(true)),
+        "{l}"
+    );
+}
+
 #[tokio::test]
 async fn a_store_error_on_a_takeover_does_not_release_the_row_in_the_same_pass() {
     let env = Env::new();
