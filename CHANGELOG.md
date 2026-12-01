@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 (2026-11-30)
+
+Host agent fix for binds on bcachefs, so an update stuck at `rollback-failed`
+can be recovered.
+
+### Upgrading from 0.2.2
+
+Re-run `concord-agent-install.sh` from the 0.2.3 release, checked against
+`SHA256SUMS`, to upgrade the host agent. It keeps the token, certificate and
+config, and restarts the agent on the new binary.
 
 ### Fixed
 
