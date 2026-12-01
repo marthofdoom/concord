@@ -14,6 +14,7 @@ mod config_filter;
 mod poller;
 mod types;
 
+pub use config_filter::{filter as filter_config, lxc_keys as config_lxc_keys};
 pub use poller::{InventoryConfig, InventoryHandle, Poller};
 pub use types::{Conflict, EstateSnapshot, Guest, Host, HostStatus, HostSummary};
 

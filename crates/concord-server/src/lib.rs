@@ -10,6 +10,7 @@
 pub mod auth;
 pub mod cli;
 mod host_guard;
+pub mod migrate;
 pub mod oci;
 pub mod placement;
 pub mod pressure;
@@ -47,7 +48,8 @@ const MAX_BODY: usize = 64 * 1024;
 /// From the end of the headers to the start of the response, the body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// An update's dry run, which may size the guest's configuration binds on the
-/// host. Within the listener's connection lifetime.
+/// host, or a migration preflight, which makes a few dozen reads of two hosts.
+/// Within the listener's connection lifetime.
 pub const PLAN_REQUEST_TIMEOUT: Duration = Duration::from_secs(290);
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
@@ -106,7 +108,9 @@ async fn no_route() -> Response {
 
 async fn time_limit(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let limit = if path.starts_with("/api/v1/oci/") && path.ends_with("/plan") {
+    let limit = if (path.starts_with("/api/v1/oci/") && path.ends_with("/plan"))
+        || path.ends_with("/migrate/preflight")
+    {
         PLAN_REQUEST_TIMEOUT
     } else {
         REQUEST_TIMEOUT

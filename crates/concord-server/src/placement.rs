@@ -226,7 +226,11 @@ struct View {
 /// guests from the same start, so the same VMID on two hosts is two guests.
 /// The rules follow a guest that moves (`Store::move_placement`), so the host
 /// a member's rule is filed under is where it runs.
-fn occupancy(store: &Store, me: (&str, u32), groups: &[String]) -> Result<Occupancy, StoreError> {
+pub(crate) fn occupancy(
+    store: &Store,
+    me: (&str, u32),
+    groups: &[String],
+) -> Result<Occupancy, StoreError> {
     let mut occ = Occupancy::new();
     if groups.is_empty() {
         return Ok(occ);

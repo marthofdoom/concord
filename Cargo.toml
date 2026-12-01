@@ -12,6 +12,7 @@ members = [
     "crates/concord-harness",
     "crates/concord-store",
     "crates/concord-placement",
+    "crates/concord-migrate",
     "testbed/nestview",
 ]
 

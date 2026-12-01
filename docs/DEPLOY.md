@@ -895,6 +895,76 @@ and keeps the rules; so does a VM created with the same `meta: ctime`.
 Removing a VM's `meta` sends its rules to `concordctl pin orphans`, where they
 can be reviewed and re-applied.
 
+## Checking whether a guest can move
+
+`concordctl migrate check --guest HOST/VMID --target HOST2 [--json]` (and the
+**Move…** section of the guest page, and
+`GET /api/v1/guests/HOST/VMID/migrate/preflight?target=HOST2`) says whether
+Proxmox's remote migration could move a guest from one standalone host to
+another, how it would run, and, for each thing that stops it, why and what
+fixes it. It only reads: nothing on either host changes and nothing is stored.
+Admins and read-only users may both run it. The command exits non-zero when
+the move cannot run.
+
+It checks, for every volume (including `unusedN`, `efidisk0`, `tpmstate0` and
+cloud-init) a target storage with the right content type and 10% more free
+space than the volumes' provisioned size (thin pools count what a disk may
+grow to, not what it uses); that a disk on shared storage lands on a local
+storage of the target (Proxmox copies those too); that every bridge exists on
+the target and whether its VLAN, MTU and firewall setting differ; `cpu: host`
+against the target's CPU (a difference means an offline move); the target's
+QEMU against the machine version the VM runs; bind mounts and local hardware;
+free memory on the target (a headroom test only: the full capacity model
+belongs to balancing); the PVE version floor (9.2) and refusal across major
+versions; the migration tokens' privileges; the guest's lock, HA, replication,
+snapshots and VMID on the target; and your pins. A running container can only
+move in restart mode, since Proxmox has no live container migration. The plan
+shows the storage and bridge maps as Proxmox's parameters, the address the
+stream would use, and the mode.
+
+Two limits to know. A bind mount marked `shared=1` is trusted by Proxmox to
+exist on the target; Concord can only confirm it through the target's host
+agent, which looks a mount up in the config of a guest *it* hosts, so for a
+guest not yet there it reports "could not be confirmed" as a warning. And
+`SDN.Use` on the target's SDN vnets is reported as a warning only, because
+Proxmox's remote migration does not check it on the target.
+
+### The migration token
+
+Moving a guest, and checking that it can be moved, use a token of its own on
+each host, apart from the read-only inventory token because it holds write
+privileges. **Concord does not create it**; host setup for it will follow the
+`--enroll` pattern in a later release. Until then create it by hand, on each
+host that may be a source or a target, with a role holding:
+
+| Privilege | ACL path | Used for (Proxmox's own code) |
+|---|---|---|
+| `VM.Migrate` | `/vms/{vmid}` | the source: starting `remote_migrate` |
+| `VM.Allocate` | `/vms/{vmid}` | the target: creating the guest (`mtunnel`) |
+| `Sys.Incoming` | `/` | the target: accepting an incoming migration (`mtunnel`) |
+| `Datastore.AllocateSpace` | `/storage/{id}` | the target: each storage disks land on |
+| `SDN.Use` | `/sdn/zones/{zone}/{vnet}` | not checked by the migration on the target; for SDN vnets only, reported as a warning |
+
+Add the token to the
+configuration and its secret to the secrets file:
+
+```toml
+[[hosts]]
+name = "pve1"
+# ...
+[hosts.migrate]
+token_id = "user3@pve!token-3"
+```
+
+```toml
+# secrets file
+"pve1/migrate" = "the token's secret"       # or CONCORD_MIGRATE_TOKEN_PVE1
+```
+
+A host without it is still checked; its token check fails and names this
+section. The target's host agent (for `shared=1` binds and CPU flags) is the
+one `[hosts.updates]` configures; a host without one is checked without it.
+
 ## Removal
 
     pct stop 9100 && pct destroy 9100 --purge

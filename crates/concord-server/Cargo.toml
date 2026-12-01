@@ -21,6 +21,7 @@ concord-config = { path = "../concord-config" }
 concord-core = { path = "../concord-core" }
 concord-harness = { path = "../concord-harness" }
 concord-inventory = { path = "../concord-inventory" }
+concord-migrate = { path = "../concord-migrate" }
 concord-oci = { path = "../concord-oci" }
 concord-placement = { path = "../concord-placement" }
 concord-pve = { path = "../concord-pve" }
@@ -44,6 +45,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = "0.8"
+url = "2"
 tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

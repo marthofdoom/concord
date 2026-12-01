@@ -21,6 +21,7 @@ use serde_json::Value;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
+mod migrate;
 mod pin;
 mod pressure;
 mod server;
@@ -104,6 +105,9 @@ pub enum Command {
     /// How loaded a host or guest has been, and how far a host is committed.
     #[command(subcommand)]
     Pressure(PressureCommand),
+    /// Moving a guest to another host: whether it can, and how.
+    #[command(subcommand)]
+    Migrate(migrate::MigrateCommand),
     /// Hosts enrolled for updates from the host itself, through the server:
     /// `deploy.sh --enroll --server` with a one-time code made here.
     #[command(subcommand)]
@@ -815,6 +819,19 @@ pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
         Command::Agent(cmd) => {
             let text = agent_cmd(cmd, cli.json).await?;
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
+        }
+        Command::Migrate(cmd) => {
+            let (text, ok) = migrate::migrate(cli, cmd).await?;
+            writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()))?;
+            // The report is the output; the exit status is the answer.
+            return if ok {
+                Ok(())
+            } else {
+                Err(CtlError::Refused(
+                    "migrate check".into(),
+                    "the move cannot run: see the failed checks above".into(),
+                ))
+            };
         }
         Command::Pin(cmd) => {
             let text = pin::pin(cli, cmd).await?;
@@ -1819,6 +1836,7 @@ fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
         | Command::Agent(_)
         | Command::Pin(_)
         | Command::Pressure(_)
+        | Command::Migrate(_)
         | Command::Enrol(_) => return Err(CtlError::Decode("no response".into())),
         Command::Version => body
             .get("version")

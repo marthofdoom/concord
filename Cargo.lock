@@ -350,6 +350,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-migrate"
+version = "0.2.3"
+dependencies = [
+ "async-trait",
+ "concord-core",
+ "concord-inventory",
+ "concord-placement",
+ "concord-pve",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "concord-oci"
 version = "0.2.3"
 dependencies = [
@@ -415,6 +429,7 @@ dependencies = [
  "concord-core",
  "concord-harness",
  "concord-inventory",
+ "concord-migrate",
  "concord-oci",
  "concord-placement",
  "concord-pve",
@@ -439,6 +454,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zeroize",
 ]
 

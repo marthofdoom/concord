@@ -1,0 +1,743 @@
+//! The checks that are a pure function of what was read: bridges, CPU,
+//! QEMU version, memory, PVE versions, privileges and state.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use concord_core::agent::HostFacts;
+use concord_core::GuestKind;
+use concord_pve::{NetworkIface, NodeStatusInfo};
+use serde_json::{Map, Value};
+
+use crate::gather::{Machine, Read, Side};
+use crate::types::{human, BridgePair, Check, Status};
+use crate::volumes::{prop, Nic};
+
+/// The oldest PVE release these paths were tested on (9.2.x).
+pub const MIN_PVE: (u32, u32) = (9, 2);
+
+/// Memory kept free on the target on top of the guest's maximum: a flat
+/// amount, or this share of the target's total if that is more. This is a
+/// headroom test only; the full capacity model (ARC, ballooning, PBS) belongs
+/// to balancing and is not applied here.
+const RAM_RESERVE: u64 = 2 << 30;
+const RAM_RESERVE_PERCENT: u64 = 5;
+
+// ---- versions ----
+
+pub fn pve_version(s: &str) -> Option<(u32, u32, u32)> {
+    // `pve-manager/9.2.28/310cfbc506c4490f`
+    let v = s.split('/').nth(1)?;
+    let mut it = v.split(['.', '-']).map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+}
+
+pub fn versions(src: &Read<NodeStatusInfo>, tgt: &Read<NodeStatusInfo>) -> Check {
+    let name = "versions";
+    let get = |r: &Read<NodeStatusInfo>, who: &str| -> Result<(u32, u32, u32), String> {
+        let n = r
+            .as_ref()
+            .map_err(|e| format!("the {who}'s version could not be read: {e}"))?;
+        pve_version(&n.pveversion)
+            .ok_or_else(|| format!("the {who}'s version `{}` is not understood", n.pveversion))
+    };
+    let (s, t) = match (get(src, "source"), get(tgt, "target")) {
+        (Ok(s), Ok(t)) => (s, t),
+        (a, b) => {
+            let why: Vec<String> = [a.err(), b.err()].into_iter().flatten().collect();
+            return Check::fail(name, why.join("; "));
+        }
+    };
+    let show = |v: (u32, u32, u32)| format!("{}.{}.{}", v.0, v.1, v.2);
+    if s.0 != t.0 {
+        return Check::fail(
+            name,
+            format!(
+                "PVE {} on the source and {} on the target: a move across major versions is refused",
+                show(s),
+                show(t)
+            ),
+        )
+        .with_fix("bring both hosts to the same PVE major version");
+    }
+    for (who, v) in [("source", s), ("target", t)] {
+        if (v.0, v.1) < MIN_PVE {
+            return Check::fail(
+                name,
+                format!(
+                    "the {who} runs PVE {}; remote migration is tested from {}.{} up",
+                    show(v),
+                    MIN_PVE.0,
+                    MIN_PVE.1
+                ),
+            )
+            .with_fix(format!(
+                "upgrade the {who} to PVE {}.{} or later",
+                MIN_PVE.0, MIN_PVE.1
+            ));
+        }
+    }
+    if (t.0, t.1) < (s.0, s.1) {
+        return Check::warn(
+            name,
+            format!(
+                "the target (PVE {}) is older than the source ({}); moves to an older release are not tested",
+                show(t),
+                show(s)
+            ),
+        );
+    }
+    Check::pass(
+        name,
+        format!("source PVE {}, target PVE {}", show(s), show(t)),
+    )
+}
+
+// ---- memory ----
+
+pub fn memory(
+    maxmem: Option<u64>,
+    running: bool,
+    tgt: &Read<NodeStatusInfo>,
+    report: &Read<HostFacts>,
+) -> Check {
+    let name = "memory";
+    let Some(need) = maxmem else {
+        return Check::warn(
+            name,
+            "the guest's memory size is not known, so the target's room was not checked",
+        );
+    };
+    let Ok(node) = tgt else {
+        return Check::fail(
+            name,
+            format!(
+                "the target's memory could not be read: {}",
+                tgt.as_ref().err().map_or("", String::as_str)
+            ),
+        );
+    };
+    // The agent reads MemAvailable itself; the node status is PVE's view of
+    // the same number.
+    let (avail, from) = match report {
+        Ok(r) if r.mem_available_bytes.is_some() => (r.mem_available_bytes, "MemAvailable"),
+        _ => (
+            node.memory.available.or(Some(node.memory.free)),
+            "available memory",
+        ),
+    };
+    let avail = avail.unwrap_or(0);
+    let margin = RAM_RESERVE.max(node.memory.total / 100 * RAM_RESERVE_PERCENT);
+    let basis = format!(
+        "{} {from} on the target, less {} kept in reserve, against the guest's {} maximum (headroom only: the capacity model that counts every guest belongs to balancing)",
+        human(avail),
+        human(margin),
+        human(need)
+    );
+    if avail.saturating_sub(margin) >= need {
+        Check::pass(name, basis)
+    } else if running {
+        Check::fail(name, format!("not enough: {basis}")).with_fix(
+            "free memory on the target (move or stop a guest there), or choose another target",
+        )
+    } else {
+        Check::warn(name, format!("it would not fit if started now: {basis}"))
+    }
+}
+
+// ---- CPU ----
+
+/// What `cpu` says of the model: the type, and whether it is `host`.
+fn cpu_type(cfg: &Map<String, Value>) -> Option<String> {
+    let v = cfg.get("cpu")?.as_str()?;
+    let first = v.split(',').next()?;
+    let t = if first.contains('=') {
+        prop(v, "cputype")?
+    } else {
+        first
+    };
+    Some(t.to_string())
+}
+
+pub struct CpuResult {
+    pub check: Check,
+    /// Why the guest can only move offline, when it can.
+    pub offline: Option<String>,
+}
+
+pub fn cpu(kind: GuestKind, cfg: &Map<String, Value>, src: &Side, tgt: &Side) -> CpuResult {
+    let name = "cpu";
+    // Architecture first: a guest cannot run on a different one at all.
+    if let (Ok(s), Ok(t)) = (&src.node, &tgt.node) {
+        let arch = |n: &NodeStatusInfo| n.current_kernel.as_ref().map(|k| k.machine.clone());
+        if let (Some(a), Some(b)) = (arch(s), arch(t)) {
+            if a != b {
+                return CpuResult {
+                    check: Check::fail(
+                        name,
+                        format!("the source is {a} and the target is {b}: a guest cannot move between architectures"),
+                    )
+                    .with_fix("choose a target with the same architecture"),
+                    offline: None,
+                };
+            }
+        }
+    }
+    if kind == GuestKind::Lxc {
+        return CpuResult {
+            check: Check::pass(
+                name,
+                "a container uses the host's CPU; the architectures match",
+            ),
+            offline: None,
+        };
+    }
+    let Some(t) = cpu_type(cfg) else {
+        return CpuResult {
+            check: Check::pass(name, "the default CPU model, which any host provides"),
+            offline: None,
+        };
+    };
+    if t.starts_with("custom-") {
+        return CpuResult {
+            check: Check::warn(
+                name,
+                format!("custom CPU model {t}: PVE compares it with the target's own definition when the move starts"),
+            ),
+            offline: None,
+        };
+    }
+    if t != "host" {
+        return CpuResult {
+            check: Check::pass(
+                name,
+                format!("CPU model {t} is a named model, not the host's"),
+            ),
+            offline: None,
+        };
+    }
+    // `cpu: host` passes the source's CPU through: the target must be alike.
+    let model = |n: &Read<NodeStatusInfo>| {
+        n.as_ref()
+            .ok()
+            .and_then(|n| n.cpuinfo.as_ref())
+            .map(|c| c.model.clone())
+    };
+    let mut diffs: Vec<String> = Vec::new();
+    let (sm, tm) = (model(&src.node), model(&tgt.node));
+    match (&sm, &tm) {
+        (Some(a), Some(b)) if a != b => diffs.push(format!("model `{a}` against `{b}`")),
+        (Some(_), Some(_)) => {}
+        _ => {
+            return CpuResult {
+                check: Check::warn(
+                    name,
+                    "the guest uses `cpu: host` and a host's CPU model could not be read, so they were not compared; PVE may refuse a live move",
+                ),
+                offline: Some("`cpu: host` could not be compared".into()),
+            };
+        }
+    }
+    if let (Ok(a), Ok(b)) = (&src.host_report, &tgt.host_report) {
+        let fa: BTreeSet<&str> = a.cpu.flags.iter().map(String::as_str).collect();
+        let fb: BTreeSet<&str> = b.cpu.flags.iter().map(String::as_str).collect();
+        if !fa.is_empty() && !fb.is_empty() {
+            let missing: Vec<&str> = fa.difference(&fb).copied().take(6).collect();
+            let extra = fb.difference(&fa).count();
+            if !missing.is_empty() {
+                diffs.push(format!("the target lacks flags {}", missing.join(", ")));
+            } else if extra > 0 {
+                diffs.push(format!("the target has {extra} flags the source does not"));
+            }
+        }
+    }
+    if diffs.is_empty() {
+        let note = if src.host_report.is_err() || tgt.host_report.is_err() {
+            " (model compared; flags need the host agent on both hosts)"
+        } else {
+            ""
+        };
+        return CpuResult {
+            check: Check::pass(name, format!("`cpu: host` and the hosts' CPUs match{note}")),
+            offline: None,
+        };
+    }
+    let why = format!("`cpu: host` and the CPUs differ ({})", diffs.join("; "));
+    CpuResult {
+        check: Check::warn(
+            name,
+            format!("{why}: a live move is unsafe, so the plan is an offline move"),
+        ),
+        offline: Some(why),
+    }
+}
+
+// ---- QEMU version ----
+
+/// `pc-q35-9.2+pve1` as (`q35`, [9, 2]).
+pub fn parse_machine(s: &str) -> Option<(String, Vec<u32>)> {
+    let s = s.split('+').next()?;
+    let rest = s.strip_prefix("pc-")?;
+    let (kind, ver) = rest.rsplit_once('-')?;
+    let nums: Option<Vec<u32>> = ver.split('.').map(|p| p.parse().ok()).collect();
+    Some((kind.to_string(), nums?))
+}
+
+pub struct MachineResult {
+    pub check: Check,
+    pub offline: Option<String>,
+}
+
+pub fn qemu(
+    cfg: &Map<String, Value>,
+    running: bool,
+    running_machine: Option<&str>,
+    running_qemu: Option<&str>,
+    tgt: &Read<Vec<Machine>>,
+) -> MachineResult {
+    let name = "qemu";
+    let machines = match tgt {
+        Ok(m) => m,
+        Err(e) => {
+            return MachineResult {
+                check: Check::warn(
+                    name,
+                    format!("the target's QEMU machine types could not be read ({e}); the version floor was not checked"),
+                ),
+                offline: None,
+            };
+        }
+    };
+    let newest = |kind: &str| -> Option<Vec<u32>> {
+        machines
+            .iter()
+            .filter(|m| m.kind == kind)
+            .filter_map(|m| {
+                // `11.0+pve2` is a Proxmox revision of 11.0.
+                m.version
+                    .split('+')
+                    .next()
+                    .unwrap_or_default()
+                    .split('.')
+                    .map(|p| p.parse().ok())
+                    .collect::<Option<Vec<u32>>>()
+            })
+            .max()
+    };
+    let show = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+    // A machine pinned in the config must exist on the target, whatever the mode.
+    let pin = cfg
+        .get("machine")
+        .and_then(Value::as_str)
+        .and_then(|m| parse_machine(m.split(',').next().unwrap_or_default()));
+    if let Some((kind, ver)) = &pin {
+        if newest(kind).is_some_and(|n| n < *ver) {
+            let n = newest(kind).unwrap_or_default();
+            return MachineResult {
+                check: Check::fail(
+                    name,
+                    format!(
+                        "the guest is pinned to machine {kind}-{} and the target's QEMU offers {kind} up to {}",
+                        show(ver),
+                        show(&n)
+                    ),
+                )
+                .with_fix("upgrade the target's pve-qemu-kvm, or unpin the machine version"),
+                offline: None,
+            };
+        }
+    }
+    if !running {
+        return MachineResult {
+            check: Check::pass(
+                name,
+                "the guest is stopped; no running machine version to match",
+            ),
+            offline: None,
+        };
+    }
+    let Some((kind, ver)) = running_machine.and_then(parse_machine) else {
+        return MachineResult {
+            check: Check::warn(
+                name,
+                "PVE reports no running machine version for this guest, so the target's floor was not checked",
+            ),
+            offline: None,
+        };
+    };
+    let mut reasons = Vec::new();
+    match newest(&kind) {
+        Some(n) if n >= ver => {}
+        Some(n) => reasons.push(format!(
+            "it runs machine {kind}-{} and the target's QEMU offers {kind} up to {}",
+            show(&ver),
+            show(&n)
+        )),
+        None => reasons.push(format!("the target offers no {kind} machine type")),
+    }
+    // QEMU `X.Y.Z` runs machine X.Y, and a target's newest machine is its
+    // own QEMU's X.Y: the nearest the API gives to the target's QEMU version.
+    let qemu_floor: Option<Vec<u32>> = running_qemu.and_then(|q| {
+        q.split('.')
+            .take(2)
+            .map(|p| p.parse().ok())
+            .collect::<Option<Vec<u32>>>()
+    });
+    if let (Some(q), Some(n)) = (&qemu_floor, newest(&kind)) {
+        if n < *q && reasons.is_empty() {
+            reasons.push(format!(
+                "it runs QEMU {} and the target's newest {kind} machine is {}",
+                running_qemu.unwrap_or_default(),
+                show(&n)
+            ));
+        }
+    }
+    if reasons.is_empty() {
+        MachineResult {
+            check: Check::pass(
+                name,
+                format!(
+                    "the target's QEMU offers {kind} machine {} or newer (guest runs {})",
+                    show(&ver),
+                    running_machine.unwrap_or_default()
+                ),
+            ),
+            offline: None,
+        }
+    } else {
+        let why = reasons.join("; ");
+        MachineResult {
+            check: Check::warn(
+                name,
+                format!("{why}: a live move would fail, so the plan is an offline move"),
+            ),
+            offline: Some(why),
+        }
+    }
+}
+
+// ---- bridges ----
+
+pub struct BridgeOutcome {
+    pub checks: Vec<Check>,
+    pub pairs: Vec<BridgePair>,
+}
+
+fn is_vnet(i: &NetworkIface) -> bool {
+    i.kind == "vnet"
+}
+
+pub fn bridges(
+    nics: &[Nic],
+    src: &Side,
+    tgt: &Side,
+    firewall_src: Option<bool>,
+    firewall_tgt: Option<bool>,
+) -> BridgeOutcome {
+    let mut out = BridgeOutcome {
+        checks: Vec::new(),
+        pairs: Vec::new(),
+    };
+    if nics.is_empty() {
+        out.checks.push(Check::pass(
+            "bridge",
+            "the guest has no network interface on a bridge",
+        ));
+        return out;
+    }
+    let mut by: BTreeMap<&str, Vec<&Nic>> = BTreeMap::new();
+    for n in nics {
+        by.entry(&n.bridge).or_default().push(n);
+    }
+    for (bridge, group) in by {
+        let name = format!("bridge:{bridge}");
+        let keys: Vec<String> = group.iter().map(|n| n.key.clone()).collect();
+        let list = keys.join(", ");
+        let found = match &tgt.bridges {
+            Err(e) => {
+                out.checks.push(Check::fail(
+                    name,
+                    format!("{list}: the target's bridges could not be read: {e}"),
+                ));
+                out.pairs.push(BridgePair {
+                    source: bridge.into(),
+                    target: None,
+                    nics: keys,
+                });
+                continue;
+            }
+            // PVE hides a bridge the token holds neither SDN.Audit nor
+            // SDN.Use on, so an empty list is not "no bridge".
+            Ok(l) if l.is_empty() => {
+                out.checks.push(
+                    Check::fail(
+                        name,
+                        format!("{list}: the target lists no bridges at all; PVE leaves out those the token has no SDN.Audit or SDN.Use on"),
+                    )
+                    .with_fix("grant the read-only token SDN.Audit on /sdn, or check the target's network configuration"),
+                );
+                out.pairs.push(BridgePair {
+                    source: bridge.into(),
+                    target: None,
+                    nics: keys,
+                });
+                continue;
+            }
+            Ok(l) => l.iter().find(|i| i.iface == bridge),
+        };
+        let Some(t) = found else {
+            let have: Vec<&str> = tgt
+                .bridges
+                .as_ref()
+                .map(|l| l.iter().map(|i| i.iface.as_str()).collect())
+                .unwrap_or_default();
+            out.checks.push(
+                Check::fail(
+                    name,
+                    format!(
+                        "{list}: the target has no bridge {bridge} (it has {})",
+                        have.join(", ")
+                    ),
+                )
+                .with_fix(format!(
+                    "create bridge {bridge} on the target, or move the interface to one it has"
+                )),
+            );
+            out.pairs.push(BridgePair {
+                source: bridge.into(),
+                target: None,
+                nics: keys,
+            });
+            continue;
+        };
+        out.pairs.push(BridgePair {
+            source: bridge.into(),
+            target: Some(t.iface.clone()),
+            nics: keys,
+        });
+        let mut notes: Vec<String> = Vec::new();
+        let tagged = group.iter().any(|n| n.tag.is_some() || n.trunks);
+        if tagged && !is_vnet(t) {
+            let src_aware = src
+                .bridges
+                .as_ref()
+                .ok()
+                .and_then(|l| l.iter().find(|i| i.iface == bridge))
+                .and_then(|i| i.bridge_vlan_aware);
+            let tgt_aware = t.bridge_vlan_aware.unwrap_or(false);
+            if src_aware == Some(true) && !tgt_aware {
+                notes.push(format!(
+                    "{bridge} is VLAN-aware on the source and not on the target, so PVE would build a per-VLAN bridge there for the tagged interface"
+                ));
+            }
+        }
+        let mtu = |l: &Read<Vec<NetworkIface>>| {
+            l.as_ref()
+                .ok()
+                .and_then(|l| l.iter().find(|i| i.iface == bridge))
+                .and_then(|i| i.mtu)
+        };
+        if let (Some(a), Some(b)) = (mtu(&src.bridges), t.mtu) {
+            if a != b {
+                notes.push(format!(
+                    "MTU is {a} on the source's {bridge} and {b} on the target's"
+                ));
+            }
+        }
+        if group.iter().any(|n| n.firewall)
+            && firewall_src == Some(true)
+            && firewall_tgt == Some(false)
+        {
+            notes.push(
+                "the guest's NIC has the firewall on and the target's cluster firewall is off"
+                    .into(),
+            );
+        }
+        if notes.is_empty() {
+            out.checks.push(Check::pass(
+                name,
+                format!("{list} map to {} on the target", t.iface),
+            ));
+        } else {
+            out.checks.push(Check::warn(
+                name,
+                format!("{list} map to {}, but {}", t.iface, notes.join("; ")),
+            ));
+        }
+    }
+    out
+}
+
+// ---- state ----
+
+pub struct StateReads<'a> {
+    pub src_state: &'a Read<crate::gather::GuestState>,
+    pub config_lock: Option<&'a str>,
+    pub inventory_ha: bool,
+    pub replicated: bool,
+    pub snapshots: &'a Read<Vec<String>>,
+    pub vmid_free: &'a Read<bool>,
+    pub vmid: u32,
+    pub target_flag: Option<&'a str>,
+}
+
+pub fn state(r: &StateReads<'_>) -> Vec<Check> {
+    let mut out = Vec::new();
+    let lock = r
+        .src_state
+        .as_ref()
+        .ok()
+        .and_then(|s| s.lock.as_deref())
+        .or(r.config_lock);
+    out.push(match lock {
+        Some(l) => Check::fail("lock", format!("the guest is locked ({l}): PVE refuses to move a locked guest"))
+            .with_fix(if l == "migrate" {
+                "a failed or finished migration left the lock; unlock it from the host once nothing is moving it"
+            } else {
+                "wait for the operation holding the lock to end, then run the check again"
+            }),
+        None => Check::pass("lock", "no lock on the guest"),
+    });
+    let ha = r.src_state.as_ref().is_ok_and(|s| s.ha) || r.inventory_ha;
+    out.push(if ha {
+        Check::fail(
+            "ha",
+            "the guest is managed by PVE's HA manager, which PVE does not move to another cluster",
+        )
+        .with_fix("remove it from HA (`ha-manager remove`), then move it")
+    } else {
+        Check::pass("ha", "not managed by HA")
+    });
+    out.push(if r.replicated {
+        Check::fail(
+            "replication",
+            "a replication job covers the guest; PVE refuses to move a replicated guest remotely",
+        )
+        .with_fix("remove the replication job (`pvesr delete`), then move it")
+    } else {
+        Check::pass("replication", "no replication job")
+    });
+    out.push(match r.snapshots {
+        Ok(s) if s.is_empty() => Check::pass("snapshots", "the guest has no snapshots"),
+        Ok(s) => Check::fail(
+            "snapshots",
+            format!(
+                "the guest has {} snapshot(s) ({}); PVE does not move snapshots to another cluster",
+                s.len(),
+                s.join(", ")
+            ),
+        )
+        .with_fix("delete the snapshots (or restore them to a clone you keep), then move it"),
+        Err(e) => Check::fail(
+            "snapshots",
+            format!("the snapshots could not be listed: {e}"),
+        ),
+    });
+    out.push(match r.vmid_free {
+        Ok(true) => Check::pass("vmid", format!("VMID {} is free on the target", r.vmid)),
+        Ok(false) => Check::fail(
+            "vmid",
+            format!("VMID {} is already in use on the target", r.vmid),
+        )
+        .with_fix("choose another target, or free the VMID there"),
+        Err(e) => Check::fail(
+            "vmid",
+            format!(
+                "whether VMID {} is free on the target could not be checked: {e}",
+                r.vmid
+            ),
+        ),
+    });
+    out.push(match r.target_flag {
+        Some(why) => Check::fail(
+            "target-reliable",
+            format!("the target is flagged unreliable: {why}"),
+        )
+        .with_fix("wait for the flag to clear, or acknowledge it"),
+        // The unreliable-host flag (design section 3) is not built yet; the
+        // server passes its reason here once it exists.
+        None => Check::pass("target-reliable", "the target carries no unreliable flag"),
+    });
+    out
+}
+
+// ---- privileges ----
+
+/// One privilege the migration needs, and whether the token holds it.
+pub struct Need {
+    pub path: String,
+    pub privilege: &'static str,
+    /// Which part of the move needs it, for the reason.
+    pub what: &'static str,
+    pub held: Read<bool>,
+}
+
+pub fn privileges(name: &str, side: &str, needs: &[Need], token: &Result<(), String>) -> Check {
+    if let Err(why) = token {
+        return Check::fail(name, why.clone()).with_fix(
+            "create the migration token as docs/DEPLOY.md describes and add its secret to the secrets file",
+        );
+    }
+    let mut missing = Vec::new();
+    let mut unread = Vec::new();
+    for n in needs {
+        match &n.held {
+            Ok(true) => {}
+            Ok(false) => missing.push(format!("{} on {} ({})", n.privilege, n.path, n.what)),
+            Err(e) => unread.push(format!("{} on {}: {e}", n.privilege, n.path)),
+        }
+    }
+    if !unread.is_empty() {
+        return Check::fail(
+            name,
+            format!(
+                "the {side}'s migration token's permissions could not be read ({})",
+                unread.join("; ")
+            ),
+        );
+    }
+    if missing.is_empty() {
+        let list: Vec<String> = needs
+            .iter()
+            .map(|n| format!("{} on {}", n.privilege, n.path))
+            .collect();
+        return Check::pass(
+            name,
+            format!("the {side}'s migration token holds {}", list.join(", ")),
+        );
+    }
+    Check::fail(
+        name,
+        format!("the {side}'s migration token lacks {}", missing.join(", ")),
+    )
+    .with_fix(format!(
+        "grant the missing privilege(s) to the {side}'s migration token on those paths (`pveum acl modify PATH --tokens TOKENID --roles ROLE`)"
+    ))
+}
+
+/// A privilege PVE's own code does not enforce on the target but whose
+/// absence would still be surprising (`SDN.Use`): a warning at worst.
+pub fn advisory(name: &str, side: &str, needs: &[Need]) -> Check {
+    let missing: Vec<String> = needs
+        .iter()
+        .filter(|n| matches!(n.held, Ok(false)))
+        .map(|n| format!("{} on {}", n.privilege, n.path))
+        .collect();
+    if missing.is_empty() {
+        Check::pass(
+            name,
+            format!("the {side}'s migration token holds SDN.Use on the bridges"),
+        )
+    } else {
+        Check::warn(
+            name,
+            format!(
+                "the {side}'s migration token lacks {}; PVE's remote migration does not check it on the target, but creating a NIC there by hand would need it",
+                missing.join(", ")
+            ),
+        )
+    }
+}
+
+pub fn overall(checks: &[Check]) -> bool {
+    !checks.iter().any(|c| c.status == Status::Fail)
+}

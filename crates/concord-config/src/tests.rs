@@ -558,3 +558,56 @@ fn the_samples_budget_and_floor_default_and_are_bounded() {
         assert!(e.starts_with(key), "{key} {bad}: {e}");
     }
 }
+
+const MIGRATE: &str = "\n[hosts.migrate]\ntoken_id = \"user3@pve!token-3\"\n";
+
+#[test]
+fn migrate_tokens_are_per_host_checked_and_optional() {
+    let c = Config::parse(&with_updates(MIGRATE)).unwrap();
+    assert!(c.hosts[0].migrate.is_none());
+    assert_eq!(
+        c.hosts[1].migrate.as_ref().unwrap().token_id,
+        "user3@pve!token-3"
+    );
+    let e = err(&with_updates("\n[hosts.migrate]\n"));
+    assert!(e.contains("hosts[1].migrate.token_id: missing"), "{e}");
+    let e = err(&with_updates("\n[hosts.migrate]\ntoken_id = \"nope\"\n"));
+    assert!(e.contains("hosts[1].migrate.token_id"), "{e}");
+    let e = err(&with_updates(
+        "\n[hosts.migrate]\ntoken_id = \"user3@pve!token-3\"\nsecret = \"x\"\n",
+    ));
+    assert!(e.contains("unknown field"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn migrate_secrets_are_keyed_overridable_and_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Config::parse(&with_updates(MIGRATE)).unwrap();
+    c.secrets_file = Some(secrets_file(dir.path(), 0o600, &both()));
+    let s = Secrets::load_with(&c, &no_env).unwrap();
+    assert!(
+        s.migrate("pve2").is_none(),
+        "optional: the preflight says it is missing"
+    );
+    c.secrets_file = Some(secrets_file(
+        dir.path(),
+        0o600,
+        &format!(
+            "{}\"pve2/migrate\" = \"{SECRET}\"\n\"pve1/migrate\" = \"x\"\n",
+            both()
+        ),
+    ));
+    let s = Secrets::load_with(&c, &no_env).unwrap();
+    assert!(s.migrate("pve2").is_some());
+    // pve1 has no [hosts.migrate], so its secret is not kept.
+    assert!(s.migrate("pve1").is_none());
+    assert!(!format!("{s:?}").contains(SECRET));
+    let s = Secrets::load_with(&c, &|k| match k {
+        "CONCORD_MIGRATE_TOKEN_PVE2" => Ok("from-env".into()),
+        _ => Err(VarError::NotPresent),
+    })
+    .unwrap();
+    assert!(s.migrate("pve2").is_some());
+    assert_eq!(migrate_env_var("pve-2"), "CONCORD_MIGRATE_TOKEN_PVE_2");
+}
