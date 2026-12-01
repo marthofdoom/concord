@@ -215,11 +215,26 @@ pub fn refuse_foreign(layout: &mut Layout, vmid: u32) {
     layout.volumes = keep;
 }
 
-/// A volume that is a linked clone of a base image, as PVE names one on
-/// ZFS and LVM-thin (`base-100-disk-0/vm-101-disk-0`).
+/// A volume that is a linked clone of a base image. Block storages name one
+/// `base-100-disk-0/vm-101-disk-0`; a directory storage keeps it as
+/// `100/base-100-disk-0.qcow2/101/vm-101-disk-0.qcow2`
+/// (`Plugin::parse_volname`, Storage/Plugin.pm:814-819). A directory *base*
+/// (`100/base-100-disk-0.qcow2`, no second part) is not a clone.
 fn linked_clone(volid: &str) -> bool {
     volid.split_once(':').is_some_and(|(_, n)| {
-        (n.starts_with("base-") || n.starts_with("basevol-")) && n.contains('/')
+        if (n.starts_with("base-") || n.starts_with("basevol-")) && n.contains('/') {
+            return true;
+        }
+        let mut parts = n.split('/');
+        let digits = |p: Option<&str>| {
+            p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        digits(parts.next())
+            && parts
+                .next()
+                .is_some_and(|b| b.starts_with("base-") || b.starts_with("basevol-"))
+            && digits(parts.next())
+            && parts.next().is_some()
     })
 }
 

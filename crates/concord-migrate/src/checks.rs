@@ -726,6 +726,87 @@ pub struct Need {
     pub held: Read<bool>,
 }
 
+/// The tags rule of the `config` step (`assert_tag_permissions`,
+/// GuestHelpers.pm:314-347, with `get_allowed_tags` 271-308): for a token
+/// without Sys.Modify on `/`, a tag passes unless it is in `registered-tags`
+/// or `user-tag-access` does not allow it. `opts` is the target's
+/// `GET /cluster/options`.
+pub fn tags(tags: &[String], opts: &Read<Value>) -> Check {
+    let fix = "remove the tag from the guest, or give the target's migration token Sys.Modify on /, or change the target's datacenter tag options";
+    let opts = match opts {
+        Ok(o) => o,
+        Err(e) => {
+            return Check::warn(
+                "tags",
+                format!(
+                    "the guest has tags ({}) and the target's tag rules could not be read, so whether the token may set them is unknown: {e}",
+                    tags.join(", ")
+                ),
+            )
+        }
+    };
+    let list = |v: Option<&Value>| -> Vec<String> {
+        match v {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(s)) => s
+                .split(';')
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let registered = list(opts.get("registered-tags"));
+    if let Some(t) = tags.iter().find(|t| registered.contains(t)) {
+        return Check::fail(
+            "tags",
+            format!("the tag `{t}` is registered on the target, and setting it needs Sys.Modify on / (`registered-tags`)"),
+        )
+        .with_fix(fix);
+    }
+    // The object form, or the property string it is stored as.
+    let (allow, allow_list): (Option<String>, Vec<String>) = match opts.get("user-tag-access") {
+        Some(Value::Object(o)) => (
+            o.get("user-allow")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            list(o.get("user-allow-list")),
+        ),
+        Some(Value::String(s)) => (
+            crate::volumes::prop(s, "user-allow").map(str::to_string),
+            list(
+                crate::volumes::prop(s, "user-allow-list")
+                    .map(|l| Value::String(l.to_string()))
+                    .as_ref(),
+            ),
+        ),
+        _ => (None, Vec::new()),
+    };
+    let missing: Vec<&String> = tags.iter().filter(|t| !allow_list.contains(t)).collect();
+    let names = |m: &[&String]| m.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", ");
+    match allow.as_deref() {
+        None | Some("free") => Check::pass("tags", "the target allows any tag that is not registered"),
+        Some("list" | "existing") if missing.is_empty() => {
+            Check::pass("tags", "every tag is in the target's allowed list")
+        }
+        Some("list") => Check::fail(
+            "tags",
+            format!("the target allows only the tags of its allow list, and these are not in it: {}", names(&missing)),
+        )
+        .with_fix(fix),
+        Some("existing") => Check::warn(
+            "tags",
+            format!("the target allows only tags that its guests already use or its list names; whether {} is one of them cannot be told from here", names(&missing)),
+        ),
+        Some("none") => Check::fail("tags", "the target does not let users set tags (`user-allow` is none)").with_fix(fix),
+        Some(other) => Check::warn("tags", format!("the target's tag rule `{other}` is not one Concord knows")),
+    }
+}
+
 pub fn privileges(name: &str, side: &str, needs: &[Need], token: &Result<(), String>) -> Check {
     if let Err(why) = token {
         return Check::fail(name, why.clone()).with_fix(

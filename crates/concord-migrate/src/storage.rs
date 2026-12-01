@@ -25,8 +25,8 @@ const LXC_STORAGE_TYPES: &[&str] = &[
 /// grow to, and is what a move must find room for.
 const THIN: &[&str] = &["lvmthin", "zfspool"];
 
-/// Two directory-like storages whose total size is equal and whose free space
-/// differs by no more than this are taken to be one filesystem: a write
+/// Two storages (at least one with no config-named backing store) whose free
+/// space differs by no more than this are taken to share a pool: a write
 /// between the two reads moves the free figure a little.
 const SAME_FS_SLACK: u64 = 16 << 20;
 
@@ -34,9 +34,10 @@ const SAME_FS_SLACK: u64 = 16 << 20;
 /// that storage IDs on one pool are not each offered all of it. Identity comes
 /// from the storage's config where the plugin names its backing store (ZFS pool,
 /// LVM volume group and thin pool, a mount's server and export, an RBD pool);
-/// a directory (or any type not listed) is judged by its size and free space,
-/// the same filesystem when both agree. When the config could not be read,
-/// every storage is judged that way. Two different disks of identical size and
+/// a directory (or any type not listed) is judged by its free space, the same
+/// pool when the figures agree, whatever the totals say (datasets of one zpool
+/// report different totals but one free figure). When the config could not be
+/// read, every storage is judged that way. Two different disks with the same
 /// free space are therefore treated as one pool: that errs towards refusing.
 fn pools(tgt: &[StorageInfo], conf: &Read<Vec<StorageConf>>) -> BTreeMap<String, usize> {
     let conf: &[StorageConf] = conf.as_deref().unwrap_or(&[]);
@@ -84,20 +85,36 @@ fn pools(tgt: &[StorageInfo], conf: &Read<Vec<StorageConf>>) -> BTreeMap<String,
         if named(ka) && named(kb) {
             return false;
         }
-        let (a, b) = (&tgt[i], &tgt[j]);
-        match (a.total, b.total, a.avail, b.avail) {
-            (Some(x), Some(y), Some(p), Some(q)) => x == y && p.abs_diff(q) <= SAME_FS_SLACK,
+        // A directory has no config field naming the dataset or disk under
+        // it (the default ZFS install puts `local` on a dataset of the same
+        // zpool as `local-zfs`). Such datasets share the pool's free space but
+        // each reports its own total, so only the free space is compared.
+        match (tgt[i].avail, tgt[j].avail) {
+            (Some(p), Some(q)) => p.abs_diff(q) <= SAME_FS_SLACK,
             _ => false,
         }
     };
-    let mut out: BTreeMap<String, usize> = BTreeMap::new();
-    for i in 0..tgt.len() {
-        let id = (0..i)
-            .find(|&j| same(i, j))
-            .map_or(i, |j| out[&tgt[j].storage]);
-        out.insert(tgt[i].storage.clone(), id);
+    // Union-find over the pairwise test, so a chain A~B, C~B is one pool.
+    let mut parent: Vec<usize> = (0..tgt.len()).collect();
+    fn root(parent: &[usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            i = parent[i];
+        }
+        i
     }
-    out
+    for i in 0..tgt.len() {
+        for j in 0..i {
+            if same(i, j) {
+                let (a, b) = (root(&parent, i), root(&parent, j));
+                if a != b {
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    (0..tgt.len())
+        .map(|i| (tgt[i].storage.clone(), root(&parent, i)))
+        .collect()
 }
 
 pub struct Outcome {
@@ -208,7 +225,7 @@ pub fn plan(
     let pool = pools(tgt, target_conf);
     let pool_of = |t: &StorageInfo| pool.get(&t.storage).copied().unwrap_or(usize::MAX);
     let guessed = if target_conf.is_err() {
-        "; which storages share a pool was judged by size and free space only, as the storage config could not be read"
+        "; which storages share a pool was judged by free space only, as the storage config could not be read"
     } else {
         ""
     };

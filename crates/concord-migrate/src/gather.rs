@@ -34,8 +34,9 @@ pub enum AgentFault {
 #[async_trait]
 pub trait HostAgent: Send + Sync {
     async fn host_report(&self) -> Result<HostFacts, String>;
-    /// Not used by the preflight: PVE refuses every bind or device mount
-    /// point for a token, so there is nothing for an agent to confirm.
+    /// Not used by the preflight: a bind or device mount point cannot move
+    /// until Concord's agent re-bind path exists, so there is nothing for an
+    /// agent to confirm.
     async fn path_check(&self, vmid: u32, index: u16) -> Result<PathCheck, AgentFault>;
 }
 
@@ -302,6 +303,14 @@ pub async fn storage_configs(api: &dyn PveApi) -> Read<Vec<StorageConf>> {
         .await
         .map_err(text)?;
     serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// `GET /cluster/options` (Sys.Audit on `/`): the datacenter options, for the
+/// allowed-tags rules.
+pub async fn cluster_options(api: &dyn PveApi) -> Read<Value> {
+    api.request(Method::Get, "/cluster/options", &[])
+        .await
+        .map_err(text)
 }
 
 /// Every volume `storage` lists, not only the guest's own: the volumes a

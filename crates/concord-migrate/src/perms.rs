@@ -36,7 +36,7 @@ pub struct Required {
 }
 
 impl Required {
-    fn want(&mut self, path: &str, privilege: &str, key: &str) {
+    pub(crate) fn want(&mut self, path: &str, privilege: &str, key: &str) {
         match self
             .wants
             .iter_mut()
@@ -263,7 +263,10 @@ fn qemu_key(r: &mut Required, vm: &str, k: &str, v: Option<&str>) {
         vmp(r, "VM.Config.Memory");
     } else if HWTYPE.contains(&k) {
         vmp(r, "VM.Config.HWType");
-        if k == "rng0" && v.and_then(|v| field(v, "source", None)) == Some("/dev/hwrng") {
+        // `source` is the default key of `pve-qm-rng`, so a bare
+        // `rng0: /dev/hwrng` is the same as `source=/dev/hwrng`
+        // (QemuServer/RNG.pm:20-24, check_rng_perm in API2/Qemu.pm).
+        if k == "rng0" && v.and_then(|v| field(v, "source", Some("source"))) == Some("/dev/hwrng") {
             r.want("/mapping/hwrng", "Mapping.Use", k);
         }
     } else if GENERAL.contains(&k) {
@@ -276,6 +279,13 @@ fn qemu_key(r: &mut Required, vm: &str, k: &str, v: Option<&str>) {
         vmp(r, "VM.PowerMgmt");
     } else if DISKOPT.contains(&k) {
         vmp(r, "VM.Config.Disk");
+        if k == "vmstatestorage" {
+            // `$check_storage_access` (API2/Qemu.pm:274-278); the migration does
+            // not map this key, so it is the source's storage ID on the target.
+            if let Some(s) = v.filter(|s| !s.is_empty()) {
+                r.want(&format!("/storage/{s}"), "Datastore.AllocateSpace", k);
+            }
+        }
     } else if index(k, "net").is_some() || k == "running-nets-host-mtu" {
         vmp(r, "VM.Config.Network");
     } else if CLOUDINIT.contains(&k) || index(k, "ipconfig").is_some() {
@@ -291,7 +301,9 @@ fn qemu_key(r: &mut Required, vm: &str, k: &str, v: Option<&str>) {
         r.root(
             k,
             if k == "(unrecognised)" {
-                format!("the config has a key Concord does not know, and PVE lets only root@pam set any option outside its known groups: {ROOT_WHY}")
+                // The inventory's filter withholds the name of a key outside
+                // its allowlist, so it cannot be named here.
+                "the config has a key that Concord's config allowlist does not know yet, so the privilege PVE asks for it cannot be determined; if PVE has no group for it, only root@pam can set it".to_string()
             } else {
                 format!("`{k}`: {ROOT_WHY}")
             },
@@ -359,4 +371,12 @@ fn lxc_key(r: &mut Required, vm: &str, unpriv: bool, k: &str, v: Option<&str>) {
         // `tags` (plus tag rules), and everything else: VM.Config.Options.
         vmp(r, "VM.Config.Options");
     }
+}
+
+/// The volids of a `cicustom` value (`user=local:snippets/u.yaml,meta=...`):
+/// `get_custom_cloudinit_volids` takes every value of the property string.
+pub fn cicustom_volids(v: &str) -> Vec<String> {
+    v.split(',')
+        .filter_map(|i| i.split_once('=').map(|x| x.1.to_string()))
+        .collect()
 }

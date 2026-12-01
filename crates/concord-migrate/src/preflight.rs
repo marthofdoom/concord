@@ -204,21 +204,33 @@ pub async fn preflight(r: &Request<'_>) -> Report {
     plan.address = addr;
 
     // What no token can set, then the privileges.
-    let required = perms::required(kind, vmid, &cfg, &omitted);
+    let mut required = perms::required(kind, vmid, &cfg, &omitted);
+    if kind == GuestKind::Qemu && omitted.iter().any(|k| k == "cicustom") {
+        checks.push(cicustom(from, vmid, &tgt, &mut required).await);
+    }
     for ro in &required.root_only {
         // A bind or device mount point already has its own check.
         if layout.binds.iter().any(|b| b.key == ro.key) {
             continue;
         }
+        let fix = if ro.key == "(unrecognised)" {
+            "update Concord so its config allowlist knows the key, or compare the guest's config (`qm config` / `pct config`) with the PVE 9.2 schema for a key that is not in it".to_string()
+        } else {
+            format!(
+                "remove or replace {} on the guest before the move; no API token can move a guest that has it",
+                ro.key
+            )
+        };
         checks.push(
-            Check::fail(format!("config:{}", ro.key), format!("{}: {}", ro.key, ro.reason))
-                .with_fix(format!(
-                    "remove or replace {} on the guest before the move; no API token can move a guest that has it",
-                    ro.key
-                )),
+            Check::fail(
+                format!("config:{}", ro.key),
+                format!("{}: {}", ro.key, ro.reason),
+            )
+            .with_fix(fix),
         );
     }
     privileges(r, &layout, &plan, &tgt, &required, &mut checks).await;
+    checks.extend(tags(r, &cfg).await);
 
     // Mode.
     let (mode, why, check) = mode(kind, &state, &offline);
@@ -302,11 +314,13 @@ fn mode(
     (Some(m), why, check)
 }
 
-/// Bind and device mount points. PVE's source side refuses one that is not
-/// `shared=1`, and its target applies the incoming config as the token, which
-/// may not set a bind or device mount point at all (`check_ct_modify_config_perm`
-/// raises "mount point type ... is only allowed for root@pam"). So none can
-/// move, and there is nothing for the target's agent to confirm.
+/// Bind and device mount points. PVE's target applies the incoming config as
+/// the migration token, which may not set a bind or device mount point
+/// (`check_ct_modify_config_perm` raises "mount point type ... is only allowed
+/// for root@pam"), and `shared=1` only makes the source side skip the mount
+/// point. Concord's answer is its root agent, which detaches the binds before
+/// the move and re-attaches them on the target; that path is not built yet,
+/// so the guest fails here until it is.
 fn binds(layout: &Layout, checks: &mut Vec<Check>) {
     for b in &layout.binds {
         let shared = if b.shared {
@@ -318,15 +332,128 @@ fn binds(layout: &Layout, checks: &mut Vec<Check>) {
             Check::fail(
                 format!("bind:{}", b.key),
                 format!(
-                    "{} mounts the host path {}: {shared}, and PVE sets a mount point on the target as the migration token, which may not set a bind or device mount point at all: no API token can move this container",
+                    "{} mounts the host path {}: {shared}, and PVE sets a mount point on the target as the migration token, which may not set a bind or device mount point. Concord moves such containers through its root agent, which detaches the bind before the move and re-attaches it on the target (from the replica for a local bind, or from the target's mount of the same share for a bind on shared storage); that path is not built yet",
                     b.key, b.source
                 ),
             )
             .with_fix(format!(
-                "remove {} and keep its data on a storage the container mounts as a volume, or move the container by another means",
+                "this container cannot move until Concord's agent re-bind path exists; keep {} as it is",
                 b.key
             )),
         );
+    }
+}
+
+/// `cicustom` snippets: the `config` step runs `check_volume_access(..., 'snippets')`
+/// on each, which needs the storage to exist on the target (`parse_volname`
+/// dies otherwise) and Datastore.AllocateSpace or Datastore.Allocate on it
+/// (API2/Qemu.pm:280-287, Storage.pm:619-656). Remote migration does not carry
+/// snippets (`foreach_volid` skips `cicustom`), so they must be there already.
+/// The key is outside the inventory's filter, so the raw config is read again.
+async fn cicustom(
+    from: &Endpoint,
+    vmid: u32,
+    tgt: &gather::Side,
+    required: &mut perms::Required,
+) -> Check {
+    let fix = "give the target a storage of the same ID that takes `snippets` content, with the same files, or remove cicustom from the guest";
+    let value = match &from.migrate {
+        Ok(api) => gather::raw_config(api.as_ref(), &from.node, GuestKind::Qemu, vmid)
+            .await
+            .map(|c| {
+                c.get("cicustom")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }),
+        Err(why) => Err(why.clone()),
+    };
+    let volids = match value {
+        Ok(Some(v)) => perms::cicustom_volids(&v),
+        Ok(None) => return Check::pass("cicustom", "the guest has no cicustom snippets"),
+        Err(e) => {
+            return Check::fail(
+                "cicustom",
+                format!("the guest has a cicustom key and its snippet storages could not be read, so the target storages cannot be checked: {e}"),
+            )
+            .with_fix("give the migration token on the source VM.Audit on the guest")
+        }
+    };
+    let mut problems = Vec::new();
+    let mut seen = BTreeSet::new();
+    for volid in &volids {
+        let Some((sid, _)) = volid
+            .split_once(':')
+            .filter(|(s, n)| !s.is_empty() && !n.is_empty() && !s.starts_with('/'))
+        else {
+            problems.push(format!(
+                "{volid} is not a storage volume, and only root@pam may pass a file path"
+            ));
+            continue;
+        };
+        if !seen.insert(sid.to_string()) {
+            continue;
+        }
+        match &tgt.storages {
+            Ok(list) => match list.iter().find(|s| s.storage == sid) {
+                None => problems.push(format!("the target has no storage {sid}")),
+                Some(s) if !s.has_content("snippets") => problems.push(format!(
+                    "storage {sid} on the target does not take `snippets` content"
+                )),
+                Some(_) => {}
+            },
+            Err(e) => problems.push(format!("the target's storages could not be read: {e}")),
+        }
+        required.want(
+            &format!("/storage/{sid}"),
+            "Datastore.AllocateSpace|Datastore.Allocate",
+            "cicustom",
+        );
+    }
+    if problems.is_empty() {
+        Check::pass(
+            "cicustom",
+            format!(
+                "the snippet storage(s) {} exist on the target with `snippets` content",
+                seen.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        )
+    } else {
+        Check::fail("cicustom", format!("cicustom: {}; the move does not carry snippets, and the target's `config` step refuses a volume it cannot use", problems.join("; "))).with_fix(fix)
+    }
+}
+
+/// The allowed-tags rules, for a guest with tags and a target token that lacks
+/// Sys.Modify on `/` (`assert_tag_permissions`).
+async fn tags(r: &Request<'_>, cfg: &Map<String, Value>) -> Option<Check> {
+    let tags: Vec<String> = cfg
+        .get("tags")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .split([';', ',', ' '])
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tags.is_empty() {
+        return None;
+    }
+    // Without a readable token the privilege check already fails.
+    let Ok(api) = &r.target.migrate else {
+        return None;
+    };
+    let mut held = Held {
+        api: api.as_ref(),
+        cache: BTreeMap::new(),
+    };
+    match held.any("/", "Sys.Modify").await {
+        Ok(true) => None,
+        Ok(false) => {
+            let opts = gather::cluster_options(api.as_ref()).await;
+            Some(checks::tags(&tags, &opts))
+        }
+        Err(e) => Some(Check::warn(
+            "tags",
+            format!("the guest has tags and whether the target's token may set them could not be read: {e}"),
+        )),
     }
 }
 

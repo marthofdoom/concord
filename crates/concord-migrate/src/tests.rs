@@ -1309,7 +1309,16 @@ async fn a_container_with_a_bind_mount_cannot_move_even_when_shared() {
     assert!(r.plan.mode_reason.contains("no live migration"));
     let c = named(&r.checks, "bind:mp0");
     assert_eq!(c.status, Status::Fail);
-    assert!(c.reason.contains("no API token can move"), "{c:?}");
+    assert!(
+        c.reason.contains("root agent") && c.reason.contains("not built yet"),
+        "{c:?}"
+    );
+    assert!(!c.reason.contains("no API token can move"), "{c:?}");
+    let fix = c.fix.as_deref().unwrap_or_default();
+    assert!(
+        fix.contains("cannot move until") && !fix.contains("remove"),
+        "{fix}"
+    );
     assert!(!r.checks.iter().any(|c| c.name == "config:mp0"));
 
     let pc = |exists| PathCheck {
@@ -1675,15 +1684,45 @@ fn storages_on_one_pool_share_its_free_space() {
     ]));
     let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &other, &BTreeMap::new());
     assert_eq!(n_fail(&o), 0, "{:?}", o.checks);
-    // Directories: the same path, or the same size and free space, are one
-    // filesystem; a different size is not.
-    let d = |name: &str, total: u64| json!({"storage": name, "type": "dir", "content": "images", "active": 1, "enabled": 1, "avail": 130 * GIB, "total": total});
-    let tgt = Ok(storages(json!([d("d1", 500 * GIB), d("d2", 500 * GIB)])));
+    // Directories: the same path, or the same free space (whatever the
+    // totals), are one pool; a different free figure is not.
+    let d = |name: &str, total: u64, avail: u64| json!({"storage": name, "type": "dir", "content": "images", "active": 1, "enabled": 1, "avail": avail, "total": total});
+    let tgt = Ok(storages(json!([
+        d("d1", 500 * GIB, 130 * GIB),
+        d("d2", 500 * GIB, 130 * GIB)
+    ])));
     let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &BTreeMap::new());
     assert_eq!(n_fail(&o), 1, "{:?}", o.checks);
-    let tgt = Ok(storages(json!([d("d1", 500 * GIB), d("d2", 800 * GIB)])));
+    let tgt = Ok(storages(json!([
+        d("d1", 500 * GIB, 130 * GIB),
+        d("d2", 800 * GIB, 400 * GIB)
+    ])));
     let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &BTreeMap::new());
     assert_eq!(n_fail(&o), 0, "{:?}", o.checks);
+    // The default ZFS layout: `local` (a dir on a dataset of rpool) and
+    // `local-zfs` (rpool/data) share rpool's free space, each with its own
+    // total. They are one pool, so 120 GiB of disks do not fit 130 free.
+    let tgt = Ok(storages(json!([
+        {"storage": "local", "type": "dir", "content": "images", "active": 1, "enabled": 1, "avail": 130 * GIB, "total": 140 * GIB},
+        {"storage": "local-zfs", "type": "zfspool", "content": "images", "active": 1, "enabled": 1, "avail": 130 * GIB, "total": 480 * GIB},
+    ])));
+    let zconf = conf(json!([
+        {"storage": "local", "type": "dir", "path": "/var/lib/vz"},
+        {"storage": "local-zfs", "type": "zfspool", "pool": "rpool/data"},
+    ]));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &zconf, &BTreeMap::new());
+    assert_eq!(n_fail(&o), 1, "{:?}", o.checks);
+    // The same dir next to a zpool with other free space is independent.
+    let tgt = Ok(storages(json!([
+        {"storage": "local", "type": "dir", "content": "images", "active": 1, "enabled": 1, "avail": 130 * GIB, "total": 140 * GIB},
+        {"storage": "local-zfs", "type": "zfspool", "content": "images", "active": 1, "enabled": 1, "avail": 300 * GIB, "total": 480 * GIB},
+    ])));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &zconf, &BTreeMap::new());
+    assert_eq!(n_fail(&o), 0, "{:?}", o.checks);
+    let tgt = Ok(storages(json!([
+        d("d1", 500 * GIB, 130 * GIB),
+        d("d2", 800 * GIB, 130 * GIB)
+    ])));
     let samepath = conf(json!([
         {"storage": "d1", "type": "dir", "path": "/mnt/x"},
         {"storage": "d2", "type": "dir", "path": "/mnt/x/"},
@@ -1761,6 +1800,37 @@ fn base_volumes_are_told_from_linked_clones() {
         &obj(json!({"scsi0": "local:100/base-100-disk-0.qcow2,size=8G"})),
     );
     assert!(l.refused.is_empty() && l.volumes.len() == 1);
+}
+
+#[test]
+fn a_directory_linked_clone_is_refused_and_a_plain_base_is_not() {
+    // A clone of a qcow2 template on a directory storage.
+    let l = volumes::layout(
+        GuestKind::Qemu,
+        &obj(json!({
+            "scsi0": "local:100/base-100-disk-0.qcow2/101/vm-101-disk-0.qcow2,size=8G",
+            "scsi1": "local:101/base-101-disk-1.qcow2,size=8G",
+        })),
+    );
+    let refused: Vec<&str> = l.refused.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(refused, ["scsi0"], "{l:?}");
+    assert!(l.refused[0].reason.contains("linked clone"));
+    let keys: Vec<&str> = l.volumes.iter().map(|v| v.key.as_str()).collect();
+    assert_eq!(keys, ["scsi1"]);
+    // A plain base volume named like a base is a volume, not a clone.
+    let l = volumes::layout(
+        GuestKind::Qemu,
+        &obj(json!({"scsi0": "local:base-100-disk-0.qcow2,size=8G"})),
+    );
+    assert!(l.refused.is_empty() && l.volumes.len() == 1, "{l:?}");
+    // A container's clone on a directory storage.
+    let l = volumes::layout(
+        GuestKind::Lxc,
+        &obj(
+            json!({"rootfs": "local:100/basevol-100-disk-0.subvol/101/subvol-101-disk-0.subvol,size=8G"}),
+        ),
+    );
+    assert_eq!(l.refused.len(), 1, "{l:?}");
 }
 
 #[tokio::test]
@@ -1906,4 +1976,210 @@ fn container_privileges_and_root_only_keys() {
     for k in ["mp0", "mp1", "dev0", "features", "hookscript"] {
         assert!(keys.contains(&k), "{k}: {keys:?}");
     }
+}
+
+#[test]
+fn a_bare_hwrng_source_needs_the_mapping() {
+    use crate::perms::required;
+    for v in ["/dev/hwrng", "source=/dev/hwrng,max_bytes=1024"] {
+        let r = required(GuestKind::Qemu, 101, &obj(json!({"rng0": v})), &[]);
+        assert!(
+            r.wants
+                .iter()
+                .any(|w| w.path == "/mapping/hwrng" && w.privilege == "Mapping.Use"),
+            "{v}: {:?}",
+            r.wants
+        );
+    }
+    let r = required(
+        GuestKind::Qemu,
+        101,
+        &obj(json!({"rng0": "/dev/urandom"})),
+        &[],
+    );
+    assert!(!r.wants.iter().any(|w| w.path == "/mapping/hwrng"));
+}
+
+#[tokio::test]
+async fn an_unknown_qemu_key_blames_the_allowlist_and_says_what_to_do() {
+    let (mut src, tgt) = qemu_world();
+    let mut cfg = qemu_cfg();
+    cfg["zz-future"] = json!("1");
+    src.insert("/nodes/node1/qemu/101/config".into(), cfg.clone());
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &guest(GuestKind::Qemu, 101, qemu_cfg()), &[]).await;
+    let c = named(&r.checks, "config:(unrecognised)");
+    assert_eq!(c.status, Status::Fail);
+    assert!(c.reason.contains("allowlist"), "{c:?}");
+    let fix = c.fix.as_deref().unwrap_or_default();
+    assert!(fix.contains("update Concord"), "{fix}");
+    assert!(!format!("{c:?}").contains("zz-future"));
+    assert!(!c.reason.contains("no token can move"), "{c:?}");
+}
+
+/// A world whose source guest has a `cicustom` and `vmstatestorage`.
+fn snippet_world(snippets_on_target: bool) -> (Paths, Paths, Value) {
+    let (mut src, mut tgt) = qemu_world();
+    let mut cfg = qemu_cfg();
+    cfg["cicustom"] = json!("user=local:snippets/u.yaml");
+    src.insert("/nodes/node1/qemu/101/config".into(), cfg.clone());
+    tgt.insert(
+        "/nodes/node1/storage".into(),
+        json!([dir(
+            "local",
+            500 * GIB,
+            if snippets_on_target {
+                "images,rootdir,snippets"
+            } else {
+                "images,rootdir"
+            },
+            false
+        )]),
+    );
+    (src, tgt, cfg)
+}
+
+#[tokio::test]
+async fn cicustom_needs_a_snippet_storage_and_allocate_space_on_the_target() {
+    // Present and permitted.
+    let (src, tgt, cfg) = snippet_world(true);
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let g = guest(GuestKind::Qemu, 101, cfg);
+    let r = run(&a, &b, &g, &[]).await;
+    assert_eq!(named(&r.checks, "cicustom").status, Status::Pass, "{r:?}");
+    assert_eq!(named(&r.checks, "token:target").status, Status::Pass);
+    // The storage has no snippets content.
+    let (src, tgt, _) = snippet_world(false);
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
+    assert_eq!(c.status, Status::Fail);
+    assert!(c.reason.contains("snippets"), "{c:?}");
+    // The storage does not exist on the target.
+    let (mut src, tgt, mut cfg) = snippet_world(true);
+    cfg["cicustom"] = json!("user=gone:snippets/u.yaml");
+    src.insert("/nodes/node1/qemu/101/config".into(), cfg);
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
+    assert!(
+        c.status == Status::Fail && c.reason.contains("no storage gone"),
+        "{c:?}"
+    );
+    // The token lacks Datastore.AllocateSpace on it.
+    let (src, mut tgt, _) = snippet_world(true);
+    let mut perms = healthy_permissions();
+    perms["/storage/local"] = json!({});
+    tgt.insert("/access/permissions".into(), perms);
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &g, &[]).await;
+    let c = named(&r.checks, "token:target");
+    assert!(
+        c.status == Status::Fail
+            && c.reason
+                .contains("Datastore.AllocateSpace or Datastore.Allocate on /storage/local"),
+        "{c:?}"
+    );
+    // The source's config cannot be read again: a failed check, not a pass.
+    let (src, tgt, _) = snippet_world(true);
+    let (a, _) = endpoint("a", &src, false);
+    let (b, _) = endpoint("b", &tgt, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
+    assert_eq!(c.status, Status::Fail, "{c:?}");
+}
+
+#[test]
+fn vmstatestorage_needs_allocate_space_on_that_storage() {
+    use crate::perms::required;
+    let r = required(
+        GuestKind::Qemu,
+        101,
+        &obj(json!({"vmstatestorage": "fast"})),
+        &[],
+    );
+    assert!(r
+        .wants
+        .iter()
+        .any(|w| w.path == "/storage/fast" && w.privilege == "Datastore.AllocateSpace"));
+}
+
+#[test]
+fn the_allowed_tags_rules_decide_as_pve_does() {
+    use crate::checks::tags;
+    let t = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let st = |o: Value, l: &[&str]| tags(&t(l), &Ok(o)).status;
+    // `user-allow` absent or free: only registered tags fail.
+    assert_eq!(st(json!({}), &["a"]), Status::Pass);
+    assert_eq!(
+        st(json!({"user-tag-access": {"user-allow": "free"}}), &["a"]),
+        Status::Pass
+    );
+    assert_eq!(
+        st(json!({"registered-tags": ["b"]}), &["a", "b"]),
+        Status::Fail
+    );
+    let c = tags(&t(&["b"]), &Ok(json!({"registered-tags": "x;b"})));
+    assert!(c.reason.contains("`b`"), "{c:?}");
+    // list: pass only when every tag is listed.
+    let list = |l: &str| json!({"user-tag-access": {"user-allow": "list", "user-allow-list": l}});
+    assert_eq!(st(list("a;b"), &["a", "b"]), Status::Pass);
+    assert_eq!(st(list("a"), &["a", "b"]), Status::Fail);
+    let as_array = json!({"user-tag-access": {"user-allow": "list", "user-allow-list": ["a"]}});
+    assert_eq!(st(as_array, &["a"]), Status::Pass);
+    // existing: depends on other guests, so a warning; none fails.
+    let ex = json!({"user-tag-access": {"user-allow": "existing"}});
+    assert_eq!(st(ex, &["a"]), Status::Warn);
+    assert_eq!(
+        st(json!({"user-tag-access": {"user-allow": "none"}}), &["a"]),
+        Status::Fail
+    );
+    // The stored property-string form reads the same.
+    assert_eq!(
+        st(
+            json!({"user-tag-access": "user-allow=list,user-allow-list=a"}),
+            &["b"]
+        ),
+        Status::Fail
+    );
+    // Unreadable options: a warning.
+    assert_eq!(tags(&t(&["a"]), &Err("403".into())).status, Status::Warn);
+}
+
+#[tokio::test]
+async fn a_tagged_guest_reads_the_targets_tag_rules_unless_the_token_has_sys_modify() {
+    let (mut src, mut tgt) = qemu_world();
+    let mut cfg = qemu_cfg();
+    cfg["tags"] = json!("prod;web");
+    src.insert("/nodes/node1/qemu/101/config".into(), cfg.clone());
+    let g = guest(GuestKind::Qemu, 101, cfg);
+    tgt.insert(
+        "/cluster/options".into(),
+        json!({"registered-tags": ["prod"]}),
+    );
+    let (a, _) = endpoint("a", &src, true);
+    // With Sys.Modify on /, the rules do not apply.
+    let (b, _) = endpoint("b", &tgt, true);
+    assert!(!run(&a, &b, &g, &[])
+        .await
+        .checks
+        .iter()
+        .any(|c| c.name == "tags"));
+    // Without it, a registered tag fails.
+    let mut perms = healthy_permissions();
+    perms["/"] = json!({"Sys.Incoming": 1, "Sys.Audit": 1});
+    tgt.insert("/access/permissions".into(), perms);
+    let (b, _) = endpoint("b", &tgt, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "tags").clone();
+    assert!(
+        c.status == Status::Fail && c.reason.contains("`prod`"),
+        "{c:?}"
+    );
+    // Unreadable options: a warning.
+    tgt.remove("/cluster/options");
+    let (b, _) = endpoint("b", &tgt, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "tags").clone();
+    assert_eq!(c.status, Status::Warn, "{c:?}");
 }
