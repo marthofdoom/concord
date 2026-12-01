@@ -14,6 +14,7 @@ use axum::http::{Request, StatusCode};
 use concord_inventory::{InventoryConfig, Poller};
 use concord_oci::{Digest, ImageConfig, ImageRef, ImageResolver, OciError, Platform, Resolved};
 use concord_pve::{Method, MockPve, PveApi};
+use concord_server::leases;
 use concord_server::oci::{self, Oci, OciHost, Settings, Updater};
 use concord_server::users::{Role, Users};
 use concord_server::{router_with, AppState, Auth, AuthConfig};
@@ -25,6 +26,7 @@ use tower::ServiceExt;
 const D_OLD: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const D_NEW: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 const D_CFG: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+const INSTANCE: &str = "0123456789abcdef";
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../concord-pve/tests/fixtures/pve-9.2.28"
@@ -225,10 +227,16 @@ impl Env {
         ];
         let mut settings = Settings::new(self.journal_dir(), Duration::from_secs(3600));
         settings.max_jobs = max_jobs;
+        // As in production, the id outlives a restart.
+        settings.instance_id = INSTANCE.into();
         let oci =
             Oci::new(store, inventory.clone(), registry.clone(), hosts, settings).expect("oci");
         App {
-            router: router_with(AppState { inventory }, auth, oci::routes(oci.clone())),
+            router: router_with(
+                AppState { inventory },
+                auth,
+                leases::routes(oci.leases().clone()).merge(oci::routes(oci.clone())),
+            ),
             admin: self.admin.clone(),
             reader: self.reader.clone(),
             oci,
@@ -849,6 +857,193 @@ async fn an_update_another_instance_is_making_is_refused_before_a_job() {
         assert!(jobs["jobs"].as_array().expect("jobs").is_empty(), "{jobs}");
         assert!(app.update.calls().iter().all(|c| c.method == Method::Get));
     }
+}
+
+#[tokio::test]
+async fn a_guest_held_for_another_purpose_refuses_an_update_job_with_who_and_what() {
+    let env = Env::new();
+    let app = env.start(FakeRegistry::new(true)).await;
+    app.oci.store().put_image("h1", 120, &image()).expect("put");
+    // A migration of another instance holds the guest.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    app.oci
+        .store()
+        .lease_acquire("h1", 120, "feedfacefeedface/m7", "migration", now, 600, 1)
+        .expect("lease");
+    let (s, v) = post(&app, "/api/v1/oci/h1/120/discard-parked", json!({})).await;
+    assert_eq!(
+        (s, v["code"].clone()),
+        (StatusCode::CONFLICT, json!("busy")),
+        "{v}"
+    );
+    assert_eq!(v["lease"]["purpose"], "migration");
+    assert_eq!(v["lease"]["instance"], "feedfacefeedface");
+    assert_eq!(v["lease"]["job"], "m7");
+    assert_eq!(v["lease"]["mine"], false);
+    assert!(v["lease"]["expires"].as_u64().expect("until") > now);
+    // No job was made and the other holder's lease is as it was.
+    assert!(get(&app, "/api/v1/jobs").await["jobs"]
+        .as_array()
+        .expect("jobs")
+        .is_empty());
+    let l = get(&app, "/api/v1/leases").await;
+    assert_eq!(l["leases"][0]["purpose"], "migration");
+    // The guest views say why it is busy.
+    let g = get(&app, "/api/v1/oci/h1/120").await;
+    assert_eq!(g["lease"]["purpose"], "migration");
+    // A check changes nothing, so it is not held back.
+    let (s, v) = post(&app, "/api/v1/oci/h1/120/check", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_job(&app, v["job"].as_str().expect("id")).await;
+    // Once the lease is gone the job starts.
+    let (s, _) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/120", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = post(&app, "/api/v1/oci/h1/120/discard-parked", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_job(&app, v["job"].as_str().expect("id")).await;
+    assert!(get(&app, "/api/v1/oci/h1/120").await["lease"].is_null());
+}
+
+#[tokio::test]
+async fn a_running_job_holds_its_guests_lease_until_it_ends() {
+    let env = Env::new();
+    // One slot, held by a check that waits at the registry: the second job
+    // has its lease and waits for the slot.
+    let app = env
+        .start_with(FakeRegistry::new(false), 1, update_pve())
+        .await;
+    app.oci.store().put_image("h1", 120, &image()).expect("put");
+    let (s, v) = post(&app, "/api/v1/oci/h1/120/check", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let first = v["job"].as_str().expect("id").to_string();
+    assert!(get(&app, "/api/v1/leases").await["leases"]
+        .as_array()
+        .expect("leases")
+        .is_empty());
+    let (s, v) = post(&app, "/api/v1/oci/h1/121/discard-parked", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let second = v["job"].as_str().expect("id").to_string();
+    let l = get(&app, "/api/v1/leases").await;
+    assert_eq!(l["instance"], INSTANCE);
+    assert_eq!(l["leases"][0]["purpose"], "oci-update");
+    assert_eq!(l["leases"][0]["job"], second);
+    assert_eq!(l["leases"][0]["mine"], true);
+    assert_eq!(l["leases"][0]["term"], 1);
+    assert_eq!(
+        get(&app, "/api/v1/oci/h1/121").await["lease"]["job"],
+        second
+    );
+    // The same guest again is refused by the in-memory map, as before.
+    let (s, v) = post(&app, "/api/v1/oci/h1/121/discard-parked", json!({})).await;
+    assert_eq!((s, v["job"].clone()), (StatusCode::CONFLICT, json!(second)));
+
+    app.registry
+        .gate
+        .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    wait_job(&app, &first).await;
+    wait_job(&app, &second).await;
+    for _ in 0..200 {
+        if get(&app, "/api/v1/leases").await["leases"]
+            .as_array()
+            .expect("leases")
+            .is_empty()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the lease outlived its job");
+}
+
+#[tokio::test]
+async fn a_restart_releases_the_leases_its_previous_run_left_and_no_one_elses() {
+    let env = Env::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    {
+        let app = env.start(FakeRegistry::new(true)).await;
+        let store = app.oci.store();
+        store
+            .lease_acquire(
+                "h1",
+                120,
+                &format!("{INSTANCE}/crashed"),
+                "oci-update",
+                now,
+                600,
+                1,
+            )
+            .expect("lease");
+        store
+            .lease_acquire("h1", 121, "feedfacefeedface/m7", "migration", now, 600, 1)
+            .expect("lease");
+        assert_eq!(
+            get(&app, "/api/v1/leases").await["leases"]
+                .as_array()
+                .expect("l")
+                .len(),
+            2
+        );
+    }
+    let app = env.start(FakeRegistry::new(true)).await;
+    let l = get(&app, "/api/v1/leases").await;
+    let all = l["leases"].as_array().expect("leases");
+    assert_eq!(all.len(), 1, "{l}");
+    assert_eq!(all[0]["vmid"], 121);
+    // The released guest takes a job at once.
+    let (s, v) = post(&app, "/api/v1/oci/h1/120/discard-parked", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_job(&app, v["job"].as_str().expect("id")).await;
+}
+
+#[tokio::test]
+async fn the_lease_routes_list_for_anyone_and_break_only_for_an_admin() {
+    let env = Env::new();
+    let app = env.start(FakeRegistry::new(true)).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    app.oci
+        .store()
+        .lease_acquire("h1", 120, "feedfacefeedface/b1", "backup", now, 600, 1)
+        .expect("lease");
+    let (s, _) = call(&app, "nonsense", "GET", "/api/v1/leases", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call(&app, "nonsense", "DELETE", "/api/v1/leases/h1/120", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Read-only users see leases and cannot break one.
+    assert_eq!(
+        get(&app, "/api/v1/leases").await["leases"][0]["purpose"],
+        "backup"
+    );
+    let (s, _) = call(&app, &app.reader, "DELETE", "/api/v1/leases/h1/120", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get(&app, "/api/v1/leases").await["leases"]
+            .as_array()
+            .expect("l")
+            .len(),
+        1
+    );
+    let (s, _) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/abc", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/120", None).await;
+    assert_eq!(
+        (s, v["broken"]["purpose"].clone()),
+        (StatusCode::OK, json!("backup"))
+    );
+    let (s, _) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/120", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(get(&app, "/api/v1/leases").await["leases"]
+        .as_array()
+        .expect("l")
+        .is_empty());
 }
 
 #[test]

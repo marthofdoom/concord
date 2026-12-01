@@ -11,6 +11,7 @@ use clap::Parser;
 use concord_config::{Config, Secrets};
 use concord_inventory::{InventoryConfig, Poller};
 use concord_server::cli::{self, Cli};
+use concord_server::leases;
 use concord_server::migrate::{self, MigrateState};
 use concord_server::oci::{self, EnrolSetup, Oci, OciHost, Settings};
 use concord_server::placement;
@@ -96,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
         config.state_dir.join("oci-journal"),
         Duration::from_secs(config.oci_check_interval_secs),
     );
+    settings.instance_id = leases::instance_id(&config.state_dir).context("instance id")?;
     let pins = placement::PlacementState {
         store: store.clone(),
         inventory: inventory.clone(),
@@ -145,7 +147,8 @@ async fn main() -> anyhow::Result<()> {
         router_full(
             AppState { inventory },
             auth,
-            oci::routes(oci.clone())
+            leases::routes(oci.leases().clone())
+                .merge(oci::routes(oci.clone()))
                 .merge(placement::routes(pins))
                 .merge(pressure_routes)
                 .merge(migrate::routes(moves)),

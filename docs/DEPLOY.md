@@ -849,6 +849,18 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
    `max-protected-backups` (5 per guest for the update token unless the storage
    sets it). Pass the same `--agent-*` options for a guest with config binds.
 
+## Stuck leases
+
+While a job works on a guest it holds a lease (`concordctl lease list`; the
+guest's page shows it too). A Concord that is stopped or killed mid-job leaves
+its lease behind: it runs out by itself after at most 10 minutes, and the
+restarted Concord releases its own at once, logging each. A guest that answers
+409 `busy` with a `lease` is therefore usually just working. Break a lease
+(guest page, "Break lease", or `DELETE /api/v1/leases/{host}/{vmid}` as an
+admin) only when you know its job is gone: breaking does not stop a job that
+is still running. A lease held by another Concord instance is not released by
+this one's restart.
+
 ## Pinning guests to hosts
 
 Concord works out which guests cannot leave their host (a passthrough PCI or

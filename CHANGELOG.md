@@ -7,6 +7,21 @@ OCI updates run from the Concord server, through its API, so the web UI and
 
 ### Added
 
+- Guest leases (CON-16): one lease per guest in `concord.db` (table
+  `lease`: holder, purpose, expiry, term), so OCI updates and the later
+  migration, balancing and backup jobs keep out of each other's way across
+  restarts. Taken in one transaction, renewed by the job's guard every third of
+  the 10-minute TTL, released when the job ends; a Concord that dies leaves a
+  lease that runs out by itself, and the same instance (its id is kept in
+  `instance-id` in the state directory) releases what it left at the next start,
+  logging each. OCI jobs that change a guest take an `oci-update` lease; one held
+  for another purpose or by another instance is refused with 409 `busy` naming
+  its purpose, holder and expiry, and the OCI guest views carry the `lease`.
+  `GET /api/v1/leases` (read-only users included), admin-only `DELETE
+  /api/v1/leases/{host}/{vmid}` (audited) for a lease whose job is gone,
+  `concordctl lease list`, and a line with a confirmed break button on the
+  guest page. The `term` is stored for the future election (CON-17); nothing
+  uses it yet but a refusal to move a guest's term backwards.
 - Placement and pinning: per-guest `prefer`, `hard` and `anti` rules, and
   automatic rules derived from what ties a guest to its host (passthrough,
   host paths and devices, HA, replication). One evaluator decides whether a

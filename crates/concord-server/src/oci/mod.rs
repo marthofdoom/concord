@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::leases::{LeaseView, Leases};
 use concord_config::{Config, HostConfig, Secrets};
 use concord_core::agent::bind_source;
 use concord_inventory::{EstateSnapshot, InventoryHandle};
@@ -109,6 +110,8 @@ pub struct Settings {
     /// What enrolling a host needs: the configured hosts, the test harness
     /// when updates go through it, and the server's own fingerprint.
     pub enrol: EnrolSetup,
+    /// This Concord's id in lease holders; `main` sets the persistent one.
+    pub instance_id: String,
 }
 
 impl Settings {
@@ -121,6 +124,8 @@ impl Settings {
             poll_interval: Duration::from_secs(1),
             settle: Duration::from_secs(3),
             enrol: EnrolSetup::default(),
+            instance_id: crate::leases::new_instance_id()
+                .unwrap_or_else(|_| format!("{:016x}", now())),
         }
     }
 }
@@ -136,6 +141,9 @@ pub struct Oci {
     slots: Arc<Semaphore>,
     facts: Mutex<Facts>,
     enrol: enrol::Codes,
+    /// Guest leases: what keeps another Concord job, or a later restart, out
+    /// of a guest this one is working on. `active` stays the fast path.
+    leases: Arc<Leases>,
 }
 
 /// Mounts read with the update token, by guest, with when.
@@ -240,6 +248,8 @@ pub(crate) struct GuestView {
     update_available: bool,
     state: &'static str,
     job: Option<String>,
+    /// Who holds the guest, when someone does.
+    lease: Option<LeaseView>,
     binds: Vec<BindView>,
     last: Option<LastView>,
     parked: Vec<String>,
@@ -287,6 +297,8 @@ impl Oci {
             tracing::warn!(job = %j.id, kind = %j.kind, host = %j.host, vmid = j.vmid,
                 "the server stopped while this job ran; marked failed");
         }
+        let leases = Leases::new(store.clone(), settings.instance_id.clone());
+        leases.recover()?;
         for (node, vmid, step) in journals(&settings.journal_dir) {
             match step {
                 Some(Step::Verified) => {
@@ -330,11 +342,16 @@ impl Oci {
             active: Mutex::default(),
             facts: Mutex::default(),
             enrol: enrol::Codes::default(),
+            leases,
         }))
     }
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    pub fn leases(&self) -> &Arc<Leases> {
+        &self.leases
     }
 
     fn slot(&self, name: &str) -> Option<&HostSlot> {
@@ -600,6 +617,7 @@ impl Oci {
             update_available,
             state,
             job,
+            lease: self.leases.get(host, vmid)?,
             binds,
             last,
             parked,

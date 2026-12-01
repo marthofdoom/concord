@@ -9,6 +9,7 @@ use concord_oci::ImageRef;
 use concord_store::{Event, Job, JobState, Latest};
 
 use super::{lock, now, Oci, Updater};
+use crate::leases::{AcquireError, LeaseView, Purpose, DEFAULT_TTL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -84,6 +85,8 @@ impl End {
 pub(crate) enum StartError {
     /// The guest's job, already running.
     Busy(String),
+    /// Another purpose or instance holds the guest's lease.
+    Leased(Box<LeaseView>),
     Store(String),
 }
 
@@ -114,6 +117,7 @@ impl Oci {
     ) -> Result<String, StartError> {
         let id = job_id();
         let key = (host.to_string(), vmid);
+        let mut lease = None;
         {
             let mut active = lock(&self.active);
             if let Some(j) = active.get(&key) {
@@ -122,6 +126,18 @@ impl Oci {
             // Under the running map's lock, as the enrolment's hold is set.
             if lock(&self.enrol.changing).contains(host) {
                 return Err(StartError::Busy(super::ENROLLING.into()));
+            }
+            // Mutating jobs hold the guest in the store too, so that other
+            // subsystems and a restart see it. A check changes nothing.
+            if kind != Kind::Check {
+                match self
+                    .leases
+                    .acquire(host, vmid, Purpose::OciUpdate, &id, DEFAULT_TTL)
+                {
+                    Ok(g) => lease = Some(g),
+                    Err(AcquireError::Held(l)) => return Err(StartError::Leased(l)),
+                    Err(AcquireError::Store(e)) => return Err(StartError::Store(e)),
+                }
             }
             let job = Job {
                 id: id.clone(),
@@ -209,6 +225,7 @@ impl Oci {
             tracing::info!(target: "audit", user = %user, job = %jid, kind = kind.as_str(),
                 %host, vmid, ok = end.ok, "job ended");
             lock(&oci.active).remove(&(host, vmid));
+            drop(lease);
         });
         Ok(id)
     }
