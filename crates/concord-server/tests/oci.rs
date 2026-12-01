@@ -1072,10 +1072,16 @@ async fn a_restart_keeps_guests_with_an_update_journal_held() {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_secs();
-        for (vmid, job) in [(120, "old1"), (122, "old2"), (130, "old3")] {
+        // 130 is on a host the snapshot does not name, so it could be the
+        // unknown journal's guest.
+        for (host, vmid, job) in [
+            ("h1", 120, "old1"),
+            ("h1", 122, "old2"),
+            ("h3", 130, "old3"),
+        ] {
             store
                 .lease_acquire(
-                    "h1",
+                    host,
                     vmid,
                     &format!("{INSTANCE}/{job}"),
                     "oci-update",
@@ -1132,7 +1138,7 @@ async fn a_restart_keeps_guests_with_an_update_journal_held() {
         assert_eq!(s, StatusCode::CONFLICT, "{v}");
     }
     // The one kept for a journal of an unknown host is protected too.
-    let (s, v) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/130", None).await;
+    let (s, v) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h3/130", None).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
 }
 
@@ -1312,6 +1318,10 @@ async fn good_snapshot() -> concord_inventory::EstateSnapshot {
 }
 
 fn seed_lease(env: &Env, vmid: u32, job: &str) {
+    seed_lease_on(env, "h1", vmid, job);
+}
+
+fn seed_lease_on(env: &Env, host: &str, vmid: u32, job: &str) {
     let store = Store::open(&env.dir.path().join("concord.db")).expect("store");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1319,7 +1329,7 @@ fn seed_lease(env: &Env, vmid: u32, job: &str) {
         .as_secs();
     store
         .lease_acquire(
-            "h1",
+            host,
             vmid,
             &format!("{INSTANCE}/{job}"),
             "oci-update",
@@ -1450,6 +1460,82 @@ async fn a_store_error_while_taking_over_a_journaled_guest_is_tried_again() {
     assert!(!app.oci.reconcile_leases(&good));
     assert!(!app.oci.reconcile_leases(&good));
     db.execute_batch("DROP TRIGGER boom_u; DROP TRIGGER boom_i;")
+        .expect("untrigger");
+    assert!(app.oci.reconcile_leases(&good));
+    let l = get(&app, "/api/v1/leases").await;
+    let a = lease_of(&l, 120).expect("held after the retry");
+    assert_eq!(
+        (a["job"].clone(), a["live"].clone()),
+        (json!("old1"), json!(true)),
+        "{l}"
+    );
+}
+
+#[tokio::test]
+async fn a_lease_of_a_reporting_hosts_same_numbered_guest_is_not_bridged_for_a_down_hosts_journal()
+{
+    let env = Env::new();
+    // h1 is down with a journal for its own guest 120; h2 reports and its
+    // guest 120 had a lease from the previous run, with no journal.
+    write_journal(&env, "node1", 120, "swap-requested");
+    seed_lease(&env, 120, "old1");
+    seed_lease_on(&env, "h2", 120, "old2");
+    let app = env.start_blind(FakeRegistry::new(true)).await;
+    let mut down = good_snapshot().await;
+    for h in &mut down.hosts {
+        if h.name == "h1" {
+            h.node = None;
+            h.guests.clear();
+        }
+    }
+    assert!(!app.oci.reconcile_leases(&down));
+    let l = get(&app, "/api/v1/leases").await;
+    // The journal's own host: bridged, live, unbreakable.
+    let a = lease_of(&l, 120).expect("h1/120 held");
+    assert_eq!(
+        (a["host"].clone(), a["job"].clone(), a["live"].clone()),
+        (json!("h1"), json!("old1"), json!(true)),
+        "{l}"
+    );
+    migration_refused(&app, 120);
+    // The reporting host's guest is another guest: released, free to use.
+    assert_eq!(l["leases"].as_array().expect("l").len(), 1, "{l}");
+    app.oci
+        .leases()
+        .acquire(
+            "h2",
+            120,
+            leases::Purpose::Migration,
+            "m1",
+            leases::DEFAULT_TTL,
+        )
+        .expect("h2/120 is free");
+    // Another pass changes neither.
+    assert!(!app.oci.reconcile_leases(&down));
+    migration_refused(&app, 120);
+}
+
+#[tokio::test]
+async fn a_store_error_on_a_takeover_does_not_release_the_row_in_the_same_pass() {
+    let env = Env::new();
+    write_journal(&env, "node1", 120, "swap-requested");
+    seed_lease(&env, 120, "old1");
+    let app = env.start_blind(FakeRegistry::new(true)).await;
+    let good = good_snapshot().await;
+    // Only the acquire (an INSERT OR REPLACE) fails; the release is an UPDATE
+    // and would succeed.
+    let db = rusqlite::Connection::open(env.dir.path().join("concord.db")).expect("db");
+    db.execute_batch(
+        "CREATE TRIGGER boom_acq BEFORE INSERT ON lease
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )
+    .expect("trigger");
+    assert!(!app.oci.reconcile_leases(&good));
+    // Still the earlier run's holder, not freed in that pass.
+    let store = Store::open(&env.dir.path().join("concord.db")).expect("store");
+    let row = store.lease("h1", 120).expect("read").expect("row");
+    assert_eq!(row.holder, format!("{INSTANCE}/old1"));
+    db.execute_batch("DROP TRIGGER boom_acq;")
         .expect("untrigger");
     assert!(app.oci.reconcile_leases(&good));
     let l = get(&app, "/api/v1/leases").await;

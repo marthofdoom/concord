@@ -398,7 +398,9 @@ impl Oci {
     /// whose lease could not be written, is tried again with the next
     /// snapshot, without end; meanwhile the previous run's lease of such a
     /// guest is kept renewed, so it cannot run out before the journal's host
-    /// is known.
+    /// is known; that applies only to a guest of a host that has not reported
+    /// or that reports the journal's node, never to a same-numbered guest of
+    /// another reporting host.
     pub fn reconcile_leases(&self, snap: &EstateSnapshot) -> bool {
         let mut stale = lock(&self.stale);
         let Some(mut st) = stale.take() else {
@@ -422,6 +424,10 @@ impl Oci {
         }
         // Set when a write failed: not settled, the next snapshot tries again.
         let mut retry = false;
+        // Rows whose takeover hit a store error: they stay as they are and
+        // skip the release below, or the same pass would free the very lease
+        // the retry is meant to carry over.
+        let mut keep = Vec::new();
         for (host, vmid) in wanted {
             let key = (host.clone(), vmid);
             let active = lock(&self.active);
@@ -471,17 +477,26 @@ impl Oci {
                 // The row stays, and the guest is tried again.
                 Err(e @ AcquireError::Store(_)) => {
                     retry = true;
+                    if let Some(i) = at {
+                        keep.push(st.rows.remove(i));
+                    }
                     tracing::warn!(%host, vmid, error = %e,
                         "cannot hold a guest that has an update journal; trying again");
                 }
             }
             drop(active);
         }
-        // A row can only belong to an unresolved journal if the VMIDs match;
-        // every other one has no journal on any node.
-        let unresolved_vmid = |v: u32| unresolved.iter().any(|(_, u)| *u == v);
+        // A guest can only carry an unresolved journal if its host has not
+        // reported, or reports that journal's node for it. The standalone
+        // hosts reuse VMIDs, so a reporting host's guest of the same number is
+        // another guest and its lease is released.
+        let bridgeable = |host: &str, v: u32| {
+            unresolved
+                .iter()
+                .any(|(node, u)| *u == v && Self::node_of(snap, host, v).is_none_or(|n| n == *node))
+        };
         for l in std::mem::take(&mut st.rows) {
-            if unresolved_vmid(l.vmid) {
+            if bridgeable(&l.host, l.vmid) {
                 let job = l.holder.split_once('/').map_or("journal", |(_, j)| j);
                 match self
                     .leases
@@ -503,8 +518,9 @@ impl Oci {
                 st.rows.push(l);
             }
         }
+        st.rows.extend(keep);
         // A journal that is gone, or found on another host, ends the bridge.
-        st.bridge.retain(|(_, v), _| unresolved_vmid(*v));
+        st.bridge.retain(|(h, v), _| bridgeable(h, *v));
         for (node, vmid) in &unresolved {
             tracing::debug!(%node, vmid, "no host has reported this journal's node yet");
         }
