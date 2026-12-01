@@ -1,0 +1,6 @@
+{
+  "body": {
+    "error": "mp2 is mounted read-only and needs no class"
+  },
+  "status": 400
+}

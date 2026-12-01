@@ -1,0 +1,8 @@
+{
+  "body": {
+    "role": "readonly",
+    "source": "local",
+    "user": "reader1"
+  },
+  "status": 200
+}

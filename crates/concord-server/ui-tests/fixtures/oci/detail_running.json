@@ -1,0 +1,38 @@
+{
+  "body": {
+    "binds": [
+      {
+        "class": "unclassified",
+        "mp": "mp0",
+        "path": "/srv/app1/conf/",
+        "read_only": false
+      },
+      {
+        "class": "unclassified",
+        "mp": "mp1",
+        "path": "/srv/media",
+        "read_only": false
+      },
+      {
+        "class": "read-only",
+        "mp": "mp2",
+        "path": "/srv/shared",
+        "read_only": true
+      }
+    ],
+    "history": [],
+    "host": "h1",
+    "job": "e7b1c1dc3d806eee93be2ae6",
+    "last": null,
+    "latest": null,
+    "name": "app1",
+    "parked": [],
+    "platform_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "recorded_at": 1,
+    "reference": "docker.io/library/app1:1",
+    "state": "job-running",
+    "update_available": false,
+    "vmid": 120
+  },
+  "status": 200
+}

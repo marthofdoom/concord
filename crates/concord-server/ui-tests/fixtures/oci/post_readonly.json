@@ -1,0 +1,6 @@
+{
+  "body": {
+    "error": "read-only: this needs an admin"
+  },
+  "status": 403
+}

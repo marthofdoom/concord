@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "updates_disabled",
+    "error": "updates are off on h2: no [hosts.updates] in the configuration for this host"
+  },
+  "status": 409
+}

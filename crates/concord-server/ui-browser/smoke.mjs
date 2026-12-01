@@ -1,0 +1,131 @@
+// Browser smoke test of the console: starts a small local server that serves
+// the real assets (index.html, app.js, logic.js, app.css, under the same
+// Content-Security-Policy as the controller) and answers /api/v1 with the
+// captured fixtures, then drives a real headless Firefox through WebDriver
+// BiDi and reads the rendered DOM. It is not part of CI (no browser there is
+// guaranteed): run it with
+//   node --experimental-websocket crates/concord-server/ui-browser/smoke.mjs
+// Needs `firefox` on PATH (set FIREFOX to override). Exits non-zero on failure.
+import http from "node:http";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const here = new URL(".", import.meta.url);
+const asset = (n) => readFileSync(new URL(`../assets/${n}`, here));
+const fx = (n) => JSON.parse(readFileSync(new URL(`../ui-tests/fixtures/oci/${n}.json`, here), "utf8"));
+const lib = readFileSync(new URL("../src/lib.rs", here), "utf8");
+const CSP = lib.match(/const CSP: &str = "((?:[^"\\]|\\.|\\\n)*)";/s)[1].replace(/\\\n\s*/g, "");
+
+let role = "admin";
+const posts = [];
+const API = {
+  "GET /api/v1/session": () => [200, { user: "smoke", role }],
+  "GET /api/v1/estate": () => [200, { hosts: [], guests: [], taken_at: Math.floor(Date.now() / 1000) }],
+  "GET /api/v1/oci": () => [200, fx("list_adopted").body],
+  "GET /api/v1/oci/h1/120": () => [200, fx("detail").body],
+  "POST /api/v1/oci/h1/120/plan": () => [200, { ok: false, refusals: ["cannot read the old image's config; accept the new image's defaults explicitly"], steps: [] }],
+  "POST /api/v1/oci/h1/120/adopt": () => [200, fx("adopt_again").body],
+};
+const types = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", html: "text/html" };
+const server = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c));
+  req.on("end", () => {
+    const send = (code, buf, type) => { res.writeHead(code, { "content-type": type, "content-security-policy": CSP, "cache-control": "no-store" }); res.end(buf); };
+    const path = req.url.split("?")[0];
+    if (path === "/") return send(200, asset("index.html"), types.html);
+    if (path.startsWith("/ui/")) { try { return send(200, asset(path.slice(4)), types[path.split(".").pop()]); } catch { return send(404, "", "text/plain"); } }
+    if (req.method !== "GET") posts.push(`${req.method} ${path}`);
+    const f = API[`${req.method} ${path}`];
+    if (!f) return send(404, JSON.stringify({ error: "no fixture" }), "application/json");
+    const [code, b] = f();
+    send(code, JSON.stringify(b), "application/json");
+  });
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+// ---- minimal WebDriver BiDi client ----
+const profile = mkdtempSync(join(tmpdir(), "concord-ff-"));
+const port = 9000 + Math.floor(Math.random() * 900);
+const ff = spawn(process.env.FIREFOX || "firefox", ["--headless", "--no-remote", "--profile", profile, `--remote-debugging-port=${port}`, "about:blank"], { stdio: "ignore" });
+const cleanup = () => { ff.kill(); server.close(); try { rmSync(profile, { recursive: true, force: true }); } catch { /* best effort */ } };
+let ws;
+for (let i = 0; i < 100 && !ws; i++) {
+  await new Promise((r) => setTimeout(r, 200));
+  ws = await new Promise((resolve) => { const s = new WebSocket(`ws://127.0.0.1:${port}/session`); s.onopen = () => resolve(s); s.onerror = () => resolve(null); });
+}
+if (!ws) { cleanup(); console.error("could not reach Firefox's BiDi port"); process.exit(2); }
+let n = 0; const waiting = new Map();
+ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); } };
+const bidi = (method, params = {}) => new Promise((resolve, reject) => {
+  const id = ++n; waiting.set(id, (d) => (d.type === "error" ? reject(new Error(method + ": " + d.message)) : resolve(d.result)));
+  ws.send(JSON.stringify({ id, method, params }));
+});
+await bidi("session.new", { capabilities: {} });
+const { contexts } = await bidi("browsingContext.getTree", {});
+const context = contexts[0].context;
+const run = async (expression) => {
+  const r = await bidi("script.evaluate", { expression, target: { context }, awaitPromise: true, resultOwnership: "none" });
+  if (r.type === "exception") throw new Error(JSON.stringify(r.exceptionDetails.text));
+  return r.result.value;
+};
+const open = (hash) => bidi("browsingContext.navigate", { context, url: base + "/#" + hash.replace(/^#/, ""), wait: "complete" });
+const until = async (expr, what) => { for (let i = 0; i < 60; i++) { if (await run(expr)) return; await new Promise((r) => setTimeout(r, 100)); } throw new Error("timed out waiting for " + what); };
+const mainText = () => run("document.getElementById('main') ? document.getElementById('main').innerText : ''");
+
+let failed = 0;
+const check = (ok, what) => { console.log((ok ? "ok   " : "FAIL ") + what); if (!ok) failed++; };
+try {
+  // A page error anywhere is a failure: a preload script runs in every document before the page's own scripts
+  // (so it survives reloads) and keeps what it sees in sessionStorage, which a reload does not clear. A rejected
+  // promise is how an exception in an async handler or in refresh code surfaces.
+  await bidi("script.addPreloadScript", {
+    functionDeclaration: `() => {
+      const note = (m) => { try { const a = JSON.parse(sessionStorage.getItem("__errs") || "[]"); a.push(String(m)); sessionStorage.setItem("__errs", JSON.stringify(a)); } catch (e) { /* storage blocked */ } };
+      window.addEventListener("error", (e) => note("error: " + e.message));
+      window.addEventListener("unhandledrejection", (e) => note("unhandledrejection: " + (e.reason && e.reason.message || e.reason)));
+    }`,
+  });
+  await open("/updates");
+  await until("!!document.querySelector('table')", "the Updates list");
+  let t = await mainText();
+  check(/hosts/i.test(t) && /app1/.test(t) && /update available/i.test(t), "Updates list renders hosts and the guest");
+  check(/import records/i.test(t), "admin sees the import panel");
+  check(await run("getComputedStyle(document.querySelector('table')).display !== 'none'"), "styles are applied (CSP allows app.css)");
+
+  await open("/updates/h1/120");
+  await until("!!Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Plan update')", "the guest detail");
+  t = await mainText();
+  check(/advanced options for the plan/i.test(t) && /bind mounts/i.test(t) && /history/i.test(t), "detail renders actions, advanced options, binds, history");
+  check(await run("(() => { const l = document.getElementById('aac').parentElement; return l.hidden && getComputedStyle(l).display === 'none'; })()"), "accept_image_defaults is hidden before a refusing plan");
+  await run("Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Plan update').click()");
+  await until("!document.getElementById('aac').parentElement.hidden", "accept_image_defaults to appear");
+  check(true, "accept_image_defaults appears after a plan refuses over the image's defaults");
+  check(/plan refused/.test(await mainText()), "refusal is shown");
+
+  // Re-adopt: ask, send, and show what it replaces.
+  // The plan's end marks the guest stale until a fresh fetch lands; Re-adopt is off until then.
+  await until("(() => { const b = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…'); return !!b && !b.disabled; })()", "Re-adopt to be enabled");
+  await run("window.confirm = () => true; document.getElementById('ar').value = 'docker.io/library/app1:2'");
+  await run("Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…').click()");
+  await until("document.getElementById('main').innerText.includes('This replaces the earlier record')", "the adopt note");
+  check(posts.includes("POST /api/v1/oci/h1/120/adopt"), "re-adopt posted to the adopt route and the note shows `replaces`");
+
+  // Read-only: no import panel, actions off.
+  role = "readonly";
+  await open("/updates");
+  // A real reload, awaited to completion; then wait for something only the read-only session renders (the header's role).
+  await bidi("browsingContext.reload", { context, wait: "complete" });
+  await until("!!document.querySelector('.role') && document.querySelector('.role').textContent.includes('readonly') && !!document.querySelector('table')", "the read-only list");
+  check(!/import records/i.test(await mainText()), "read-only user has no import panel");
+  await open("/updates/h1/120");
+  await until("!!Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Plan update')", "read-only detail");
+  check(await run("Array.from(document.querySelectorAll('button')).filter((b) => /Plan update|Update…|Commit…|Re-adopt…/.test(b.textContent)).every((b) => b.disabled)"), "read-only: actions are disabled");
+  const errs = await run("sessionStorage.getItem('__errs') || '[]'");
+  check(errs === "[]", "no page errors" + (errs === "[]" ? "" : ": " + errs));
+} catch (e) { console.error(e); failed++; }
+cleanup();
+process.exit(failed ? 1 : 0);

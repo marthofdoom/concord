@@ -1,0 +1,12 @@
+{
+  "body": {
+    "platform_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "recorded": true,
+    "reference": "docker.io/library/app1:1",
+    "replaces": null,
+    "warnings": [
+      "the guest's entrypoint differs from what this image gives; it may run another image, or the entrypoint was changed by hand"
+    ]
+  },
+  "status": 200
+}

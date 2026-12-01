@@ -1,0 +1,10 @@
+{
+  "body": {
+    "ok": false,
+    "refusals": [
+      "PVE: mock: no response registered for GET /nodes/node1/lxc/120/pending"
+    ],
+    "steps": []
+  },
+  "status": 200
+}

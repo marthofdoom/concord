@@ -3,6 +3,9 @@
 import {
   attention, buildQuery, countBy, distinct, epochs, estateOutcome, filterGuests, fmtAgo, fmtBytes, fmtDuration,
   freshness, guestBadge, guestResult, signOutOutcome, guestHref, guestRows, hostBadge, loginOutcome, parseHash, pct, sortGuests, tfaAnswer,
+  JOB_POLL_MS, adoptBody, bindsBody, confirmText, digestBadge, jobOutcome, lastUpdateText, ociActions, ociHref, ociOutcome, ociRows,
+  ociStateBadge, planKey, shortDigest, unclassifiedBinds, planOptions, wantsImageDefaults, importBody, importSummary,
+  ACTION_TIMEOUT_MS, importConfirmText, importFits, importTooLarge, pollDelay,
 } from "/ui/logic.js";
 
 const REFRESH_MS = 5000;
@@ -18,6 +21,11 @@ const S = {
   notice: null,        // text that stays until acted on
   guest: null,         // {key, data, error, status}
   view: null,          // {key, update()} for the mounted route
+  oci: null,           // last good /api/v1/oci answer, {data, error}
+  ociGuest: null,      // {key, data, error} for the mounted updates detail
+  job: null,           // {key, id, action, state, progress, error} latest job for a guest
+  plan: null,          // {key, ok, refusals, steps, opts}: the last plan, valid for planKey only; opts is the body it was made with
+  adopt: null,         // {key, ...adopt answer}: what the last adopt recorded, shown on that guest's page
 };
 const sessions = epochs();
 const now = () => Math.floor(Date.now() / 1000);
@@ -71,14 +79,22 @@ function signedOut() {
   // The next login may be another user or a restarted controller: the old
   // picture must not be repainted as if it were current.
   S.estate = null; S.guest = null; S.fetchedAt = null;
+  S.oci = null; S.ociGuest = null; S.job = null; S.plan = null; S.adopt = null; again = false;
   S.waiting = false; S.fetchOk = true; S.error = null;
   renderShell();
 }
 
 // ---- refresh ----
 let inflight = false;
-async function refresh() {
-  if (!S.user || inflight) return;
+let again = false;
+// Bumped when an action or job ends: a guest fetched before that (including by
+// a refresh already in flight) may show a state that is gone.
+let ociGen = 0;
+// `force` asks for another round when one is already running, so an answer
+// that started before the change cannot be the last word.
+async function refresh(force) {
+  if (!S.user) return;
+  if (inflight) { if (force) again = true; return; }
   inflight = true;
   const current = sessions.start();
   try {
@@ -92,6 +108,7 @@ async function refresh() {
     if (o.kind === "starting") S.estate = null;
     if (o.kind === "ok") { S.estate = body; S.fetchedAt = now(); }
     await refreshGuest(current);
+    await refreshOci(current);
   } catch (e) {
     if (e instanceof Unauthorized || !current()) return;
     S.waiting = false;
@@ -102,6 +119,14 @@ async function refresh() {
     if (current()) inflight = false;
   }
   if (current()) paint();
+  if (again && current()) { again = false; refresh(); }
+}
+
+// An action or job just ended: mark what is shown as old and fetch again.
+function changed() {
+  ociGen++;
+  if (S.ociGuest) S.ociGuest = { ...S.ociGuest, stale: true };
+  refresh(true);
 }
 
 async function refreshGuest(current) {
@@ -121,6 +146,36 @@ async function refreshGuest(current) {
   }
 }
 
+// The updates pages have their own endpoints; a failure there is shown on
+// those pages only and never makes the estate look unreachable.
+async function refreshOci(current) {
+  const { path } = parseHash(location.hash);
+  if (path[0] !== "updates") { S.oci = null; S.ociGuest = null; return; }
+  const get = async (url) => {
+    try {
+      const r = await api(url);
+      const body = await json(r);
+      return r.ok && body ? { data: body, error: null } : { data: null, error: ociOutcome(r.status, body).error };
+    } catch (e) {
+      if (e instanceof Unauthorized) throw e;
+      return { data: null, error: "no answer from the controller" };
+    }
+  };
+  const gen = ociGen;
+  const list = await get("/api/v1/oci");
+  if (!current()) return;
+  S.oci = list;
+  if (path.length >= 3) {
+    const key = path[1] + "/" + path[2];
+    const d = await get(`/api/v1/oci/${encodeURIComponent(path[1])}/${encodeURIComponent(path[2])}`);
+    if (!current()) return;
+    S.ociGuest = { key, ...d, stale: gen !== ociGen };
+    const g = d.data;
+    // An "unknown" job is not re-tracked from here: its own end fires this refresh, which would loop. trackJob schedules its retry with a backoff.
+    if (g && g.job && (!S.job || S.job.key !== key || S.job.id !== String(g.job))) trackJob(key, String(g.job), "job");
+  } else S.ociGuest = null;
+}
+
 // ---- shell ----
 let els = {};
 function renderShell() {
@@ -130,7 +185,7 @@ function renderShell() {
   els.updated = h("span", { class: "updated" });
   els.main = h("main", { id: "main", tabindex: "-1" });
   els.nav = h("nav", { "aria-label": "Sections" },
-    ["overview:Overview:#/", "hosts:Hosts:#/hosts", "guests:Guests:#/guests"].map((s) => {
+    ["overview:Overview:#/", "hosts:Hosts:#/hosts", "guests:Guests:#/guests", "updates:Updates:#/updates"].map((s) => {
       const [id, label, href] = s.split(":");
       return h("a", { href, "data-nav": id, text: label });
     }));
@@ -259,7 +314,7 @@ function paint() {
 }
 setInterval(() => { if (S.user && !document.hidden) paint(); }, 1000);
 setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { refresh(); if (S.job && S.job.resume) S.job.resume(); } });
 
 // ---- routing ----
 window.addEventListener("hashchange", () => route(false));
@@ -272,9 +327,13 @@ function route(first) {
   if (!a) view = overviewView();
   else if (a === "hosts" && !b) { nav = "hosts"; view = hostsView(); }
   else if (a === "hosts") { nav = "hosts"; view = hostView(b); }
+  else if (a === "updates" && b && c) { nav = "updates"; view = ociGuestView(b, c); S.ociGuest = null; }
+  else if (a === "updates") { nav = "updates"; view = ociView(); }
   else if (a === "guests" && b && c) { nav = "guests"; view = guestView(b, c); S.guest = null; }
   else if (a === "guests") { nav = "guests"; view = guestsView(query); }
   else view = notFoundView();
+  // A job is followed only while its guest's page is open.
+  if (S.job && !(a === "updates" && b && c && S.job.key === b + "/" + c)) stopJob();
   for (const l of els.nav.querySelectorAll("a")) {
     if (l.dataset.nav === nav) l.setAttribute("aria-current", "page"); else l.removeAttribute("aria-current");
   }
@@ -283,7 +342,8 @@ function route(first) {
   document.title = view.title + " · Concord";
   if (!first) { window.scrollTo(0, 0); els.main.focus({ preventScroll: true }); }
   paint();
-  if (a === "guests" && b && c) refresh();
+  if ((a === "guests" || a === "updates") && b && c) refresh();
+  else if (a === "updates") refresh();
 }
 
 function waitingView(what) {
@@ -485,6 +545,341 @@ function guestView(host, vmid) {
   } };
 }
 function cfgValue(v) { return typeof v === "string" ? v : JSON.stringify(v); }
+
+// ---- OCI updates ----
+const isAdmin = () => !!S.user && S.user.role === "admin";
+const guestKey = (g) => g.host + "/" + g.vmid;
+const shortD = (d) => h("span", { class: "mono", title: d || "", text: shortDigest(d) });
+const when = (secs) => (typeof secs === "number" ? new Date(secs * 1000).toLocaleString() : "never");
+
+function ociBanner(o) {
+  return o && o.error ? h("p", { class: "banner bad", role: "alert" }, h("strong", { text: "✕ Updates unavailable. " }), o.error) : null;
+}
+
+// Brings a concordctl record file into the server's store (admin only). Kept
+// outside the repainted list so the chosen file and the result stay.
+function importPanel() {
+  if (!isAdmin()) return null;
+  const file = h("input", { id: "imf", type: "file", accept: ".json,application/json", "aria-label": "concordctl image record file" });
+  const out = h("div", { role: "status", "aria-live": "polite" });
+  const go = h("button", { type: "button", text: "Import", onclick: async () => {
+    // Disabled before the first await, so a quick second click cannot post the file twice.
+    if (go.disabled) return;
+    go.disabled = true; file.disabled = true;
+    try {
+      const f = file.files && file.files[0];
+      if (!f) { replace(out, h("p", { class: "err", text: "Choose a record file first." })); return; }
+      if (!importFits(f.size)) { replace(out, h("p", { class: "err", role: "alert", text: importTooLarge("That file") })); return; }
+      const b = importBody(await f.text());
+      if (b.error) { replace(out, h("p", { class: "err", role: "alert", text: b.error })); return; }
+      const payload = JSON.stringify(b.body);
+      if (!importFits(new TextEncoder().encode(payload).length)) { replace(out, h("p", { class: "err", role: "alert", text: importTooLarge("That file, as sent,") })); return; }
+      if (!window.confirm(importConfirmText(f.name, b.body))) return;
+      try {
+        const r = await api("/api/v1/oci/import", { method: "POST", body: payload, timeout: ACTION_TIMEOUT_MS });
+        const o = ociOutcome(r.status, await json(r));
+        if (o.kind !== "imported") { replace(out, h("p", { class: "err", role: "alert", text: o.error || "The import was not accepted." })); }
+        else {
+          replace(out, h("p", {}, "Imported: " + importSummary(o.rows) + ". Existing records are never replaced."),
+            h("div", { class: "tablewrap" }, h("table", { class: "dense" },
+              h("thead", {}, h("tr", {}, ["Node", "VMID", "Host", "Result", "Detail"].map((x) => h("th", { scope: "col", text: x })))),
+              h("tbody", {}, o.rows.map((x) => h("tr", {}, h("td", { text: x.node }), h("td", { text: String(x.vmid) }), h("td", { text: x.host || "" }),
+                h("td", {}, badge(x.result === "added" || x.result === "same" ? { cls: "ok", glyph: "●", text: x.result } : { cls: "warn", glyph: "▲", text: String(x.result) })),
+                h("td", { class: "why", text: x.detail || "" })))))));
+        }
+      } catch (e) {
+        if (e instanceof Unauthorized) return;
+        replace(out, h("p", { class: "err", role: "alert", text: "No answer from the controller; the import may or may not have happened. Check the list before retrying." }));
+      }
+      changed();
+    } finally {
+      go.disabled = false; file.disabled = false;
+    }
+  } });
+  return h("section", { class: "card" }, h("h2", { text: "Import records" }),
+    h("p", { class: "muted small", text: "Bring in the image records of a concordctl update record file. A guest that already has a record keeps it." }),
+    h("div", { class: "filters" }, h("label", { for: "imf", text: "Record file " }), file, go), out);
+}
+
+function ociView() {
+  const box = h("div");
+  return { title: "Updates", el: h("div", {}, h("h1", { text: "Updates" }), box, importPanel()), update() {
+    const o = S.oci;
+    if (!o) { replace(box, h("p", { class: "empty", text: "Loading updates…" })); return; }
+    if (!o.data) { replace(box, ociBanner(o)); return; }
+    const t = now();
+    const rows = ociRows(o.data);
+    replace(box,
+      h("h2", { text: "Hosts" }),
+      h("div", { class: "tablewrap" }, h("table", { class: "dense" },
+        h("thead", {}, h("tr", {}, ["Host", "Updates", "Reason"].map((x) => h("th", { scope: "col", text: x })))),
+        h("tbody", {}, (o.data.hosts || []).map((x) => h("tr", {},
+          h("th", { scope: "row" }, link("#/hosts/" + encodeURIComponent(x.host), x.host)),
+          h("td", {}, x.updates_enabled ? badge({ cls: "ok", glyph: "●", text: "enabled" }) : badge({ cls: "warn", glyph: "▲", text: "disabled" })),
+          h("td", { class: x.updates_enabled ? "muted" : "", text: x.reason || "" })))))),
+      h("h2", { text: "Guests" }),
+      rows.length ? h("div", { class: "tablewrap" }, h("table", { class: "dense" },
+        h("thead", {}, h("tr", {}, ["Guest", "Host", "Image", "Current", "Latest", "Update", "State", "Last update", "Parked"].map((x) => h("th", { scope: "col", text: x })))),
+        h("tbody", {}, rows.map((g) => h("tr", {},
+          h("td", {}, link(ociHref(g.host, g.vmid), g.name || "(unnamed)"), " ", h("span", { class: "muted", text: "#" + g.vmid })),
+          h("td", { text: g.host }),
+          h("td", { class: "mono", text: g.reference || "not adopted" }),
+          h("td", {}, shortD(g.platform_digest)),
+          h("td", {}, g.latest && g.latest.error ? h("span", { class: "err", text: g.latest.error }) : shortD(g.latest && g.latest.platform_digest)),
+          h("td", {}, badge(digestBadge(g))),
+          h("td", {}, badge(ociStateBadge(g.state))),
+          h("td", { text: lastUpdateText(g.last, t) }),
+          h("td", { class: "mono", text: (g.parked || []).join(", ") }))))))
+        : h("p", { class: "empty", text: "No guests are known to the updates subsystem." }));
+  } };
+}
+
+// ---- jobs ----
+// One tracked job at a time, followed only while its guest's page is open and
+// the tab is visible; its progress lines are shown until the page is left.
+function stopJob() { S.job = null; }
+// How many times the same job has ended "unknown" in a row, so the retry delay keeps growing across re-tracks.
+let unknownRuns = { key: null, id: null, n: 0 };
+function trackJob(key, id, action) {
+  const job = { key, id, action, state: "running", progress: [], error: null, note: null, resume: null };
+  S.job = job;
+  const current = sessions.start();
+  let timer = null;     // a poll is scheduled
+  let polling = false;  // a poll is in the air
+  let failures = 0;
+  if (unknownRuns.key !== key || unknownRuns.id !== id) unknownRuns = { key, id, n: 0 };
+  const live = () => current() && S.job === job;
+  const later = (ms) => { timer = setTimeout(step, ms); };
+  async function step() {
+    timer = null;
+    if (!live()) return;
+    // Paused while hidden; the visibilitychange handler resumes it.
+    if (document.hidden) return;
+    polling = true;
+    let o;
+    try {
+      const r = await api("/api/v1/jobs/" + encodeURIComponent(id));
+      o = jobOutcome(r.status, await json(r));
+    } catch (e) {
+      if (e instanceof Unauthorized) return;
+      o = { kind: "transient", error: "no answer from the controller" };
+    } finally { polling = false; }
+    if (!live()) return;
+    if (o.jobKind) job.action = o.jobKind;
+    if (o.progress) job.progress = o.progress;
+    if (o.kind === "transient") {
+      // The poll failed, not the job: keep asking, slower each time.
+      failures++;
+      job.note = "connection trouble (" + o.error + "); still trying";
+      later(pollDelay(failures));
+    } else if (o.kind === "running") {
+      failures = 0; job.note = null;
+      later(pollDelay(0));
+    } else {
+      job.note = null;
+      if (o.kind === "error") {
+        job.state = "unknown"; job.error = o.error;
+        // The guest may still name this job: ask again, but only after a growing delay (capped), and not from the refresh this end fires.
+        unknownRuns.n++;
+        setTimeout(() => { if (live()) { S.job = null; refresh(true); } }, pollDelay(unknownRuns.n));
+      } else {
+        unknownRuns = { key: null, id: null, n: 0 }; job.state = o.kind === "done" ? "done" : "failed"; job.error = o.error || null; job.result = o.result || null; }
+      S.plan = null;
+      changed();
+    }
+    paint();
+  }
+  job.resume = () => { if (live() && job.state === "running" && !timer && !polling) step(); };
+  step();
+}
+
+function jobBox(job) {
+  if (!job) return null;
+  const b = job.state === "running" ? { cls: "warn", glyph: "◆", text: "running" } : job.state === "done" ? { cls: "ok", glyph: "●", text: "done" }
+    : job.state === "unknown" ? { cls: "warn", glyph: "?", text: "state unknown" } : { cls: "bad", glyph: "✕", text: "failed" };
+  return h("section", { class: "card", "aria-live": "polite" }, h("h2", { text: "Job: " + job.action }),
+    h("p", {}, badge(b), h("span", { class: "muted small", text: "job " + job.id }), job.state === "running" && job.note ? h("span", { class: "warn small", text: " " + job.note }) : null),
+    job.error ? h("p", { class: "err", role: "alert", text: job.error }) : null,
+    job.result ? h("pre", { class: "mono small", text: job.result }) : null,
+    job.progress.length ? h("ul", { class: "progress" }, job.progress.map((p) => h("li", {}, h("span", { class: "muted small", text: when(p.at) + " " }), p.msg))) : h("p", { class: "muted small", text: "No progress reported yet." }));
+}
+
+// What an adopt recorded, what it replaced, and what the engine warns about.
+function adoptNote(a) {
+  if (!a) return null;
+  return h("section", { class: "card", "aria-live": "polite" }, h("h2", { text: "Adopted" }),
+    h("p", {}, a.recorded ? "Recorded " : "Already recorded as ", h("span", { class: "mono", text: a.reference }), " at ", shortD(a.platform_digest), "."),
+    a.replaces ? h("p", {}, "This replaces the earlier record at ", shortD(a.replaces), ".") : null,
+    (a.warnings || []).length ? h("div", {}, h("h3", { text: "Warnings" }), h("ul", {}, a.warnings.map((w) => h("li", { class: "warn", text: w })))) : null);
+}
+
+function ociGuestView(host, vmid) {
+  const box = h("div");
+  const key = host + "/" + vmid;
+  const chosen = {};
+  const ref = h("input", { id: "ar", name: "reference", placeholder: "docker.io/library/nginx:1.27", autocomplete: "off", "aria-label": "Image reference" });
+  const dig = h("input", { id: "ad", name: "digest", placeholder: "sha256:… (optional)", autocomplete: "off", "aria-label": "Digest (optional)" });
+  let sig = "";
+  // An action's POST is outstanding: every control is off until it ends.
+  let pending = false;
+  const err = h("p", { class: "err", role: "alert" });
+  // Advanced options for plan (and, through the plan that passed, update). Kept
+  // outside the repainted markup so what is typed survives it.
+  const advTo = h("input", { id: "ato", name: "to", placeholder: "follow another reference, e.g. docker.io/library/nginx:1.28", autocomplete: "off", "aria-label": "Follow this image reference instead" });
+  const advHours = h("input", { id: "ahr", name: "reuse_backup_hours", type: "number", min: "1", step: "1", placeholder: "hours, blank = take a new backup", autocomplete: "off", "aria-label": "Reuse a backup at most this many hours old" });
+  const advAccept = h("input", { id: "aac", name: "accept_image_defaults", type: "checkbox" });
+  const advAcceptLabel = h("label", { hidden: true }, advAccept, " Take the new image's entrypoint and environment as they are (the old image's config could not be fetched)");
+
+  // Run one action: confirm if it needs one, post, then follow the job it starts.
+  async function run(action, g, body) {
+    if (pending) return;
+    err.textContent = "";
+    const ask = confirmText(action, g, body);
+    if (ask && !window.confirm(ask)) return;
+    // Before the first await, so a second click finds the controls off.
+    pending = true; sig = ""; paint();
+    try {
+      // Re-adopt is the adopt route; the server answers `replaces`.
+      const route = action === "readopt" ? "adopt" : action;
+      // A dry run reads the registry and the host agent; the server allows it up to 290 s.
+      const r = await api(`/api/v1/oci/${encodeURIComponent(host)}/${encodeURIComponent(vmid)}/${route}`, { method: "POST", body: body ? JSON.stringify(body) : undefined, timeout: action === "plan" ? 300000 : ACTION_TIMEOUT_MS });
+      const o = ociOutcome(r.status, await json(r));
+      if (o.kind === "job") { trackJob(key, o.job, action); }
+      else if (o.kind === "plan") { S.plan = { key: planKey(g), ok: o.ok, refusals: o.refusals, steps: o.steps, opts: body || null }; }
+      else if (o.kind === "adopted") { S.plan = null; S.adopt = { key, ...o }; }
+      else if (o.kind === "guest") {
+        // binds answers with the Guest: show it now instead of waiting for the next poll.
+        S.plan = null;
+        if (S.ociGuest && S.ociGuest.key === key && S.ociGuest.data) S.ociGuest = { ...S.ociGuest, data: { ...o.guest, history: S.ociGuest.data.history } };
+      }
+      else if (o.kind === "ok") { S.plan = null; }
+      else {
+        err.textContent = o.error;
+        if (o.kind === "busy" && o.job && (!S.job || S.job.key !== key || S.job.id !== o.job)) trackJob(key, o.job, "job");
+      }
+    } catch (e) {
+      if (e instanceof Unauthorized) return;
+      err.textContent = "No answer from the controller; the action may or may not have started. Check the state before retrying.";
+    } finally { pending = false; }
+    sig = ""; changed(); paint();
+  }
+
+  function binds(g, admin) {
+    if (!(g.binds || []).length) return h("p", { class: "muted", text: "This guest has no bind mounts." });
+    const pending = unclassifiedBinds(g);
+    const sel = (b) => {
+      const s = h("select", { "aria-label": "Class for " + b.mp, disabled: !admin, title: admin ? "" : "Read-only users cannot change this.", onchange: () => { chosen[b.mp] = s.value; sig = ""; paint(); } },
+        h("option", { value: "", text: "choose…" }), h("option", { value: "config", text: "config (backed up with the guest)" }), h("option", { value: "bulk", text: "bulk (large data, not copied)" }));
+      s.value = chosen[b.mp] || "";
+      return s;
+    };
+    const body = bindsBody(g, chosen);
+    return h("div", {},
+      pending.length ? h("p", { class: "banner warn" }, h("strong", { text: "▲ " + pending.length + " bind mount" + (pending.length === 1 ? "" : "s") + " not classified. " }),
+        "Choose config or bulk for each before an update can be planned. This is asked once and remembered.") : h("p", { class: "ok" }, h("span", { "aria-hidden": "true", text: "● " }), "Every bind mount is classified."),
+      h("div", { class: "tablewrap" }, h("table", { class: "dense" },
+        h("thead", {}, h("tr", {}, ["Mount", "Path", "Class"].map((x) => h("th", { scope: "col", text: x })))),
+        h("tbody", {}, g.binds.map((b) => h("tr", {}, h("th", { scope: "row", class: "mono", text: b.mp }),
+          h("td", { class: "mono", text: b.path + (b.read_only ? " (read-only)" : "") }),
+          h("td", {}, b.class === "unclassified" ? sel(b) : badge({ cls: "muted", glyph: "●", text: b.class }))))))),
+      pending.length ? h("p", {}, h("button", { type: "button", text: "Save classification", disabled: !admin || !body, title: !admin ? "Read-only users cannot change this." : body ? "" : "Choose a class for every unclassified bind.",
+        onclick: () => run("binds", g, body).then(() => { for (const k of Object.keys(chosen)) delete chosen[k]; }) })) : null);
+  }
+
+  function actions(g) {
+    const planOk = !!S.plan && S.plan.key === planKey(g) && S.plan.ok;
+    const busy = !!S.job && S.job.key === key && S.job.state === "running";
+    const acts = Object.fromEntries(ociActions(g, { admin: isAdmin(), planOk, busy, stale: !!(S.ociGuest && S.ociGuest.stale), pending }).map((a) => [a.id, a]));
+    const btn = (id, label, onclick, quiet) => h("button", { type: "button", class: quiet ? "quiet" : "", text: label, disabled: !acts[id].enabled, title: acts[id].why, onclick });
+    return h("div", {},
+      g.state === "unmanaged" ? h("form", { class: "filters", onsubmit: (e) => {
+        e.preventDefault();
+        const b = adoptBody(ref.value, dig.value);
+        if (!b) { err.textContent = "Enter an image reference with no spaces."; return; }
+        run("adopt", g, b);
+      } },
+        h("label", { class: "grow" }, h("span", { text: "Image reference" }), ref),
+        h("label", { class: "grow" }, h("span", { text: "Digest (optional)" }), dig),
+        h("button", { type: "submit", text: "Adopt", disabled: !acts.adopt.enabled, title: acts.adopt.why })) : null,
+      g.state !== "unmanaged" && isAdmin() ? h("div", { class: "filters" },
+        h("label", { class: "grow" }, h("span", { text: "Re-adopt as: image reference" }), ref),
+        h("label", { class: "grow" }, h("span", { text: "Digest (optional)" }), dig)) : null,
+      h("div", { class: "filters" },
+        btn("check", "Check now", () => run("check", g), true),
+        btn("plan", "Plan update", () => {
+          const o = planOptions({ to: advTo.value, hours: advHours.value, accept: advAccept.checked });
+          if (o.error) { err.textContent = o.error; return; }
+          run("plan", g, o.body);
+        }, true),
+        btn("update", "Update…", () => run("update", g, S.plan && S.plan.opts)),
+        btn("readopt", "Re-adopt…", () => {
+          const b = adoptBody(ref.value, dig.value);
+          if (!b) { err.textContent = "Enter the image reference to re-adopt as, with no spaces."; return; }
+          run("readopt", g, b);
+        }, true),
+        btn("commit", "Commit…", () => run("commit", g)),
+        btn("rollback", "Roll back…", () => run("rollback", g), true),
+        btn("recover", "Recover…", () => run("recover", g), true),
+        btn("discard-parked", "Discard parked…", () => run("discard-parked", g), true)),
+      h("details", {}, h("summary", { text: "Advanced options for the plan" }),
+        h("p", { class: "muted small", text: "The update uses the options of the plan that passed. Changing one means planning again." }),
+        h("label", { for: "ato", text: "Follow this reference instead " }), advTo,
+        h("label", { for: "ahr", text: "Reuse a backup at most this many hours old " }), advHours,
+        advAcceptLabel),
+      isAdmin() ? null : h("p", { class: "muted small", text: "You are signed in read-only: the actions are disabled." }),
+      err);
+  }
+
+  function plan(g) {
+    const p = S.plan && S.plan.key === planKey(g) ? S.plan : null;
+    // Offered only once a plan says the image's defaults are what stands in the way.
+    advAcceptLabel.hidden = !(advAccept.checked || (p && wantsImageDefaults(p.refusals)));
+    if (!p) return h("p", { class: "muted small", text: "No current plan. Update stays disabled until a plan passes." });
+    return h("div", {},
+      h("p", {}, badge(p.ok ? { cls: "ok", glyph: "●", text: "plan passes" } : { cls: "bad", glyph: "✕", text: "plan refused" })),
+      p.refusals.length ? h("div", {}, h("h3", { text: "Refusals" }), h("ul", {}, p.refusals.map((x) => h("li", { class: "err", text: x }))),
+        wantsImageDefaults(p.refusals) ? h("p", { class: "muted small", text: "To go on anyway, tick \"Take the new image's entrypoint and environment as they are\" under Advanced options, then plan again." }) : null) : null,
+      p.steps.length ? h("div", {}, h("h3", { text: "Steps" }), h("ol", {}, p.steps.map((x) => h("li", { text: x })))) : null);
+  }
+
+  return { title: "Updates " + vmid, el: h("div", {}, h("p", { class: "crumb" }, link("#/updates", "Updates"), " / " + host + " / " + vmid), box), update() {
+    const d = S.ociGuest && S.ociGuest.key === key ? S.ociGuest : null;
+    if (!d) { replace(box, h("p", { class: "empty", text: "Loading…" })); return; }
+    if (!d.data) { replace(box, ociBanner({ error: d.error })); return; }
+    const g = d.data;
+    // Rebuilt only when something shown changes, so typing and open menus survive the 1 s repaint.
+    const next = JSON.stringify([g, S.job && S.job.key === key ? S.job : null, S.plan, S.adopt && S.adopt.key === key ? S.adopt : null, isAdmin(), pending, !!d.stale, Math.floor(now() / 30), Object.keys(chosen).map((k) => k + chosen[k])]);
+    if (next === sig) return;
+    sig = next;
+    const t = now();
+    const hostInfo = S.oci && S.oci.data && (S.oci.data.hosts || []).find((x) => x.host === host);
+    replace(box,
+      h("h1", {}, g.name || "(unnamed)", " ", h("span", { class: "muted", text: "#" + g.vmid })),
+      hostInfo && !hostInfo.updates_enabled ? h("p", { class: "banner warn" }, h("strong", { text: "▲ Updates are disabled on " + host + ". " }), hostInfo.reason || "") : null,
+      adoptNote(S.adopt && S.adopt.key === key ? S.adopt : null),
+      h("div", { class: "grid" },
+        h("section", { class: "card" }, h("h2", { text: "Image" }), kv([
+          ["State", badge(ociStateBadge(g.state))], ["Update", badge(digestBadge(g))],
+          ["Reference", g.reference ? h("span", { class: "mono", text: g.reference }) : "not adopted"],
+          ["Current", shortD(g.platform_digest)],
+          ["Latest", g.latest ? (g.latest.error ? h("span", { class: "err", text: g.latest.error }) : [shortD(g.latest.platform_digest), " checked " + when(g.latest.checked_at)]) : "not checked"],
+          ["Recorded", g.recorded_at ? when(g.recorded_at) : "n/a"]])),
+        h("section", { class: "card" }, h("h2", { text: "Last update" }), kv([
+          ["Result", lastUpdateText(g.last, t)], ["When", g.last ? when(g.last.at) : "never"],
+          ["Backup", g.last && g.last.backup ? h("span", { class: "mono", text: g.last.backup }) : "none"],
+          ["Parked volumes", (g.parked || []).length ? h("span", { class: "mono", text: g.parked.join(", ") }) : "none"]]))),
+      h("section", { class: "card" }, h("h2", { text: "Actions" }), actions(g)),
+      h("section", { class: "card" }, h("h2", { text: "Plan" }), plan(g)),
+      jobBox(S.job && S.job.key === key ? S.job : null),
+      h("section", { class: "card" }, h("h2", { text: "Bind mounts" }), binds(g, isAdmin())),
+      h("section", { class: "card" }, h("h2", { text: "History" }),
+        (g.history || []).length ? h("div", { class: "tablewrap" }, h("table", { class: "dense" },
+          h("thead", {}, h("tr", {}, ["When", "Kind", "Result", "Detail"].map((x) => h("th", { scope: "col", text: x })))),
+          h("tbody", {}, g.history.map((e) => h("tr", {}, h("td", { text: when(e.at) }), h("td", { text: e.kind }),
+            h("td", {}, badge(e.result === "ok" ? { cls: "ok", glyph: "●", text: "ok" } : { cls: "bad", glyph: "✕", text: String(e.result) })),
+            h("td", { class: "why", text: e.detail || "" })))))) : h("p", { class: "muted", text: "No history yet." })));
+  } };
+}
 
 function notFoundView() {
   return { title: "Not found", el: h("div", {}, h("h1", { text: "Not found" }), h("p", {}, "That page does not exist. ", link("#/", "Back to the overview"), ".")), update() {} };

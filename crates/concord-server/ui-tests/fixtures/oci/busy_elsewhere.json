@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "busy_elsewhere",
+    "error": "guest 120 is locked (backup) by a task this Concord is not running: a backup, or an update from another Concord instance or concordctl; try again once it ends"
+  },
+  "status": 409
+}

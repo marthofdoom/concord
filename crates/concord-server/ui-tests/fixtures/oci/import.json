@@ -1,0 +1,28 @@
+{
+  "body": {
+    "imported": [
+      {
+        "detail": "imported docker.io/library/app1:1 at sha256:1111111111111111111111111111111111111111111111111111111111111111 from a concordctl record file",
+        "host": "h1",
+        "node": "node1",
+        "result": "added",
+        "vmid": 120
+      },
+      {
+        "detail": "the store holds another record (docker.io/library/app1:1 at sha256:2222222222222222222222222222222222222222222222222222222222222222); it is kept",
+        "host": "h1",
+        "node": "node1",
+        "result": "kept",
+        "vmid": 121
+      },
+      {
+        "detail": "no configured host reports this node (yet)",
+        "host": null,
+        "node": "node9",
+        "result": "skipped",
+        "vmid": 130
+      }
+    ]
+  },
+  "status": 200
+}
