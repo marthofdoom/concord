@@ -127,7 +127,8 @@ async function boot({ role = "readonly", routes = {}, hash = "#/hosts/h1" } = {}
   const src = readFileSync(new URL("app.js", assets), "utf8")
     .replace('"/ui/logic.js"', JSON.stringify(new URL("logic.js", assets).href))
     .replace('"/ui/placement.js"', JSON.stringify(new URL("placement.js", assets).href))
-    .replace('"/ui/pressure.js"', JSON.stringify(new URL("pressure.js", assets).href));
+    .replace('"/ui/pressure.js"', JSON.stringify(new URL("pressure.js", assets).href))
+    .replace('"/ui/migrate.js"', JSON.stringify(new URL("migrate.js", assets).href));
   const file = join(dir, "app.js");
   writeFileSync(file, src);
   await import(pathToFileURL(file).href + "?" + Math.random());

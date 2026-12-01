@@ -1,13 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use concord_core::GuestKind;
 use concord_inventory::{filter_config, Guest};
 use concord_placement::{Occupancy, Rule};
-use concord_pve::PveApi;
+use concord_pve::{Permissions, PveApi};
 use serde_json::{Map, Value};
 
 use crate::checks::{self, Need, StateReads};
 use crate::gather::{self, Endpoint, GuestState, Read};
+use crate::perms;
 use crate::placement::{self, PlacementInput};
 use crate::route;
 use crate::storage;
@@ -71,12 +72,16 @@ pub async fn preflight(r: &Request<'_>) -> Report {
     )
     .await;
 
-    // The config the plan is built from: the freshest there is.
-    let cfg: Read<Map<String, Value>> = match pins.fresh {
-        Some(f) => Ok(f.config),
+    // The config the plan is built from: the freshest there is, with the names
+    // of the keys the inventory's filter leaves out (they cost privileges too).
+    let (cfg, omitted): (Read<Map<String, Value>>, Vec<String>) = match pins.fresh {
+        Some(f) => (Ok(f.config), f.omitted),
         None => match gather::raw_config(from.api.as_ref(), &from.node, kind, vmid).await {
-            Ok(raw) => Ok(filter_config(raw).0),
-            Err(e) => g.config.clone().ok_or(e),
+            Ok(raw) => {
+                let (c, o) = filter_config(raw);
+                (Ok(c), o)
+            }
+            Err(e) => (g.config.clone().ok_or(e), g.config_omitted.clone()),
         },
     };
     let (cfg, config_failed) = match cfg {
@@ -92,7 +97,8 @@ pub async fn preflight(r: &Request<'_>) -> Report {
             .with_fix("give the inventory token VM.Audit on the guest, or the migration token on the source"),
         );
     }
-    let layout = volumes::layout(kind, &cfg);
+    let mut layout = volumes::layout(kind, &cfg);
+    volumes::refuse_foreign(&mut layout, vmid);
 
     // Reads.
     let storages: Vec<String> = layout
@@ -102,7 +108,7 @@ pub async fn preflight(r: &Request<'_>) -> Report {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let (src, tgt, state, snaps, free, contents, machines) = tokio::join!(
+    let (src, tgt, state, snaps, free, contents, machines, ha) = tokio::join!(
         gather::side(from),
         gather::side(to),
         gather::guest_state(from.api.as_ref(), &from.node, kind, vmid),
@@ -116,6 +122,7 @@ pub async fn preflight(r: &Request<'_>) -> Report {
                 Ok(Vec::new())
             }
         },
+        gather::ha_configured(from.api.as_ref(), kind, vmid),
     );
 
     // State.
@@ -123,6 +130,7 @@ pub async fn preflight(r: &Request<'_>) -> Report {
         src_state: &state,
         config_lock: cfg.get("lock").and_then(Value::as_str),
         inventory_ha: g.ha,
+        ha_configured: &ha,
         replicated: g.replicated,
         snapshots: &snaps,
         vmid_free: &free,
@@ -173,12 +181,20 @@ pub async fn preflight(r: &Request<'_>) -> Report {
             .with_fix(f.fix.clone()),
         );
     }
-    let st = storage::plan(kind, &layout, &src.storages, &tgt.storages, &contents);
+    checks.extend(base_volumes(from, &layout).await);
+    let st = storage::plan(
+        kind,
+        &layout,
+        &src.storages,
+        &tgt.storages,
+        &tgt.storage_conf,
+        &contents,
+    );
     checks.extend(st.checks);
     plan.volumes = st.volumes;
     plan.storage_param = storage_param(&st.pairs);
     plan.storage_map = st.pairs;
-    binds(&layout, vmid, to, &mut checks).await;
+    binds(&layout, &mut checks);
     let br = checks::bridges(&layout.nics, &src, &tgt, src.firewall, tgt.firewall);
     checks.extend(br.checks);
     plan.bridge_param = bridge_param(&br.pairs);
@@ -187,8 +203,22 @@ pub async fn preflight(r: &Request<'_>) -> Report {
     checks.push(addr_check);
     plan.address = addr;
 
-    // Privileges.
-    privileges(r, &layout, &plan, &mut checks).await;
+    // What no token can set, then the privileges.
+    let required = perms::required(kind, vmid, &cfg, &omitted);
+    for ro in &required.root_only {
+        // A bind or device mount point already has its own check.
+        if layout.binds.iter().any(|b| b.key == ro.key) {
+            continue;
+        }
+        checks.push(
+            Check::fail(format!("config:{}", ro.key), format!("{}: {}", ro.key, ro.reason))
+                .with_fix(format!(
+                    "remove or replace {} on the guest before the move; no API token can move a guest that has it",
+                    ro.key
+                )),
+        );
+    }
+    privileges(r, &layout, &plan, &tgt, &required, &mut checks).await;
 
     // Mode.
     let (mode, why, check) = mode(kind, &state, &offline);
@@ -272,82 +302,186 @@ fn mode(
     (Some(m), why, check)
 }
 
-/// Bind mounts: PVE refuses a local one unless it says `shared=1`, and then
-/// takes the operator's word that the path is on the target too.
-async fn binds(layout: &Layout, vmid: u32, to: &Endpoint, checks: &mut Vec<Check>) {
+/// Bind and device mount points. PVE's source side refuses one that is not
+/// `shared=1`, and its target applies the incoming config as the token, which
+/// may not set a bind or device mount point at all (`check_ct_modify_config_perm`
+/// raises "mount point type ... is only allowed for root@pam"). So none can
+/// move, and there is nothing for the target's agent to confirm.
+fn binds(layout: &Layout, checks: &mut Vec<Check>) {
     for b in &layout.binds {
-        let name = format!("bind:{}", b.key);
-        if !b.shared {
-            checks.push(
-                Check::fail(
-                    name,
-                    format!("{} mounts the host path {} and PVE refuses to move a container with a local bind mount", b.key, b.source),
-                )
-                .with_fix(format!(
-                    "set shared=1 on {} only if the same path exists on the target, or remove the mount",
-                    b.key
-                )),
-            );
-            continue;
-        }
-        let Some(agent) = &to.agent else {
-            checks.push(
-                Check::fail(
-                    name,
-                    format!("{} is marked shared=1, so PVE will not copy {}; the target has no host agent to confirm the path is there", b.key, b.source),
-                )
-                .with_fix("configure the host agent for the target so the path can be checked"),
-            );
-            continue;
+        let shared = if b.shared {
+            "it is marked shared=1, which only lets PVE's source side skip it"
+        } else {
+            "it is not marked shared=1, which PVE's source side refuses first"
         };
-        checks.push(match agent.path_check(vmid, b.index).await {
-            Ok(p) if p.exists => Check::pass(name, format!("{} exists on the target", b.source)),
-            Ok(_) => Check::fail(name, format!("{} does not exist on the target", b.source))
-                .with_fix("create the path on the target before moving"),
-            Err(gather::AgentFault::NotUsable(why)) => Check::fail(
-                name,
-                format!("the target's agent will not use {}: {why}", b.source),
+        checks.push(
+            Check::fail(
+                format!("bind:{}", b.key),
+                format!(
+                    "{} mounts the host path {}: {shared}, and PVE sets a mount point on the target as the migration token, which may not set a bind or device mount point at all: no API token can move this container",
+                    b.key, b.source
+                ),
             )
-            .with_fix("use a plain directory on the target, not one reached through a symlink"),
-            // The agent reads the guest's config on its own host, and this
-            // guest is not on the target yet: it can only say it does not know it.
-            Err(gather::AgentFault::Unknown(_)) => Check::warn(
-                name,
-                format!("{} is marked shared=1 but could not be confirmed on the target: the agent looks a guest's mounts up in its own host's config, and the guest is not there yet", b.source),
-            )
-            .with_fix(format!("check by hand that {} exists on the target", b.source)),
-            Err(gather::AgentFault::Failed(why)) => Check::fail(
-                name,
-                format!("the target's agent could not check {}: {why}", b.source),
+            .with_fix(format!(
+                "remove {} and keep its data on a storage the container mounts as a volume, or move the container by another means",
+                b.key
+            )),
+        );
+    }
+}
+
+/// PVE refuses to move a template's base volume while linked clones use it
+/// (`PVE::Storage::volume_is_base_and_used`, which reads the storage's volume
+/// list; for LVM-thin the clone is not named in the list, and PVE cannot tell
+/// either). Read the same list to say so first.
+async fn base_volumes(from: &Endpoint, layout: &Layout) -> Vec<Check> {
+    let mut out = Vec::new();
+    let mut listings: BTreeMap<&str, Read<Vec<gather::Content>>> = BTreeMap::new();
+    for v in layout.volumes.iter().filter(|v| volumes::is_base(&v.volid)) {
+        if !listings.contains_key(v.storage.as_str()) {
+            listings.insert(
+                &v.storage,
+                gather::storage_listing(from.api.as_ref(), &from.node, &v.storage).await,
+            );
+        }
+        let name = v.volid.split_once(':').map_or("", |(_, n)| n);
+        let prefix = format!("{}:{name}/", v.storage);
+        out.push(match &listings[v.storage.as_str()] {
+            Ok(l) => {
+                let clones: Vec<&str> = l
+                    .iter()
+                    .filter(|c| c.volid.starts_with(&prefix))
+                    .map(|c| c.volid.as_str())
+                    .collect();
+                if clones.is_empty() {
+                    continue;
+                }
+                Check::fail(
+                    format!("volume:{}", v.key),
+                    format!(
+                        "{} is a template's base volume that linked clones still use ({}); PVE refuses to move it",
+                        v.volid,
+                        clones.join(", ")
+                    ),
+                )
+                .with_fix("make the clones full copies or remove them, then move the template")
+            }
+            Err(e) => Check::fail(
+                format!("volume:{}", v.key),
+                format!(
+                    "{} is a template's base volume, and whether linked clones use it could not be checked: {e}",
+                    v.volid
+                ),
             ),
         });
     }
+    out
 }
 
-async fn held(api: &dyn PveApi, path: &str, privs: &[&'static str]) -> Vec<Read<bool>> {
-    match gather::permissions(api, path).await {
-        Ok(p) => privs.iter().map(|x| Ok(p.has(path, x))).collect(),
-        Err(e) => privs.iter().map(|_| Err(e.clone())).collect(),
+/// Reads each ACL path once.
+struct Held<'a> {
+    api: &'a dyn PveApi,
+    cache: BTreeMap<String, Read<Permissions>>,
+}
+
+impl Held<'_> {
+    /// Whether the token holds any one of `privs` (`|`-separated) at `path`.
+    async fn any(&mut self, path: &str, privs: &str) -> Read<bool> {
+        if !self.cache.contains_key(path) {
+            let r = gather::permissions(self.api, path).await;
+            self.cache.insert(path.to_string(), r);
+        }
+        match &self.cache[path] {
+            Ok(p) => Ok(privs.split('|').any(|x| p.has(path, x))),
+            Err(e) => Err(e.clone()),
+        }
     }
 }
 
+/// VLAN ids a `trunks=` value covers (`10;20-30`), as PVE expands it.
+fn trunk_tags(t: &str) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for part in t.split(';') {
+        let mut it = part.splitn(2, '-');
+        let Some(a) = it.next().and_then(|x| x.trim().parse::<u32>().ok()) else {
+            continue;
+        };
+        match it.next().and_then(|x| x.trim().parse::<u32>().ok()) {
+            Some(b) if b > a => out.extend(a..=b),
+            _ => {
+                out.insert(a);
+            }
+        }
+    }
+    out
+}
+
+/// Past this many VLANs a trunk is not asked about one by one.
+const TRUNK_LIMIT: usize = 256;
+
+/// The `SDN.Use` paths `PVE::GuestHelpers::check_vnet_access` checks for one
+/// NIC: each VLAN tag, each trunk VLAN, or the bridge when it has neither.
+pub(crate) fn sdn_paths(
+    zone: &str,
+    bridge: &str,
+    tag: Option<u32>,
+    trunks: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let base = format!("/sdn/zones/{zone}/{bridge}");
+    let mut out = Vec::new();
+    let tag = tag.filter(|t| *t != 0);
+    if let Some(t) = tag {
+        out.push(format!("{base}/{t}"));
+    }
+    if let Some(tr) = trunks {
+        let tags = trunk_tags(tr);
+        if tags.len() > TRUNK_LIMIT {
+            return Err(format!(
+                "trunks={tr} covers {} VLANs; PVE checks each one and Concord asks about at most {TRUNK_LIMIT}",
+                tags.len()
+            ));
+        }
+        out.extend(tags.into_iter().map(|t| format!("{base}/{t}")));
+    }
+    if tag.is_none() && trunks.is_none() {
+        out.push(base);
+    }
+    Ok(out)
+}
+
 /// The token privileges PVE's remote migration checks, each at the ACL path
-/// the code checks it on (`PVE::API2::Qemu`/`LXC` `remote_migrate_vm`:
-/// `VM.Migrate` on `/vms/{vmid}`; their `mtunnel`: `VM.Allocate` on
-/// `/vms/{vmid}` and `Sys.Incoming` on `/`, then `Datastore.AllocateSpace`
-/// on `/storage/{id}` for each storage).
-async fn privileges(r: &Request<'_>, layout: &Layout, plan: &Plan, checks: &mut Vec<Check>) {
+/// the code checks it on.
+///
+/// Source: `VM.Migrate` on `/vms/{vmid}` (`remote_migrate_vm`). Target:
+/// `Sys.Audit` on `/` (the source calls the target's `GET /cluster/status`
+/// with the token), `VM.Allocate` on `/vms/{vmid}` and `Sys.Incoming` on `/`
+/// (`mtunnel`), `Datastore.AllocateSpace` on each storage, then what the
+/// `config` step costs: the `VM.Config.*` privileges of the guest's keys
+/// (`perms`), and `SDN.Use` for every NIC's bridge (`check_vnet_access`).
+async fn privileges(
+    r: &Request<'_>,
+    layout: &Layout,
+    plan: &Plan,
+    tgt: &gather::Side,
+    required: &perms::Required,
+    checks: &mut Vec<Check>,
+) {
     let vmid = r.guest.vmid;
     let vm_path = format!("/vms/{vmid}");
     // Source.
     match &r.source.migrate {
         Ok(api) => {
-            let h = held(api.as_ref(), &vm_path, &["VM.Migrate"]).await;
+            let h = Held {
+                api: api.as_ref(),
+                cache: BTreeMap::new(),
+            }
+            .any(&vm_path, "VM.Migrate")
+            .await;
             let needs = vec![Need {
                 path: vm_path.clone(),
-                privilege: "VM.Migrate",
-                what: "start the move",
-                held: h.into_iter().next().unwrap_or(Err("no answer".into())),
+                privilege: "VM.Migrate".into(),
+                what: "start the move".into(),
+                held: h,
             }];
             checks.push(checks::privileges(
                 "token:source",
@@ -369,24 +503,27 @@ async fn privileges(r: &Request<'_>, layout: &Layout, plan: &Plan, checks: &mut 
         checks.push(checks::privileges("token:target", "target", &[], &Err(why)));
         return;
     };
-    let api = api.as_ref();
-    let (root, vm) = (
-        held(api, "/", &["Sys.Incoming"]).await,
-        held(api, &vm_path, &["VM.Allocate"]).await,
-    );
-    let mut needs = vec![
-        Need {
-            path: "/".into(),
-            privilege: "Sys.Incoming",
-            what: "accept an incoming migration",
-            held: root.into_iter().next().unwrap_or(Err("no answer".into())),
-        },
-        Need {
-            path: vm_path.clone(),
-            privilege: "VM.Allocate",
-            what: "create the guest",
-            held: vm.into_iter().next().unwrap_or(Err("no answer".into())),
-        },
+    let mut held = Held {
+        api: api.as_ref(),
+        cache: BTreeMap::new(),
+    };
+    // (path, privilege, why), once per path and privilege.
+    let mut specs: Vec<(String, String, String)> = vec![
+        (
+            "/".into(),
+            "Sys.Audit".into(),
+            "let the source read the target's node name".into(),
+        ),
+        (
+            "/".into(),
+            "Sys.Incoming".into(),
+            "accept an incoming migration".into(),
+        ),
+        (
+            vm_path.clone(),
+            "VM.Allocate".into(),
+            "create the guest".into(),
+        ),
     ];
     let targets: BTreeSet<&str> = plan
         .storage_map
@@ -394,65 +531,77 @@ async fn privileges(r: &Request<'_>, layout: &Layout, plan: &Plan, checks: &mut 
         .filter_map(|p| p.target.as_deref())
         .collect();
     for t in targets {
-        let path = format!("/storage/{t}");
-        let h = held(api, &path, &["Datastore.AllocateSpace"]).await;
+        specs.push((
+            format!("/storage/{t}"),
+            "Datastore.AllocateSpace".into(),
+            "allocate its disks".into(),
+        ));
+    }
+    let add =
+        |specs: &mut Vec<(String, String, String)>, p: String, pr: String, why: String| match specs
+            .iter_mut()
+            .find(|s| s.0 == p && s.1 == pr)
+        {
+            Some(s) => {
+                s.2.push_str(", ");
+                s.2.push_str(&why);
+            }
+            None => specs.push((p, pr, why)),
+        };
+    for w in &required.wants {
+        add(
+            &mut specs,
+            w.path.clone(),
+            w.privilege.clone(),
+            format!("for {}", w.keys.join(", ")),
+        );
+    }
+    // SDN.Use for the bridge each NIC lands on, in the zone it belongs to.
+    let mut unreadable: Vec<Need> = Vec::new();
+    for n in &layout.nics {
+        let Some(bridge) = plan
+            .bridge_map
+            .iter()
+            .find(|p| p.source == n.bridge)
+            .and_then(|p| p.target.as_deref())
+        else {
+            // No such bridge on the target: the bridge check says so.
+            continue;
+        };
+        let what = format!("attach {} to {bridge}", n.key);
+        let paths = match gather::bridge_zone(r.target.api.as_ref(), &tgt.bridges, bridge).await {
+            Ok(zone) => sdn_paths(&zone, bridge, n.tag, n.trunks.as_deref()),
+            Err(e) => Err(format!("the zone of {bridge} could not be read: {e}")),
+        };
+        match paths {
+            Ok(ps) => {
+                for p in ps {
+                    add(&mut specs, p, "SDN.Use".into(), what.clone());
+                }
+            }
+            Err(e) => unreadable.push(Need {
+                path: format!("/sdn/zones/*/{bridge}"),
+                privilege: "SDN.Use".into(),
+                what,
+                held: Err(e),
+            }),
+        }
+    }
+    let mut needs = Vec::new();
+    for (path, privilege, what) in specs {
+        let h = held.any(&path, &privilege).await;
         needs.push(Need {
             path,
-            privilege: "Datastore.AllocateSpace",
-            what: "allocate its disks",
-            held: h.into_iter().next().unwrap_or(Err("no answer".into())),
+            privilege,
+            what,
+            held: h,
         });
     }
+    needs.extend(unreadable);
     checks.push(checks::privileges(
         "token:target",
         "target",
         &needs,
         &Ok(()),
     ));
-
-    // SDN.Use: PVE's own migration code does not test it on the target, so
-    // this is advisory. It is asked only for SDN vnets, whose zone PVE
-    // reports; the built-in zone of plain bridges is not looked at here.
-    let mut sdn = Vec::new();
-    for n in &layout.nics {
-        let Some(pair) = plan
-            .bridge_map
-            .iter()
-            .find(|p| p.source == n.bridge && p.target.is_some())
-        else {
-            continue;
-        };
-        let Some(bridge) = &pair.target else { continue };
-        let is_vnet = r
-            .target
-            .api
-            .node_bridges(&r.target.node)
-            .await
-            .ok()
-            .and_then(|l| l.into_iter().find(|i| &i.iface == bridge))
-            .is_some_and(|i| i.kind == "vnet");
-        if !is_vnet {
-            continue;
-        }
-        let Some(zone) = gather::vnet_zone(api, bridge).await else {
-            continue;
-        };
-        let path = match n.tag {
-            Some(t) => format!("/sdn/zones/{zone}/{bridge}/{t}"),
-            None => format!("/sdn/zones/{zone}/{bridge}"),
-        };
-        if sdn.iter().any(|x: &Need| x.path == path) {
-            continue;
-        }
-        let h = held(api, &path, &["SDN.Use"]).await;
-        sdn.push(Need {
-            path,
-            privilege: "SDN.Use",
-            what: "attach a NIC to the bridge",
-            held: h.into_iter().next().unwrap_or(Err("no answer".into())),
-        });
-    }
-    if !sdn.is_empty() {
-        checks.push(checks::advisory("token:target-network", "target", &sdn));
-    }
 }

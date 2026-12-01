@@ -147,7 +147,7 @@ pub fn memory(
 // ---- CPU ----
 
 /// What `cpu` says of the model: the type, and whether it is `host`.
-fn cpu_type(cfg: &Map<String, Value>) -> Option<String> {
+pub(crate) fn cpu_type(cfg: &Map<String, Value>) -> Option<String> {
     let v = cfg.get("cpu")?.as_str()?;
     let first = v.split(',').next()?;
     let t = if first.contains('=') {
@@ -237,27 +237,64 @@ pub fn cpu(kind: GuestKind, cfg: &Map<String, Value>, src: &Side, tgt: &Side) ->
             };
         }
     }
-    if let (Ok(a), Ok(b)) = (&src.host_report, &tgt.host_report) {
-        let fa: BTreeSet<&str> = a.cpu.flags.iter().map(String::as_str).collect();
-        let fb: BTreeSet<&str> = b.cpu.flags.iter().map(String::as_str).collect();
-        if !fa.is_empty() && !fb.is_empty() {
-            let missing: Vec<&str> = fa.difference(&fb).copied().take(6).collect();
-            let extra = fb.difference(&fa).count();
-            if !missing.is_empty() {
-                diffs.push(format!("the target lacks flags {}", missing.join(", ")));
-            } else if extra > 0 {
-                diffs.push(format!("the target has {extra} flags the source does not"));
+    // The flags decide whether a live move is safe (the guest sees the source's
+    // flags; a missing one on the target is a crash, not a refusal), so a live
+    // move needs both hosts' flags: without them the plan is an offline move.
+    fn flags(r: &Read<concord_core::agent::HostFacts>) -> Option<BTreeSet<&str>> {
+        r.as_ref()
+            .ok()
+            .map(|h| {
+                h.cpu
+                    .flags
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<&str>>()
+            })
+            .filter(|f| !f.is_empty())
+    }
+    let (fa, fb) = (flags(&src.host_report), flags(&tgt.host_report));
+    if let (Some(fa), Some(fb)) = (&fa, &fb) {
+        let missing: Vec<&str> = fa.difference(fb).copied().take(6).collect();
+        let extra = fb.difference(fa).count();
+        if !missing.is_empty() {
+            diffs.push(format!("the target lacks flags {}", missing.join(", ")));
+        } else if extra > 0 {
+            diffs.push(format!("the target has {extra} flags the source does not"));
+        }
+    } else if diffs.is_empty() {
+        let mut unread = Vec::new();
+        for (who, f, r) in [
+            ("source", &fa, &src.host_report),
+            ("target", &fb, &tgt.host_report),
+        ] {
+            if f.is_none() {
+                unread.push(format!(
+                    "{who}: {}",
+                    r.as_ref()
+                        .err()
+                        .map_or("the agent reported no CPU flags", String::as_str)
+                ));
             }
         }
+        let why = format!(
+            "`cpu: host` and the hosts' CPU flags could not both be read ({})",
+            unread.join("; ")
+        );
+        return CpuResult {
+            check: Check::warn(
+                name,
+                format!("{why}: a live move could crash the guest on a missing flag, so the plan is an offline move"),
+            )
+            .with_fix("configure the host agent on both hosts so the flags can be compared"),
+            offline: Some(why),
+        };
     }
     if diffs.is_empty() {
-        let note = if src.host_report.is_err() || tgt.host_report.is_err() {
-            " (model compared; flags need the host agent on both hosts)"
-        } else {
-            ""
-        };
         return CpuResult {
-            check: Check::pass(name, format!("`cpu: host` and the hosts' CPUs match{note}")),
+            check: Check::pass(
+                name,
+                "`cpu: host` and the hosts' CPU models and flags match",
+            ),
             offline: None,
         };
     }
@@ -298,12 +335,17 @@ pub fn qemu(
     let machines = match tgt {
         Ok(m) => m,
         Err(e) => {
+            // Whether the target can run the guest's machine version is a
+            // live-safety fact: without it a running VM moves offline.
+            let why = format!("the target's QEMU machine types could not be read ({e})");
             return MachineResult {
                 check: Check::warn(
                     name,
-                    format!("the target's QEMU machine types could not be read ({e}); the version floor was not checked"),
+                    format!(
+                        "{why}; the version floor was not checked, so a running VM moves offline"
+                    ),
                 ),
-                offline: None,
+                offline: running.then_some(why),
             };
         }
     };
@@ -356,12 +398,15 @@ pub fn qemu(
         };
     }
     let Some((kind, ver)) = running_machine.and_then(parse_machine) else {
+        let why = "PVE reports no running machine version for this guest".to_string();
         return MachineResult {
             check: Check::warn(
                 name,
-                "PVE reports no running machine version for this guest, so the target's floor was not checked",
+                format!(
+                    "{why}, so the target's floor was not checked and a running VM moves offline"
+                ),
             ),
-            offline: None,
+            offline: Some(why),
         };
     };
     let mut reasons = Vec::new();
@@ -515,7 +560,7 @@ pub fn bridges(
             nics: keys,
         });
         let mut notes: Vec<String> = Vec::new();
-        let tagged = group.iter().any(|n| n.tag.is_some() || n.trunks);
+        let tagged = group.iter().any(|n| n.tag.is_some() || n.trunks.is_some());
         if tagged && !is_vnet(t) {
             let src_aware = src
                 .bridges
@@ -573,6 +618,8 @@ pub struct StateReads<'a> {
     pub src_state: &'a Read<crate::gather::GuestState>,
     pub config_lock: Option<&'a str>,
     pub inventory_ha: bool,
+    /// Whether HA's resource list has an entry for the guest, in any state.
+    pub ha_configured: &'a Read<bool>,
     pub replicated: bool,
     pub snapshots: &'a Read<Vec<String>>,
     pub vmid_free: &'a Read<bool>,
@@ -597,15 +644,22 @@ pub fn state(r: &StateReads<'_>) -> Vec<Check> {
             }),
         None => Check::pass("lock", "no lock on the guest"),
     });
+    // PVE refuses a guest with any HA resource entry, `ignored` included, and
+    // the status field `ha.managed` is 0 for `ignored`: the resource list is
+    // the authority.
     let ha = r.src_state.as_ref().is_ok_and(|s| s.ha) || r.inventory_ha;
-    out.push(if ha {
-        Check::fail(
+    out.push(match (ha, r.ha_configured) {
+        (true, _) | (_, Ok(true)) => Check::fail(
             "ha",
-            "the guest is managed by PVE's HA manager, which PVE does not move to another cluster",
+            "the guest is configured in PVE's HA manager (in any state, `ignored` too), and PVE does not move such a guest to another cluster",
         )
-        .with_fix("remove it from HA (`ha-manager remove`), then move it")
-    } else {
-        Check::pass("ha", "not managed by HA")
+        .with_fix("remove it from HA (`ha-manager remove`), then move it"),
+        (false, Ok(false)) => Check::pass("ha", "no HA resource entry for the guest"),
+        (false, Err(e)) => Check::fail(
+            "ha",
+            format!("whether the guest is configured for HA could not be read: {e}"),
+        )
+        .with_fix("give the inventory token Sys.Audit on /, which GET /cluster/ha/resources needs"),
     });
     out.push(if r.replicated {
         Check::fail(
@@ -665,9 +719,10 @@ pub fn state(r: &StateReads<'_>) -> Vec<Check> {
 /// One privilege the migration needs, and whether the token holds it.
 pub struct Need {
     pub path: String,
-    pub privilege: &'static str,
+    /// One privilege, or several of which PVE wants any one (`a|b`).
+    pub privilege: String,
     /// Which part of the move needs it, for the reason.
-    pub what: &'static str,
+    pub what: String,
     pub held: Read<bool>,
 }
 
@@ -682,8 +737,17 @@ pub fn privileges(name: &str, side: &str, needs: &[Need], token: &Result<(), Str
     for n in needs {
         match &n.held {
             Ok(true) => {}
-            Ok(false) => missing.push(format!("{} on {} ({})", n.privilege, n.path, n.what)),
-            Err(e) => unread.push(format!("{} on {}: {e}", n.privilege, n.path)),
+            Ok(false) => missing.push(format!(
+                "{} on {} ({})",
+                n.privilege.replace('|', " or "),
+                n.path,
+                n.what
+            )),
+            Err(e) => unread.push(format!(
+                "{} on {}: {e}",
+                n.privilege.replace('|', " or "),
+                n.path
+            )),
         }
     }
     if !unread.is_empty() {
@@ -698,7 +762,7 @@ pub fn privileges(name: &str, side: &str, needs: &[Need], token: &Result<(), Str
     if missing.is_empty() {
         let list: Vec<String> = needs
             .iter()
-            .map(|n| format!("{} on {}", n.privilege, n.path))
+            .map(|n| format!("{} on {}", n.privilege.replace('|', " or "), n.path))
             .collect();
         return Check::pass(
             name,
@@ -712,30 +776,6 @@ pub fn privileges(name: &str, side: &str, needs: &[Need], token: &Result<(), Str
     .with_fix(format!(
         "grant the missing privilege(s) to the {side}'s migration token on those paths (`pveum acl modify PATH --tokens TOKENID --roles ROLE`)"
     ))
-}
-
-/// A privilege PVE's own code does not enforce on the target but whose
-/// absence would still be surprising (`SDN.Use`): a warning at worst.
-pub fn advisory(name: &str, side: &str, needs: &[Need]) -> Check {
-    let missing: Vec<String> = needs
-        .iter()
-        .filter(|n| matches!(n.held, Ok(false)))
-        .map(|n| format!("{} on {}", n.privilege, n.path))
-        .collect();
-    if missing.is_empty() {
-        Check::pass(
-            name,
-            format!("the {side}'s migration token holds SDN.Use on the bridges"),
-        )
-    } else {
-        Check::warn(
-            name,
-            format!(
-                "the {side}'s migration token lacks {}; PVE's remote migration does not check it on the target, but creating a NIC there by hand would need it",
-                missing.join(", ")
-            ),
-        )
-    }
 }
 
 pub fn overall(checks: &[Check]) -> bool {

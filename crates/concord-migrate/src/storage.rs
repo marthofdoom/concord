@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use concord_core::GuestKind;
 use concord_pve::StorageInfo;
 
-use crate::gather::{Content, Read};
+use crate::gather::{Content, Read, StorageConf};
 use crate::types::{human, Check, StoragePair, VolumePlan};
 use crate::volumes::Layout;
 
@@ -25,6 +25,81 @@ const LXC_STORAGE_TYPES: &[&str] = &[
 /// grow to, and is what a move must find room for.
 const THIN: &[&str] = &["lvmthin", "zfspool"];
 
+/// Two directory-like storages whose total size is equal and whose free space
+/// differs by no more than this are taken to be one filesystem: a write
+/// between the two reads moves the free figure a little.
+const SAME_FS_SLACK: u64 = 16 << 20;
+
+/// Which pool or filesystem a target storage draws its free space from, so
+/// that storage IDs on one pool are not each offered all of it. Identity comes
+/// from the storage's config where the plugin names its backing store (ZFS pool,
+/// LVM volume group and thin pool, a mount's server and export, an RBD pool);
+/// a directory (or any type not listed) is judged by its size and free space,
+/// the same filesystem when both agree. When the config could not be read,
+/// every storage is judged that way. Two different disks of identical size and
+/// free space are therefore treated as one pool: that errs towards refusing.
+fn pools(tgt: &[StorageInfo], conf: &Read<Vec<StorageConf>>) -> BTreeMap<String, usize> {
+    let conf: &[StorageConf] = conf.as_deref().unwrap_or(&[]);
+    let mut keys: Vec<(String, Option<String>)> = Vec::new();
+    for t in tgt {
+        let c = conf.iter().find(|c| c.storage == t.storage);
+        let by_config = c.and_then(|c| match t.kind.as_str() {
+            // A dataset `rpool/data` draws on the zpool `rpool`.
+            "zfspool" => c
+                .pool
+                .as_deref()
+                .map(|p| format!("zfs:{}", p.split('/').next().unwrap_or(p))),
+            "lvmthin" => match (&c.vgname, &c.thinpool) {
+                (Some(v), Some(p)) => Some(format!("lvmthin:{v}/{p}")),
+                _ => None,
+            },
+            "lvm" => c.vgname.as_ref().map(|v| format!("lvm:{v}")),
+            "nfs" => match (&c.server, &c.export) {
+                (Some(s), Some(e)) => Some(format!("nfs:{s}:{e}")),
+                _ => None,
+            },
+            "cifs" => match (&c.server, &c.share) {
+                (Some(s), Some(e)) => Some(format!("cifs:{s}:{e}")),
+                _ => None,
+            },
+            "rbd" => match (&c.pool, &c.monhost) {
+                (Some(p), m) => Some(format!("rbd:{}:{p}", m.as_deref().unwrap_or(""))),
+                _ => None,
+            },
+            _ => None,
+        });
+        // The same path is the same filesystem whatever the numbers say.
+        let by_path = c
+            .and_then(|c| c.path.as_deref())
+            .filter(|_| by_config.is_none())
+            .map(|p| format!("path:{}", p.trim_end_matches('/')));
+        keys.push((t.storage.clone(), by_config.or(by_path)));
+    }
+    let named = |k: &Option<String>| k.as_deref().is_some_and(|k| !k.starts_with("path:"));
+    let same = |i: usize, j: usize| -> bool {
+        let (ka, kb) = (&keys[i].1, &keys[j].1);
+        if ka.is_some() && ka == kb {
+            return true;
+        }
+        if named(ka) && named(kb) {
+            return false;
+        }
+        let (a, b) = (&tgt[i], &tgt[j]);
+        match (a.total, b.total, a.avail, b.avail) {
+            (Some(x), Some(y), Some(p), Some(q)) => x == y && p.abs_diff(q) <= SAME_FS_SLACK,
+            _ => false,
+        }
+    };
+    let mut out: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..tgt.len() {
+        let id = (0..i)
+            .find(|&j| same(i, j))
+            .map_or(i, |j| out[&tgt[j].storage]);
+        out.insert(tgt[i].storage.clone(), id);
+    }
+    out
+}
+
 pub struct Outcome {
     pub checks: Vec<Check>,
     pub pairs: Vec<StoragePair>,
@@ -42,6 +117,7 @@ pub fn plan(
     layout: &Layout,
     source: &Read<Vec<StorageInfo>>,
     target: &Read<Vec<StorageInfo>>,
+    target_conf: &Read<Vec<StorageConf>>,
     contents: &BTreeMap<String, Read<Vec<Content>>>,
 ) -> Outcome {
     let mut out = Outcome {
@@ -127,7 +203,16 @@ pub fn plan(
         GuestKind::Qemu => "images",
         GuestKind::Lxc => "rootdir",
     };
-    let mut taken: BTreeMap<&str, u64> = BTreeMap::new();
+    // Free space is per pool, not per storage ID: two IDs on one pool are
+    // not each offered all of it.
+    let pool = pools(tgt, target_conf);
+    let pool_of = |t: &StorageInfo| pool.get(&t.storage).copied().unwrap_or(usize::MAX);
+    let guessed = if target_conf.is_err() {
+        "; which storages share a pool was judged by size and free space only, as the storage config could not be read"
+    } else {
+        ""
+    };
+    let mut taken: BTreeMap<usize, u64> = BTreeMap::new();
     for g in order {
         let name = format!("storage:{}", g.source);
         let list = g.keys.join(", ");
@@ -167,7 +252,7 @@ pub fn plan(
         let room = |t: &StorageInfo| {
             t.avail
                 .unwrap_or(0)
-                .saturating_sub(taken.get(t.storage.as_str()).copied().unwrap_or(0))
+                .saturating_sub(taken.get(&pool_of(t)).copied().unwrap_or(0))
         };
         let fitting = |t: &&&StorageInfo| room(t) >= need;
         let same = usable
@@ -184,7 +269,7 @@ pub fn plan(
         match best {
             Some(t) => {
                 let free = room(t);
-                *taken.entry(&t.storage).or_default() += need;
+                *taken.entry(pool_of(t)).or_default() += need;
                 let thin = if THIN.contains(&t.kind.as_str()) {
                     "; a thin pool, counted by provisioned size"
                 } else {
@@ -201,7 +286,7 @@ pub fn plan(
                 out.checks.push(Check::pass(
                     name,
                     format!(
-                        "{list} ({}) go to {} ({}, {} free, {} needed with 10% headroom{thin}){shared}",
+                        "{list} ({}) go to {} ({}, {} free, {} needed with 10% headroom{thin}{guessed}){shared}",
                         human(g.bytes),
                         t.storage,
                         t.kind,

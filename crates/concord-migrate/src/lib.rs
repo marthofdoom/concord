@@ -21,6 +21,7 @@
 
 mod checks;
 mod gather;
+mod perms;
 mod placement;
 mod preflight;
 mod route;

@@ -34,6 +34,8 @@ pub enum AgentFault {
 #[async_trait]
 pub trait HostAgent: Send + Sync {
     async fn host_report(&self) -> Result<HostFacts, String>;
+    /// Not used by the preflight: PVE refuses every bind or device mount
+    /// point for a token, so there is nothing for an agent to confirm.
     async fn path_check(&self, vmid: u32, index: u16) -> Result<PathCheck, AgentFault>;
 }
 
@@ -234,18 +236,88 @@ pub async fn permissions(api: &dyn PveApi, path: &str) -> Read<Permissions> {
     api.permissions(Some(path)).await.map_err(text)
 }
 
-/// The SDN zone a vnet belongs to, for its ACL path. `None` when it cannot be
-/// read.
-pub async fn vnet_zone(api: &dyn PveApi, vnet: &str) -> Option<String> {
-    let path = api_path(&["cluster", "sdn", "vnets", vnet]).ok()?;
-    let v = api.request(Method::Get, &path, &[]).await.ok()?;
-    v.get("zone")?.as_str().map(str::to_string)
+/// The SDN zone whose ACL path `SDN.Use` is checked on for `bridge`: a vnet's
+/// own zone, or PVE's built-in `localnetwork` for a plain bridge
+/// (`PVE::GuestHelpers::check_vnet_access`). `Err` when the bridge is a vnet
+/// whose zone cannot be read: the path is then not known.
+pub async fn bridge_zone(
+    api: &dyn PveApi,
+    bridges: &Read<Vec<NetworkIface>>,
+    bridge: &str,
+) -> Read<String> {
+    let is_vnet = bridges
+        .as_ref()
+        .map_err(Clone::clone)?
+        .iter()
+        .any(|i| i.iface == bridge && i.kind == "vnet");
+    if !is_vnet {
+        return Ok("localnetwork".into());
+    }
+    let path = api_path(&["cluster", "sdn", "vnets", bridge]).map_err(text)?;
+    let v = api.request(Method::Get, &path, &[]).await.map_err(text)?;
+    v.get("zone")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("the zone of vnet {bridge} is not in PVE's answer"))
+}
+
+/// Whether PVE's HA configuration has any entry for the guest, whatever its
+/// state (`PVE::HA::Config::service_is_configured`, which refuses a remote
+/// move even for `ignored`): `GET /cluster/ha/resources`.
+pub async fn ha_configured(api: &dyn PveApi, kind: GuestKind, vmid: u32) -> Read<bool> {
+    let v = api
+        .request(Method::Get, "/cluster/ha/resources", &[])
+        .await
+        .map_err(text)?;
+    #[derive(Deserialize)]
+    struct R {
+        sid: String,
+    }
+    let all: Vec<R> = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    let sid = match kind {
+        GuestKind::Qemu => format!("vm:{vmid}"),
+        GuestKind::Lxc => format!("ct:{vmid}"),
+    };
+    Ok(all.iter().any(|r| r.sid == sid))
+}
+
+/// The parts of one `GET /storage` entry that say which pool or filesystem a
+/// storage sits on.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct StorageConf {
+    pub storage: String,
+    pub path: Option<String>,
+    pub pool: Option<String>,
+    pub vgname: Option<String>,
+    pub thinpool: Option<String>,
+    pub server: Option<String>,
+    pub export: Option<String>,
+    pub share: Option<String>,
+    pub monhost: Option<String>,
+}
+
+pub async fn storage_configs(api: &dyn PveApi) -> Read<Vec<StorageConf>> {
+    let v = api
+        .request(Method::Get, "/storage", &[])
+        .await
+        .map_err(text)?;
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// Every volume `storage` lists, not only the guest's own: the volumes a
+/// template's base is cloned into belong to other guests.
+pub async fn storage_listing(api: &dyn PveApi, node: &str, storage: &str) -> Read<Vec<Content>> {
+    let path = api_path(&["nodes", node, "storage", storage, "content"]).map_err(text)?;
+    let v = api.request(Method::Get, &path, &[]).await.map_err(text)?;
+    serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
 /// Everything read from one side of the move.
 pub struct Side {
     pub node: Read<NodeStatusInfo>,
     pub storages: Read<Vec<StorageInfo>>,
+    /// The storage configuration, for which storages share a pool.
+    pub storage_conf: Read<Vec<StorageConf>>,
     pub bridges: Read<Vec<NetworkIface>>,
     pub interfaces: Read<Vec<NetworkIface>>,
     pub firewall: Option<bool>,
@@ -254,9 +326,10 @@ pub struct Side {
 
 pub async fn side(e: &Endpoint) -> Side {
     let api = e.api.as_ref();
-    let (node, storages, bridges, interfaces, firewall) = tokio::join!(
+    let (node, storages, storage_conf, bridges, interfaces, firewall) = tokio::join!(
         async { api.node_status(&e.node).await.map_err(text) },
         async { api.node_storages(&e.node).await.map_err(text) },
+        storage_configs(api),
         async { api.node_bridges(&e.node).await.map_err(text) },
         interfaces(api, &e.node),
         cluster_firewall(api),
@@ -268,6 +341,7 @@ pub async fn side(e: &Endpoint) -> Side {
     Side {
         node,
         storages,
+        storage_conf,
         bridges,
         interfaces,
         firewall,

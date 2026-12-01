@@ -922,12 +922,31 @@ move in restart mode, since Proxmox has no live container migration. The plan
 shows the storage and bridge maps as Proxmox's parameters, the address the
 stream would use, and the mode.
 
-Two limits to know. A bind mount marked `shared=1` is trusted by Proxmox to
-exist on the target; Concord can only confirm it through the target's host
-agent, which looks a mount up in the config of a guest *it* hosts, so for a
-guest not yet there it reports "could not be confirmed" as a warning. And
-`SDN.Use` on the target's SDN vnets is reported as a warning only, because
-Proxmox's remote migration does not check it on the target.
+Limits to know:
+
+- **A container with a bind or device mount point cannot move with an API
+  token.** Proxmox's source side refuses one that is not `shared=1`, and its
+  target applies the incoming config as the migration token, which Proxmox lets
+  only `root@pam` give a bind or device mount point, `shared=1` or not. The
+  same goes for a VM with `args`, `hookscript`, `affinity`, `hugepages`, a PCI
+  or USB device that is not a resource mapping, a real serial device, and a
+  container with `devN`, a `hookscript`, or feature flags other than
+  `nesting` on an unprivileged one. Preflight fails each with its key named.
+- A **live** move of a `cpu: host` VM needs both hosts' agents (their CPU flags
+  must match, not only the model), and the target's QEMU machine list must be
+  readable; without them the plan is an offline move, and says why.
+- Which target storages share one pool is read from the target's storage
+  config (ZFS pool, LVM volume group and thin pool, NFS/CIFS server and export,
+  RBD pool, a directory's path); directories on one filesystem under different
+  paths are told apart only by equal size and free space (to 16 MiB), so two
+  different disks of identical size are counted as one pool, which errs
+  towards refusing.
+- It stores nothing: there is no audit table of past checks. The move engine
+  (CON-12) will record what it does, and **must take the guest's lease**
+  (CON-16 does not exist yet, so the preflight cannot check for one; when it
+  lands, an in-flight Concord OCI job on the guest will count as busy).
+- The allowed-tags list that `tags` is subject to (datacenter options) is not
+  read: a token without `Sys.Modify` on `/` may be refused a tag, unseen.
 
 ### The migration token
 
@@ -935,15 +954,37 @@ Moving a guest, and checking that it can be moved, use a token of its own on
 each host, apart from the read-only inventory token because it holds write
 privileges. **Concord does not create it**; host setup for it will follow the
 `--enroll` pattern in a later release. Until then create it by hand, on each
-host that may be a source or a target, with a role holding:
+host that may be a source or a target, with a role holding the privileges
+below. Proxmox applies the incoming config on the target as the token, so the
+set is the one that *setting each of the guest's config keys by hand* needs;
+the preflight derives it from the guest's own keys and names what is missing
+and where. (The set below is read from the PVE source and the live checks
+only prove it fails as described; it has not yet been exercised by an actual
+move, which belongs to CON-12 on the nest.)
 
-| Privilege | ACL path | Used for (Proxmox's own code) |
+| Privilege | ACL path | Used for (Proxmox's own code, pve-manager 9.2.21, qemu-server 9.2.11, pve-container 6.1.14) |
 |---|---|---|
-| `VM.Migrate` | `/vms/{vmid}` | the source: starting `remote_migrate` |
+| `VM.Migrate` | `/vms/{vmid}` | the source: starting `remote_migrate` (`API2/Qemu.pm` 5709, `API2/LXC.pm` 1320) |
+| `Sys.Audit` | `/` | the target: the source calls its `GET /cluster/status` with the token before anything starts (`API2/Qemu.pm` 5875, `API2/LXC.pm` 1459; guarded at `API2/Cluster.pm` 871-873) |
+| `Sys.Incoming` | `/` | the target: accepting an incoming migration (`mtunnel`, `API2/Qemu.pm` 6679, `API2/LXC.pm` 3086) |
 | `VM.Allocate` | `/vms/{vmid}` | the target: creating the guest (`mtunnel`) |
-| `Sys.Incoming` | `/` | the target: accepting an incoming migration (`mtunnel`) |
-| `Datastore.AllocateSpace` | `/storage/{id}` | the target: each storage disks land on |
-| `SDN.Use` | `/sdn/zones/{zone}/{vnet}` | not checked by the migration on the target; for SDN vnets only, reported as a warning |
+| `Datastore.AllocateSpace` | `/storage/{id}` | the target: each storage disks land on (`$check_storage_access_migrate`, `API2/Qemu.pm` 334-344) |
+| `SDN.Use` | `/sdn/zones/{zone}/{bridge}/{tag}` for a tagged NIC, one path per `trunks=` VLAN, `/sdn/zones/{zone}/{bridge}` for an untagged one | the target, for every NIC, **enforced**: the `config` step runs `check_bridge_access` (`API2/Qemu.pm` 2226 via `$update_vm_api`, `PVE/LXC.pm` 1707) and `PVE::GuestHelpers::check_vnet_access` (`GuestHelpers.pm` 397-421). `{zone}` is the vnet's zone, or `localnetwork` for a plain bridge. The bridge is the target's, after the bridge map. |
+| `VM.Config.CPU` | `/vms/{vmid}` | `cores`, `cpu`, `sockets`, `numa`, ... (VM: `$cpuoptions`, `API2/Qemu.pm` 798; CT: `cores`, `cpuunits`, `cpulimit`) |
+| `VM.Config.Memory` | `/vms/{vmid}` | `memory`, `balloon`, `shares` (CT: `memory`, `swap`) |
+| `VM.Config.Disk` | `/vms/{vmid}` | a disk, `boot`, `bootdisk`, `virtiofsN`; CT `rootfs`, `mpN`, `unusedN` |
+| `VM.Config.Network` | `/vms/{vmid}` | `netN` (CT also `hostname`, `nameserver`, `searchdomain`) |
+| `VM.Config.Options` | `/vms/{vmid}` | `name`, `onboot`, `ostype`, `startup`, `tags`, `description`, ...; for a CT every key not listed elsewhere |
+| `VM.Config.HWType` | `/vms/{vmid}` | `machine`, `vga`, `scsihw`, `smbios1`, `serialN` as `socket`, mapped `usbN`/`hostpciN`, `rng0`, `audio0` |
+| `VM.Config.Cloudinit`, `VM.Config.CDROM` | `/vms/{vmid}` | a cloud-init drive needs both; a CD drive with no image needs `CDROM`; cloud-init keys (`ciuser`, `sshkeys`, `ipconfigN`, ...) need `Cloudinit`; `nameserver`/`searchdomain` need `Cloudinit` or `Network` |
+| `VM.PowerMgmt` | `/vms/{vmid}` | `freeze` |
+| `Sys.Modify` | `/` | a **privileged** container (`API2/LXC.pm` 3275), or a VM with `startup` (`API2/Qemu.pm` 1033) |
+| `Mapping.Use` | `/mapping/{pci,usb,dir,cpu}/{name}`, `/mapping/hwrng` | a mapped PCI/USB device, a virtiofs directory, a `custom-` CPU model, an RNG fed from `/dev/hwrng` |
+
+`VM.Config.*` are in the `PVEVMAdmin` role. The preflight asks only for what
+the guest's keys need, so a plain VM or container needs a subset (most need
+CPU, Memory, Disk, Network and Options); a role with the whole row set is
+always enough. Nothing in this table is a way round the root-only keys above.
 
 Add the token to the
 configuration and its secret to the secrets file:

@@ -41,7 +41,8 @@ pub struct Nic {
     pub key: String,
     pub bridge: String,
     pub tag: Option<u32>,
-    pub trunks: bool,
+    /// The raw `trunks=` value (`10;20-30`), for the per-VLAN SDN.Use paths.
+    pub trunks: Option<String>,
     pub firewall: bool,
 }
 
@@ -54,7 +55,7 @@ pub struct Layout {
 }
 
 /// `n` in `family` + digits (`scsi12`), the way PVE spells an indexed key.
-fn index(key: &str, family: &str) -> Option<u16> {
+pub(crate) fn index(key: &str, family: &str) -> Option<u16> {
     let d = key.strip_prefix(family)?;
     if (1..=3).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()) {
         d.parse().ok()
@@ -117,7 +118,7 @@ pub fn layout(kind: GuestKind, cfg: &Map<String, Value>) -> Layout {
     if kind == GuestKind::Qemu && cfg.contains_key("vmstate") {
         out.refused.push(Refused {
             key: "vmstate".into(),
-            reason: "the VM is suspended to disk; its saved state would not be moved".into(),
+            reason: "the VM is suspended to disk and carries `lock: suspended`; PVE refuses to move a locked guest".into(),
             fix: "resume it and shut it down, then move it".into(),
         });
     }
@@ -137,7 +138,7 @@ fn nic(key: &str, v: &str, out: &mut Layout) {
         key: key.into(),
         bridge: bridge.into(),
         tag: prop(v, "tag").and_then(|t| t.parse().ok()),
-        trunks: prop(v, "trunks").is_some(),
+        trunks: prop(v, "trunks").map(str::to_string),
         firewall: on(prop(v, "firewall")),
     });
 }
@@ -152,12 +153,74 @@ fn storage_of(volid: &str) -> Option<&str> {
     }
 }
 
+/// A template's base volume (`base-100-disk-0`, no `/`): what linked clones
+/// are made from, and PVE refuses to move one that clones still use.
+pub fn is_base(volid: &str) -> bool {
+    let Some((_, n)) = volid.split_once(':') else {
+        return false;
+    };
+    // A directory storage keeps a base as `100/base-100-disk-0.qcow2`.
+    let leaf = n
+        .split_once('/')
+        .filter(|(d, _)| d.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(n, |x| x.1);
+    (leaf.starts_with("base-") || leaf.starts_with("basevol-")) && !leaf.contains('/')
+}
+
+/// The VMID a volume name says it belongs to: `vm-200-disk-0`,
+/// `base-200-disk-0`, `subvol-200-disk-0`, `200/vm-200-disk-0.qcow2`.
+pub fn owner_of(volname: &str) -> Option<u32> {
+    let digits = |s: &str| -> Option<u32> {
+        let d: String = s.chars().take_while(char::is_ascii_digit).collect();
+        if d.is_empty() || !s[d.len()..].starts_with(['-', '/']) {
+            None
+        } else {
+            d.parse().ok()
+        }
+    };
+    // The file's own name, after any directory part (`100/vm-100-disk-0.raw`).
+    let leaf = volname.rsplit('/').next().unwrap_or(volname);
+    for pre in ["vm-", "base-", "subvol-", "basevol-"] {
+        if let Some(rest) = leaf.strip_prefix(pre) {
+            return digits(rest);
+        }
+    }
+    // A directory storage keeps the owner as the first path part.
+    volname
+        .split_once('/')
+        .and_then(|(d, _)| digits(&format!("{d}/")))
+}
+
+/// Moves the volumes whose name says another guest owns them into `refused`,
+/// as PVE does (`owned by other VM`).
+pub fn refuse_foreign(layout: &mut Layout, vmid: u32) {
+    let mut keep = Vec::new();
+    for v in std::mem::take(&mut layout.volumes) {
+        let name = v.volid.split_once(':').map_or("", |(_, n)| n);
+        match owner_of(name) {
+            Some(o) if o != vmid => layout.refused.push(Refused {
+                key: v.key.clone(),
+                reason: format!(
+                    "{} belongs to guest {o}, not {vmid}; PVE refuses to move a volume another guest owns",
+                    v.volid
+                ),
+                fix: format!(
+                    "give the guest a volume of its own (copy the disk, then reassign {})",
+                    v.key
+                ),
+            }),
+            _ => keep.push(v),
+        }
+    }
+    layout.volumes = keep;
+}
+
 /// A volume that is a linked clone of a base image, as PVE names one on
 /// ZFS and LVM-thin (`base-100-disk-0/vm-101-disk-0`).
 fn linked_clone(volid: &str) -> bool {
-    volid
-        .split_once(':')
-        .is_some_and(|(_, n)| n.contains("base-") && n.contains('/'))
+    volid.split_once(':').is_some_and(|(_, n)| {
+        (n.starts_with("base-") || n.starts_with("basevol-")) && n.contains('/')
+    })
 }
 
 fn qemu_key(key: &str, v: &str, out: &mut Layout) {
@@ -203,7 +266,9 @@ fn qemu_key(key: &str, v: &str, out: &mut Layout) {
     if cdrom && !cloudinit {
         out.refused.push(Refused {
             key: key.into(),
-            reason: format!("{volid} is an attached disc image; PVE refuses to move local ones"),
+            reason: format!(
+                "{volid} is an attached disc image; PVE refuses to move a guest with one attached, whatever storage it is on"
+            ),
             fix: format!("eject it: qm set VMID --{key} none,media=cdrom"),
         });
         return;

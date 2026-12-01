@@ -13,7 +13,9 @@ use concord_pve::{FixtureSet, Method, MockPve, NodeStatusInfo, PveApi, PveError,
 use serde_json::{json, Map, Value};
 
 use crate::checks::{self, Need};
-use crate::gather::{AgentFault, Content, Endpoint, GuestState, HostAgent, Machine, Side};
+use crate::gather::{
+    AgentFault, Content, Endpoint, GuestState, HostAgent, Machine, Read, Side, StorageConf,
+};
 use crate::types::{Check, Mode, Status};
 use crate::volumes::{self, parse_size};
 use crate::{preflight, storage, Request};
@@ -53,6 +55,7 @@ fn side(node: NodeStatusInfo, storages_v: Value, bridges: Value) -> Side {
     Side {
         node: Ok(node),
         storages: Ok(storages(storages_v)),
+        storage_conf: Ok(Vec::new()),
         bridges: Ok(serde_json::from_value(bridges.clone()).expect("bridges")),
         interfaces: Ok(serde_json::from_value(bridges).expect("ifaces")),
         firewall: None,
@@ -70,6 +73,7 @@ fn facts(flags: &[&str], avail: Option<u64>) -> HostFacts {
         mem_total_bytes: Some(64 * GIB),
         mem_available_bytes: avail,
         ksm_pages_shared: None,
+        ksm_saved_bytes: None,
         zfs_arc: None,
         cpu: CpuFacts {
             model: Some("m".into()),
@@ -177,6 +181,10 @@ fn an_lxc_layout_has_rootfs_mounts_binds_and_unused() {
 
 // ---- storage map ----
 
+fn noconf() -> Read<Vec<StorageConf>> {
+    Ok(Vec::new())
+}
+
 fn vol_layout(vols: &[(&str, &str, Option<u64>)]) -> volumes::Layout {
     let mut l = volumes::Layout::default();
     for (key, storage, size) in vols {
@@ -207,7 +215,7 @@ fn a_volume_goes_to_the_same_named_storage_when_it_fits() {
         ("scsi0", "local", Some(32 * GIB)),
         ("efidisk0", "local", Some(4 << 20)),
     ]);
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &BTreeMap::new());
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &BTreeMap::new());
     assert_eq!(o.pairs.len(), 1);
     assert_eq!(o.pairs[0].target.as_deref(), Some("local"));
     assert_eq!(o.pairs[0].volumes, ["scsi0", "efidisk0"]);
@@ -221,13 +229,27 @@ fn headroom_of_ten_percent_is_required() {
     // 100 GiB of disk needs 110 GiB free.
     let l = vol_layout(&[("scsi0", "local", Some(100 * GIB))]);
     let tight = Ok(storages(json!([dir("t", 105 * GIB, "images", false)])));
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &tight, &BTreeMap::new());
+    let o = storage::plan(
+        GuestKind::Qemu,
+        &l,
+        &src,
+        &tight,
+        &noconf(),
+        &BTreeMap::new(),
+    );
     let c = named(&o.checks, "storage:local");
     assert_eq!(c.status, Status::Fail);
     assert!(c.reason.contains("110.0 GiB") && c.fix.is_some(), "{c:?}");
     assert_eq!(o.pairs[0].target, None);
     let enough = Ok(storages(json!([dir("t", 111 * GIB, "images", false)])));
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &enough, &BTreeMap::new());
+    let o = storage::plan(
+        GuestKind::Qemu,
+        &l,
+        &src,
+        &enough,
+        &noconf(),
+        &BTreeMap::new(),
+    );
     assert_eq!(o.pairs[0].target.as_deref(), Some("t"));
 }
 
@@ -242,7 +264,7 @@ fn two_groups_do_not_both_claim_the_same_free_space() {
         ("scsi0", "a", Some(60 * GIB)),
         ("scsi1", "b", Some(60 * GIB)),
     ]);
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &BTreeMap::new());
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &BTreeMap::new());
     let n_fail = o.checks.iter().filter(|c| c.status == Status::Fail).count();
     assert_eq!(n_fail, 1, "{:?}", o.checks);
 }
@@ -253,7 +275,14 @@ fn a_disk_on_shared_storage_needs_a_target_local_store() {
     let l = vol_layout(&[("scsi0", "nas", Some(10 * GIB))]);
     // The target has only shared storage that takes images.
     let only_shared = Ok(storages(json!([dir("nas", GIB * 500, "images", true)])));
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &only_shared, &BTreeMap::new());
+    let o = storage::plan(
+        GuestKind::Qemu,
+        &l,
+        &src,
+        &only_shared,
+        &noconf(),
+        &BTreeMap::new(),
+    );
     let c = named(&o.checks, "storage:nas");
     assert_eq!(c.status, Status::Fail);
     assert!(
@@ -265,7 +294,14 @@ fn a_disk_on_shared_storage_needs_a_target_local_store() {
         dir("nas", GIB * 500, "images", true),
         dir("local", 100 * GIB, "images", false)
     ])));
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &with_local, &BTreeMap::new());
+    let o = storage::plan(
+        GuestKind::Qemu,
+        &l,
+        &src,
+        &with_local,
+        &noconf(),
+        &BTreeMap::new(),
+    );
     assert_eq!(o.pairs[0].target.as_deref(), Some("local"));
     assert!(named(&o.checks, "storage:nas").reason.contains("shared"));
 }
@@ -279,7 +315,14 @@ fn content_kind_and_activity_are_required_on_the_target() {
         {"storage": "off", "type": "dir", "content": "rootdir", "active": 0, "enabled": 1, "avail": 900 * GIB},
         {"storage": "dis", "type": "dir", "content": "rootdir", "active": 1, "enabled": 0, "avail": 900 * GIB}
     ])));
-    let o = storage::plan(GuestKind::Lxc, &l, &src, &wrong, &BTreeMap::new());
+    let o = storage::plan(
+        GuestKind::Lxc,
+        &l,
+        &src,
+        &wrong,
+        &noconf(),
+        &BTreeMap::new(),
+    );
     let c = named(&o.checks, "storage:local");
     assert_eq!(c.status, Status::Fail);
     assert!(c.reason.contains("rootdir"), "{c:?}");
@@ -292,7 +335,7 @@ fn an_unmovable_container_storage_type_is_refused() {
     ));
     let tgt = Ok(storages(json!([dir("t", 900 * GIB, "rootdir", false)])));
     let l = vol_layout(&[("rootfs", "iscsi", Some(GIB))]);
-    let o = storage::plan(GuestKind::Lxc, &l, &src, &tgt, &BTreeMap::new());
+    let o = storage::plan(GuestKind::Lxc, &l, &src, &tgt, &noconf(), &BTreeMap::new());
     assert_eq!(named(&o.checks, "storage:iscsi").status, Status::Fail);
 }
 
@@ -309,14 +352,14 @@ fn an_unsized_volume_is_looked_up_on_its_storage_and_unknown_fails() {
             size: Some(20 * GIB),
         }]),
     );
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &contents);
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &contents);
     assert_eq!(o.volumes[0].bytes, Some(20 * GIB));
     assert!(
         o.checks.iter().all(|c| c.status == Status::Pass),
         "{:?}",
         o.checks
     );
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &BTreeMap::new());
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &BTreeMap::new());
     assert_eq!(named(&o.checks, "volume:unused1").status, Status::Fail);
 }
 
@@ -329,7 +372,7 @@ fn a_thin_pool_is_counted_by_provisioned_size() {
         json!([{"storage": "thin", "type": "lvmthin", "content": "images", "active": 1, "enabled": 1, "avail": 200 * GIB}]),
     ));
     let l = vol_layout(&[("scsi0", "thin", Some(150 * GIB))]);
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &BTreeMap::new());
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &BTreeMap::new());
     assert!(named(&o.checks, "storage:thin")
         .reason
         .contains("provisioned"));
@@ -337,7 +380,14 @@ fn a_thin_pool_is_counted_by_provisioned_size() {
     let small = Ok(storages(
         json!([{"storage": "thin", "type": "lvmthin", "content": "images", "active": 1, "enabled": 1, "avail": 160 * GIB}]),
     ));
-    let o = storage::plan(GuestKind::Qemu, &l, &src, &small, &BTreeMap::new());
+    let o = storage::plan(
+        GuestKind::Qemu,
+        &l,
+        &src,
+        &small,
+        &noconf(),
+        &BTreeMap::new(),
+    );
     assert_eq!(named(&o.checks, "storage:thin").status, Status::Fail);
 }
 
@@ -350,6 +400,7 @@ fn an_unreadable_target_is_a_failed_check_with_the_reason() {
         &l,
         &src,
         &Err("HTTP 403".into()),
+        &noconf(),
         &BTreeMap::new(),
     );
     assert!(named(&o.checks, "storage").reason.contains("403"));
@@ -652,6 +703,7 @@ fn reads<'a>(
         src_state: state,
         config_lock: None,
         inventory_ha: false,
+        ha_configured: &Ok(false),
         replicated: false,
         snapshots: snaps,
         vmid_free: free,
@@ -711,20 +763,20 @@ fn privilege_checks_name_what_is_missing_and_where() {
     let needs = vec![
         Need {
             path: "/".into(),
-            privilege: "Sys.Incoming",
-            what: "x",
+            privilege: "Sys.Incoming".into(),
+            what: "x".into(),
             held: Ok(true),
         },
         Need {
             path: "/vms/101".into(),
-            privilege: "VM.Allocate",
-            what: "y",
+            privilege: "VM.Allocate".into(),
+            what: "y".into(),
             held: Ok(false),
         },
         Need {
             path: "/storage/local".into(),
-            privilege: "Datastore.AllocateSpace",
-            what: "z",
+            privilege: "Datastore.AllocateSpace".into(),
+            what: "z".into(),
             held: Ok(false),
         },
     ];
@@ -746,24 +798,26 @@ fn privilege_checks_name_what_is_missing_and_where() {
     assert!(none.reason.contains("no migration token") && none.fix.is_some());
     let unread = vec![Need {
         path: "/".into(),
-        privilege: "Sys.Incoming",
-        what: "x",
+        privilege: "Sys.Incoming".into(),
+        what: "x".into(),
         held: Err("HTTP 401".into()),
     }];
     assert!(checks::privileges("t", "target", &unread, &Ok(()))
         .reason
         .contains("401"));
-    let adv = checks::advisory(
-        "n",
-        "target",
-        &[Need {
-            path: "/sdn/zones/zone1/vnet1".into(),
-            privilege: "SDN.Use",
-            what: "x",
-            held: Ok(false),
-        }],
+    // PVE accepts any one of a `|` list, and the reason says so.
+    let any = vec![Need {
+        path: "/vms/101".into(),
+        privilege: "VM.Config.Cloudinit|VM.Config.Network".into(),
+        what: "for nameserver".into(),
+        held: Ok(false),
+    }];
+    let c = checks::privileges("t", "target", &any, &Ok(()));
+    assert!(
+        c.reason
+            .contains("VM.Config.Cloudinit or VM.Config.Network on /vms/101"),
+        "{c:?}"
     );
-    assert_eq!(adv.status, Status::Warn);
 }
 
 // ---- addresses ----
@@ -875,17 +929,33 @@ fn healthy(version: &str, node_addr: &str) -> Paths {
     );
     p.insert("/cluster/nextid".into(), json!(101));
     p.insert("/cluster/firewall/options".into(), json!({"enable": 0}));
+    p.insert("/cluster/ha/resources".into(), json!([]));
     p.insert(
-        "/access/permissions".into(),
-        json!({
-            "/": {"Sys.Incoming": 1},
-            "/vms/101": {"VM.Migrate": 1, "VM.Allocate": 1},
-            "/vms/103": {"VM.Migrate": 1, "VM.Allocate": 1},
-            "/storage/local": {"Datastore.AllocateSpace": 1},
-            "/storage/storage1": {"Datastore.AllocateSpace": 1},
-        }),
+        "/storage".into(),
+        json!([
+            {"storage": "local", "type": "dir", "path": "/var/lib/vz", "content": "images,rootdir,iso"},
+            {"storage": "storage1", "type": "dir", "path": "/srv/s1", "content": "images,rootdir"},
+        ]),
     );
+    p.insert("/access/permissions".into(), healthy_permissions());
     p
+}
+
+/// The migration token's privileges, every ACL path the preflights ask about.
+fn healthy_permissions() -> Value {
+    let vm = json!({
+        "VM.Migrate": 1, "VM.Allocate": 1, "VM.Config.CPU": 1, "VM.Config.Memory": 1,
+        "VM.Config.Disk": 1, "VM.Config.Network": 1, "VM.Config.Options": 1,
+        "VM.Config.Cloudinit": 1, "VM.Config.CDROM": 1, "VM.Config.HWType": 1,
+    });
+    json!({
+        "/": {"Sys.Incoming": 1, "Sys.Audit": 1, "Sys.Modify": 1},
+        "/vms/101": vm,
+        "/vms/103": vm,
+        "/storage/local": {"Datastore.AllocateSpace": 1},
+        "/storage/storage1": {"Datastore.AllocateSpace": 1},
+        "/sdn/zones/localnetwork/vmbr0": {"SDN.Use": 1},
+    })
 }
 
 fn qemu_cfg() -> Value {
@@ -1027,7 +1097,8 @@ async fn a_healthy_running_vm_moves_live_with_a_full_plan() {
     assert!(
         paths.contains(&"/".to_string())
             && paths.contains(&"/vms/101".to_string())
-            && paths.contains(&"/storage/local".to_string()),
+            && paths.contains(&"/storage/local".to_string())
+            && paths.contains(&"/sdn/zones/localnetwork/vmbr0".to_string()),
         "{paths:?}"
     );
     let src_paths: Vec<String> = a_mock
@@ -1069,38 +1140,221 @@ async fn without_a_migration_token_the_privilege_checks_fail_with_the_reason() {
 #[tokio::test]
 async fn a_token_without_the_privileges_names_each_missing_one() {
     let (src, mut tgt) = qemu_world();
-    tgt.insert("/access/permissions".into(), json!({"/": {"Sys.Audit": 1}}));
+    tgt.insert(
+        "/access/permissions".into(),
+        json!({"/": {"Sys.Modify": 1}}),
+    );
     let (a, _) = endpoint("a", &src, true);
     let (b, _) = endpoint("b", &tgt, true);
     let r = run(&a, &b, &guest(GuestKind::Qemu, 101, qemu_cfg()), &[]).await;
     let c = named(&r.checks, "token:target");
     assert_eq!(c.status, Status::Fail);
     for want in [
+        "Sys.Audit on /",
         "Sys.Incoming on /",
         "VM.Allocate on /vms/101",
         "Datastore.AllocateSpace on /storage/local",
+        "VM.Config.Disk on /vms/101 (for efidisk0, scsi0)",
+        "VM.Config.Cloudinit on /vms/101",
+        "VM.Config.CDROM on /vms/101",
+        "VM.Config.Network on /vms/101 (for net0)",
+        "VM.Config.Memory on /vms/101 (for memory)",
+        "VM.Config.CPU on /vms/101 (for cores)",
+        "VM.Config.Options on /vms/101 (for name)",
+        "SDN.Use on /sdn/zones/localnetwork/vmbr0 (attach net0 to vmbr0)",
     ] {
         assert!(c.reason.contains(want), "{want}: {c:?}");
     }
-    // A plain bridge has no SDN check; an SDN vnet is asked in its own zone.
     assert!(r.checks.iter().all(|c| c.name != "token:target-network"));
+}
+
+#[tokio::test]
+async fn sdn_use_is_a_hard_check_in_the_zone_and_at_the_tag_paths_pve_uses() {
+    // A plain bridge, a VLAN tag: the tag's path is asked, the bare bridge's is not.
+    let (mut src, mut tgt) = qemu_world();
+    let mut cfg = qemu_cfg();
+    cfg["net0"] = json!("virtio=02:00:00:00:00:01,bridge=vmbr0,tag=20");
+    cfg["net1"] = json!("virtio=02:00:00:00:00:02,bridge=vmbr0,trunks=30;40-41");
+    src.insert("/nodes/node1/qemu/101/config".into(), cfg.clone());
+    let (a, _) = endpoint("a", &src, true);
+    let (b, b_mock) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &guest(GuestKind::Qemu, 101, cfg.clone()), &[]).await;
+    let c = named(&r.checks, "token:target");
+    assert_eq!(c.status, Status::Fail, "{c:?}");
+    for p in ["20", "30", "40", "41"] {
+        assert!(
+            c.reason
+                .contains(&format!("SDN.Use on /sdn/zones/localnetwork/vmbr0/{p}")),
+            "{p}: {c:?}"
+        );
+    }
+    assert!(!c
+        .reason
+        .contains("SDN.Use on /sdn/zones/localnetwork/vmbr0 "));
+    let asked: Vec<String> = b_mock
+        .calls()
+        .iter()
+        .filter(|c| c.path == "/access/permissions")
+        .map(|c| c.params[0].1.clone())
+        .collect();
+    assert!(
+        !asked.contains(&"/sdn/zones/localnetwork/vmbr0".to_string()),
+        "{asked:?}"
+    );
+
+    // A vnet is asked in its own zone, and the grant makes it pass.
+    src.insert("/nodes/node1/qemu/101/config".into(), qemu_cfg());
+    let (a, _) = endpoint("a", &src, true);
     tgt.insert(
         "/nodes/node1/network".into(),
         json!([{"iface": "vmbr0", "type": "vnet", "active": 1}]),
     );
     tgt.insert("/cluster/sdn/vnets/vmbr0".into(), json!({"zone": "zone1"}));
-    let (b, b_mock) = endpoint("b", &tgt, true);
+    let mut perms = healthy_permissions();
+    perms["/sdn/zones/zone1/vmbr0"] = json!({"SDN.Use": 1});
+    tgt.insert("/access/permissions".into(), perms);
+    let (b, _) = endpoint("b", &tgt, true);
     let r = run(&a, &b, &guest(GuestKind::Qemu, 101, qemu_cfg()), &[]).await;
-    let c = named(&r.checks, "token:target-network");
-    assert_eq!(c.status, Status::Warn);
+    let c = named(&r.checks, "token:target");
+    assert_eq!(c.status, Status::Pass, "{c:?}");
+    assert!(c.reason.contains("SDN.Use on /sdn/zones/zone1/vmbr0"));
+
+    // A vnet whose zone cannot be read, or a permission read that fails,
+    // is a failure, never "holds".
+    tgt.remove("/cluster/sdn/vnets/vmbr0");
+    let (b, _) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &guest(GuestKind::Qemu, 101, qemu_cfg()), &[]).await;
+    let c = named(&r.checks, "token:target");
+    assert_eq!(c.status, Status::Fail, "{c:?}");
     assert!(
-        c.reason.contains("SDN.Use on /sdn/zones/zone1/vmbr0"),
+        c.reason.contains("zone of vmbr0 could not be read"),
         "{c:?}"
     );
-    assert!(b_mock
-        .calls()
-        .iter()
-        .any(|c| c.path == "/access/permissions" && c.params[0].1 == "/sdn/zones/zone1/vmbr0"));
+}
+
+#[test]
+fn sdn_paths_follow_check_vnet_access() {
+    use crate::preflight::sdn_paths;
+    let p = |tag, trunks| sdn_paths("z", "v", tag, trunks).expect("paths");
+    assert_eq!(p(None, None), ["/sdn/zones/z/v"]);
+    assert_eq!(p(Some(5), None), ["/sdn/zones/z/v/5"]);
+    assert_eq!(
+        p(None, Some("10;20-22")),
+        [
+            "/sdn/zones/z/v/10",
+            "/sdn/zones/z/v/20",
+            "/sdn/zones/z/v/21",
+            "/sdn/zones/z/v/22"
+        ]
+    );
+    assert_eq!(
+        p(Some(5), Some("7")),
+        ["/sdn/zones/z/v/5", "/sdn/zones/z/v/7"]
+    );
+    assert!(sdn_paths("z", "v", None, Some("1-4000")).is_err());
+}
+
+#[tokio::test]
+async fn a_failed_permission_read_is_never_taken_as_held() {
+    let (src, mut tgt) = qemu_world();
+    tgt.remove("/access/permissions");
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &guest(GuestKind::Qemu, 101, qemu_cfg()), &[]).await;
+    let c = named(&r.checks, "token:target");
+    assert_eq!(c.status, Status::Fail);
+    assert!(c.reason.contains("could not be read"), "{c:?}");
+}
+
+#[tokio::test]
+async fn keys_only_root_can_set_fail_with_the_reason_and_no_token_can_move_them() {
+    let (mut src, tgt) = qemu_world();
+    let mut cfg = qemu_cfg();
+    cfg["args"] = json!("-smbios type=1");
+    cfg["hookscript"] = json!("local:snippets/hook.pl");
+    cfg["affinity"] = json!("0-1");
+    cfg["hostpci0"] = json!("0000:01:00.0");
+    cfg["usb0"] = json!("host=1234:5678");
+    cfg["startup"] = json!("order=1");
+    src.insert("/nodes/node1/qemu/101/config".into(), cfg.clone());
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &guest(GuestKind::Qemu, 101, cfg), &[]).await;
+    assert!(!r.ok);
+    for k in ["args", "hookscript", "affinity", "hostpci0", "usb0"] {
+        let c = named(&r.checks, &format!("config:{k}"));
+        assert_eq!(c.status, Status::Fail, "{k}");
+        assert!(c.reason.contains("no token can move this guest"), "{c:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_container_with_a_bind_mount_cannot_move_even_when_shared() {
+    let mut src = healthy("9.2.28", "192.0.2.1");
+    let cfg = json!({
+        "hostname": "guest-103", "memory": 3072, "arch": "amd64",
+        "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
+        "mp0": "/srv/shared,mp=/shared,shared=1",
+        "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+    });
+    src.insert("/nodes/node1/lxc/103/config".into(), cfg.clone());
+    let tgt = healthy("9.2.21", "192.0.2.2");
+    let (a, _) = endpoint("a", &src, true);
+    let (mut b, _) = endpoint("b", &tgt, true);
+    let g = guest(GuestKind::Lxc, 103, cfg);
+
+    // Whatever the target's agent says, PVE refuses it for a token.
+    let r = run(&a, &b, &g, &[]).await;
+    assert_eq!(r.plan.mode, Some(Mode::Restart));
+    assert!(r.plan.mode_reason.contains("no live migration"));
+    let c = named(&r.checks, "bind:mp0");
+    assert_eq!(c.status, Status::Fail);
+    assert!(c.reason.contains("no API token can move"), "{c:?}");
+    assert!(!r.checks.iter().any(|c| c.name == "config:mp0"));
+
+    let pc = |exists| PathCheck {
+        exists,
+        path: "/srv/shared".into(),
+        is_dir: true,
+        fs_type: Some("ext4".into()),
+    };
+    for path in [
+        Ok(pc(true)),
+        Ok(pc(false)),
+        Err(AgentFault::Unknown("x".into())),
+    ] {
+        b.agent = Some(Arc::new(Fake {
+            report: Err("-".into()),
+            path,
+        }));
+        let r = run(&a, &b, &g, &[]).await;
+        assert_eq!(named(&r.checks, "bind:mp0").status, Status::Fail);
+    }
+}
+
+#[tokio::test]
+async fn a_privileged_container_needs_sys_modify_and_its_features_fail() {
+    let mut src = healthy("9.2.28", "192.0.2.1");
+    let cfg = json!({
+        "hostname": "guest-103", "memory": 3072, "arch": "amd64", "features": "keyctl=1",
+        "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
+        "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+    });
+    src.insert("/nodes/node1/lxc/103/config".into(), cfg.clone());
+    let mut tgt = healthy("9.2.21", "192.0.2.2");
+    let mut perms = healthy_permissions();
+    perms["/"] = json!({"Sys.Incoming": 1, "Sys.Audit": 1});
+    tgt.insert("/access/permissions".into(), perms);
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &guest(GuestKind::Lxc, 103, cfg), &[]).await;
+    let c = named(&r.checks, "token:target");
+    assert!(
+        c.reason
+            .contains("Sys.Modify on / (for a privileged container)"),
+        "{c:?}"
+    );
+    assert_eq!(named(&r.checks, "config:features").status, Status::Fail);
 }
 
 #[tokio::test]
@@ -1179,51 +1433,6 @@ async fn a_running_container_can_only_restart_and_every_failure_has_a_reason() {
 }
 
 #[tokio::test]
-async fn a_container_restarts_and_binds_need_the_target_agent() {
-    let mut src = healthy("9.2.28", "192.0.2.1");
-    let cfg = json!({
-        "hostname": "guest-103", "memory": 3072, "arch": "amd64",
-        "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
-        "mp0": "/srv/shared,mp=/shared,shared=1",
-        "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
-    });
-    src.insert("/nodes/node1/lxc/103/config".into(), cfg.clone());
-    let tgt = healthy("9.2.21", "192.0.2.2");
-    let (a, _) = endpoint("a", &src, true);
-    let (mut b, _) = endpoint("b", &tgt, true);
-    let g = guest(GuestKind::Lxc, 103, cfg);
-
-    // No agent on the target: refused with a reason.
-    let r = run(&a, &b, &g, &[]).await;
-    assert_eq!(r.plan.mode, Some(Mode::Restart));
-    assert!(r.plan.mode_reason.contains("no live migration"));
-    assert_eq!(named(&r.checks, "bind:mp0").status, Status::Fail);
-
-    let pc = |exists| PathCheck {
-        exists,
-        path: "/srv/shared".into(),
-        is_dir: true,
-        fs_type: Some("ext4".into()),
-    };
-    for (path, want) in [
-        (Ok(pc(true)), Status::Pass),
-        (Ok(pc(false)), Status::Fail),
-        (Err(AgentFault::NotUsable("a symlink".into())), Status::Fail),
-        (Err(AgentFault::Unknown("no guest".into())), Status::Warn),
-        (Err(AgentFault::Failed("refused".into())), Status::Fail),
-    ] {
-        b.agent = Some(Arc::new(Fake {
-            report: Err("-".into()),
-            path: path.clone(),
-        }));
-        let r = run(&a, &b, &g, &[]).await;
-        let c = named(&r.checks, "bind:mp0");
-        assert_eq!(c.status, want, "{path:?} -> {c:?}");
-        assert!(!c.reason.is_empty());
-    }
-}
-
-#[tokio::test]
 async fn pins_deny_a_target_and_the_other_blockers_are_named() {
     let (mut src, tgt) = qemu_world();
     let mut st = src["/nodes/node1/qemu/101/status/current"].clone();
@@ -1299,4 +1508,402 @@ async fn an_unknown_profile_is_read_again_with_the_migration_token() {
     let c = named(&r.checks, "placement");
     assert_eq!(c.status, Status::Warn, "{c:?}");
     assert!(c.reason.contains("unknown"), "{c:?}");
+}
+
+// ---- round 2: live-safety facts, HA, pools, refusals, per-key privileges ----
+
+#[test]
+fn cpu_host_is_live_only_when_both_hosts_flags_were_read() {
+    let cfg = obj(json!({"cpu": "host"}));
+    let mk = |report: Option<HostFacts>| {
+        let mut s = side(
+            node("9.2.28", "Xeon A", "x86_64", GIB),
+            json!([]),
+            json!([]),
+        );
+        if let Some(r) = report {
+            s.host_report = Ok(r);
+        }
+        s
+    };
+    // Same model, no agent on either side: the flags are unknown.
+    let r = checks::cpu(GuestKind::Qemu, &cfg, &mk(None), &mk(None));
+    assert_eq!(r.check.status, Status::Warn, "{:?}", r.check);
+    assert!(r.offline.expect("offline").contains("flags"));
+    // One side only.
+    let r = checks::cpu(
+        GuestKind::Qemu,
+        &cfg,
+        &mk(Some(facts(&["avx2"], None))),
+        &mk(None),
+    );
+    let why = r.offline.expect("offline");
+    assert!(why.contains("target") && !why.contains("source:"), "{why}");
+    // An agent that reports no flags is not a read of them.
+    let r = checks::cpu(
+        GuestKind::Qemu,
+        &cfg,
+        &mk(Some(facts(&[], None))),
+        &mk(Some(facts(&["avx2"], None))),
+    );
+    assert!(r.offline.is_some());
+}
+
+#[test]
+fn an_unreadable_machine_list_or_running_machine_forces_offline() {
+    let cfg = obj(json!({}));
+    let r = checks::qemu(
+        &cfg,
+        true,
+        Some("pc-q35-9.2+pve1"),
+        Some("9.2.0"),
+        &Err("HTTP 500".into()),
+    );
+    assert_eq!(r.check.status, Status::Warn);
+    assert!(r.offline.expect("offline").contains("500"));
+    let ok = machines(&[("q35", "10.0")]);
+    let r = checks::qemu(&cfg, true, None, None, &ok);
+    assert_eq!(r.check.status, Status::Warn);
+    assert!(r.offline.is_some());
+    // A stopped guest has nothing live to protect.
+    let r = checks::qemu(&cfg, false, None, None, &Err("HTTP 500".into()));
+    assert!(r.offline.is_none());
+}
+
+#[tokio::test]
+async fn a_cpu_host_vm_with_no_agents_moves_offline_whole_preflight() {
+    let (mut src, tgt) = qemu_world();
+    let mut cfg = qemu_cfg();
+    cfg["cpu"] = json!("host");
+    src.insert("/nodes/node1/qemu/101/config".into(), cfg.clone());
+    // Same CPU model on both hosts.
+    let mut sn = src["/nodes/node1/status"].clone();
+    sn["cpuinfo"]["model"] = json!("Same CPU");
+    let mut tn = tgt["/nodes/node1/status"].clone();
+    tn["cpuinfo"]["model"] = json!("Same CPU");
+    let mut tgt = tgt;
+    src.insert("/nodes/node1/status".into(), sn);
+    tgt.insert("/nodes/node1/status".into(), tn);
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &guest(GuestKind::Qemu, 101, cfg), &[]).await;
+    assert_eq!(r.plan.mode, Some(Mode::Offline), "{:?}", r.plan);
+    assert!(
+        r.plan.mode_reason.contains("flags"),
+        "{}",
+        r.plan.mode_reason
+    );
+}
+
+#[tokio::test]
+async fn an_ha_entry_in_any_state_blocks_and_an_unread_list_fails() {
+    // `ignored` shows as unmanaged in the status, but the resource exists.
+    let (mut src, tgt) = qemu_world();
+    src.insert(
+        "/cluster/ha/resources".into(),
+        json!([{"sid": "vm:101", "state": "ignored", "type": "vm"}]),
+    );
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let g = guest(GuestKind::Qemu, 101, qemu_cfg());
+    let r = run(&a, &b, &g, &[]).await;
+    let c = named(&r.checks, "ha");
+    assert_eq!(c.status, Status::Fail);
+    assert!(c.reason.contains("ignored"), "{c:?}");
+    // Another guest's entry does not count.
+    src.insert(
+        "/cluster/ha/resources".into(),
+        json!([{"sid": "ct:101"}, {"sid": "vm:1010"}]),
+    );
+    let (a, _) = endpoint("a", &src, true);
+    assert_eq!(
+        named(&run(&a, &b, &g, &[]).await.checks, "ha").status,
+        Status::Pass
+    );
+    // Unreadable: a failed check with the reason.
+    src.remove("/cluster/ha/resources");
+    let (a, _) = endpoint("a", &src, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "ha").clone();
+    assert_eq!(c.status, Status::Fail);
+    assert!(c.reason.contains("could not be read"), "{c:?}");
+}
+
+fn conf(v: Value) -> Read<Vec<StorageConf>> {
+    Ok(serde_json::from_value(v).expect("conf"))
+}
+
+#[test]
+fn storages_on_one_pool_share_its_free_space() {
+    let src = Ok(storages(json!([
+        dir("a", GIB * 500, "images", false),
+        dir("b", GIB * 500, "images", false)
+    ])));
+    let l = vol_layout(&[
+        ("scsi0", "a", Some(60 * GIB)),
+        ("scsi1", "b", Some(60 * GIB)),
+    ]);
+    let n_fail =
+        |o: &storage::Outcome| o.checks.iter().filter(|c| c.status == Status::Fail).count();
+    // Two ZFS storages (datasets) of one zpool: 130 GiB is all there is.
+    let zfs = |name: &str| json!({"storage": name, "type": "zfspool", "content": "images", "active": 1, "enabled": 1, "avail": 130 * GIB, "total": 500 * GIB});
+    let tgt = Ok(storages(json!([zfs("z1"), zfs("z2")])));
+    let c = conf(json!([
+        {"storage": "z1", "type": "zfspool", "pool": "rpool/data"},
+        {"storage": "z2", "type": "zfspool", "pool": "rpool/other"},
+    ]));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &c, &BTreeMap::new());
+    assert_eq!(n_fail(&o), 1, "{:?}", o.checks);
+    // Two zpools are two pools.
+    let c = conf(json!([
+        {"storage": "z1", "type": "zfspool", "pool": "rpool/data"},
+        {"storage": "z2", "type": "zfspool", "pool": "tank"},
+    ]));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &c, &BTreeMap::new());
+    assert_eq!(n_fail(&o), 0, "{:?}", o.checks);
+    // LVM-thin: the same pool of one volume group, then another.
+    let lv = |name: &str| json!({"storage": name, "type": "lvmthin", "content": "images", "active": 1, "enabled": 1, "avail": 130 * GIB, "total": 400 * GIB});
+    let tgt = Ok(storages(json!([lv("t1"), lv("t2")])));
+    let same = conf(json!([
+        {"storage": "t1", "type": "lvmthin", "vgname": "pve", "thinpool": "data"},
+        {"storage": "t2", "type": "lvmthin", "vgname": "pve", "thinpool": "data"},
+    ]));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &same, &BTreeMap::new());
+    assert_eq!(n_fail(&o), 1, "{:?}", o.checks);
+    let other = conf(json!([
+        {"storage": "t1", "type": "lvmthin", "vgname": "pve", "thinpool": "data"},
+        {"storage": "t2", "type": "lvmthin", "vgname": "pve", "thinpool": "more"},
+    ]));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &other, &BTreeMap::new());
+    assert_eq!(n_fail(&o), 0, "{:?}", o.checks);
+    // Directories: the same path, or the same size and free space, are one
+    // filesystem; a different size is not.
+    let d = |name: &str, total: u64| json!({"storage": name, "type": "dir", "content": "images", "active": 1, "enabled": 1, "avail": 130 * GIB, "total": total});
+    let tgt = Ok(storages(json!([d("d1", 500 * GIB), d("d2", 500 * GIB)])));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &BTreeMap::new());
+    assert_eq!(n_fail(&o), 1, "{:?}", o.checks);
+    let tgt = Ok(storages(json!([d("d1", 500 * GIB), d("d2", 800 * GIB)])));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &noconf(), &BTreeMap::new());
+    assert_eq!(n_fail(&o), 0, "{:?}", o.checks);
+    let samepath = conf(json!([
+        {"storage": "d1", "type": "dir", "path": "/mnt/x"},
+        {"storage": "d2", "type": "dir", "path": "/mnt/x/"},
+    ]));
+    let o = storage::plan(GuestKind::Qemu, &l, &src, &tgt, &samepath, &BTreeMap::new());
+    assert_eq!(n_fail(&o), 1, "{:?}", o.checks);
+    // An unreadable config says what it assumed.
+    let o = storage::plan(
+        GuestKind::Qemu,
+        &vol_layout(&[("scsi0", "a", Some(GIB))]),
+        &src,
+        &tgt,
+        &Err("HTTP 403".into()),
+        &BTreeMap::new(),
+    );
+    assert!(named(&o.checks, "storage:a")
+        .reason
+        .contains("config could not be read"));
+}
+
+#[test]
+fn the_two_refusal_reasons_say_what_pve_does() {
+    let l = volumes::layout(
+        GuestKind::Qemu,
+        &obj(json!({
+            "vmstate": "local:101/vm-101-state.raw",
+            "ide2": "nas:iso/debian.iso,media=cdrom",
+        })),
+    );
+    let vm = l
+        .refused
+        .iter()
+        .find(|r| r.key == "vmstate")
+        .expect("vmstate");
+    assert!(vm.reason.contains("lock: suspended"), "{}", vm.reason);
+    let iso = l.refused.iter().find(|r| r.key == "ide2").expect("ide2");
+    assert!(
+        !iso.reason.contains("local ones") && iso.reason.contains("whatever storage"),
+        "{}",
+        iso.reason
+    );
+}
+
+#[test]
+fn a_volume_another_guest_owns_is_refused() {
+    let mut l = volumes::layout(
+        GuestKind::Qemu,
+        &obj(json!({
+            "scsi0": "local:101/vm-101-disk-0.qcow2,size=8G",
+            "scsi1": "local-lvm:vm-200-disk-0,size=8G",
+            "scsi2": "local:200/vm-200-disk-1.qcow2,size=8G",
+            "ide2": "local:101/vm-101-cloudinit.qcow2,media=cdrom",
+        })),
+    );
+    volumes::refuse_foreign(&mut l, 101);
+    let keys: Vec<&str> = l.volumes.iter().map(|v| v.key.as_str()).collect();
+    assert_eq!(keys, ["ide2", "scsi0"]);
+    let refused: Vec<&str> = l.refused.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(refused, ["scsi1", "scsi2"]);
+    assert!(l.refused[0].reason.contains("200") && !l.refused[0].fix.is_empty());
+    assert_eq!(volumes::owner_of("subvol-102-disk-0"), Some(102));
+    assert_eq!(volumes::owner_of("iso/debian.iso"), None);
+}
+
+#[test]
+fn base_volumes_are_told_from_linked_clones() {
+    assert!(volumes::is_base("local-lvm:base-100-disk-0"));
+    assert!(volumes::is_base("local:100/base-100-disk-0.qcow2"));
+    assert!(volumes::is_base("local-zfs:basevol-100-disk-0"));
+    assert!(!volumes::is_base("local-zfs:base-100-disk-0/vm-101-disk-0"));
+    assert!(!volumes::is_base("local-lvm:vm-100-disk-0"));
+    // A directory storage's base is not a linked clone.
+    let l = volumes::layout(
+        GuestKind::Qemu,
+        &obj(json!({"scsi0": "local:100/base-100-disk-0.qcow2,size=8G"})),
+    );
+    assert!(l.refused.is_empty() && l.volumes.len() == 1);
+}
+
+#[tokio::test]
+async fn a_template_base_still_used_by_linked_clones_is_refused() {
+    let (mut src, tgt) = qemu_world();
+    let cfg = json!({
+        "name": "tpl", "template": 1, "memory": "1024",
+        "scsi0": "local:101/base-101-disk-0.qcow2,size=8G",
+        "net0": "virtio=02:00:00:00:00:01,bridge=vmbr0",
+    });
+    src.insert("/nodes/node1/qemu/101/config".into(), cfg.clone());
+    let clone_list = json!([
+        {"volid": "local:101/base-101-disk-0.qcow2", "size": 8 * GIB},
+        {"volid": "local:101/base-101-disk-0.qcow2/105/vm-105-disk-0.qcow2", "size": 8 * GIB},
+    ]);
+    src.insert("/nodes/node1/storage/local/content".into(), clone_list);
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let g = guest(GuestKind::Qemu, 101, cfg.clone());
+    let r = run(&a, &b, &g, &[]).await;
+    let c = named(&r.checks, "volume:scsi0");
+    assert_eq!(c.status, Status::Fail, "{c:?}");
+    assert!(c.reason.contains("vm-105-disk-0"), "{c:?}");
+    // No clone listed: nothing to say. Unreadable: a failed check.
+    src.insert(
+        "/nodes/node1/storage/local/content".into(),
+        json!([{"volid": "local:101/base-101-disk-0.qcow2", "size": 8 * GIB}]),
+    );
+    let (a, _) = endpoint("a", &src, true);
+    assert!(!run(&a, &b, &g, &[])
+        .await
+        .checks
+        .iter()
+        .any(|c| c.name == "volume:scsi0"));
+    src.remove("/nodes/node1/storage/local/content");
+    let (a, _) = endpoint("a", &src, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "volume:scsi0").clone();
+    assert_eq!(c.status, Status::Fail);
+}
+
+#[test]
+fn privileges_are_derived_from_the_keys_the_config_has() {
+    use crate::perms::required;
+    let cfg = obj(json!({
+        "name": "x", "memory": "1024", "cores": 2, "startup": "order=1",
+        "scsi0": "local:101/vm-101-disk-0.qcow2,size=8G",
+        "ide2": "none,media=cdrom",
+        "net0": "virtio=02:00:00:00:00:01,bridge=vmbr0",
+        "cpu": "custom-mine", "tags": "a;b",
+        "hostpci0": "mapping=gpu", "usb0": "mapping=key", "serial0": "socket",
+        "nameserver": "192.0.2.1",
+    }));
+    let r = required(GuestKind::Qemu, 101, &cfg, &["description".to_string()]);
+    assert!(r.root_only.is_empty(), "{:?}", r.root_only);
+    let has = |path: &str, p: &str| r.wants.iter().any(|w| w.path == path && w.privilege == p);
+    for (path, p) in [
+        ("/vms/101", "VM.Config.Options"),
+        ("/vms/101", "VM.Config.Memory"),
+        ("/vms/101", "VM.Config.CPU"),
+        ("/vms/101", "VM.Config.Disk"),
+        ("/vms/101", "VM.Config.CDROM"),
+        ("/vms/101", "VM.Config.Network"),
+        ("/vms/101", "VM.Config.HWType"),
+        ("/vms/101", "VM.Config.Cloudinit|VM.Config.Network"),
+        ("/", "Sys.Modify"),
+        ("/mapping/cpu/mine", "Mapping.Use"),
+        ("/mapping/pci/gpu", "Mapping.Use"),
+        ("/mapping/usb/key", "Mapping.Use"),
+    ] {
+        assert!(has(path, p), "{path} {p}: {:?}", r.wants);
+    }
+    // Not derived: a superset. No Cloudinit-only, PowerMgmt or Sys.Modify
+    // beyond `startup`'s.
+    assert!(!has("/vms/101", "VM.Config.Cloudinit"));
+    assert!(!has("/vms/101", "VM.PowerMgmt"));
+
+    // The smallest guest costs the smallest set.
+    let tiny = required(GuestKind::Qemu, 101, &obj(json!({"memory": "512"})), &[]);
+    assert_eq!(tiny.wants.len(), 1);
+    assert_eq!(tiny.wants[0].privilege, "VM.Config.Memory");
+
+    // Root-only: args and hookscript (named only in `omitted`), a host PCI
+    // or USB device, a real serial port, an unknown key.
+    let cfg = obj(json!({
+        "hostpci0": "0000:01:00.0", "usb1": "1-2", "serial0": "/dev/ttyS0", "affinity": "0",
+    }));
+    let omitted: Vec<String> = ["args", "hookscript", "(unrecognised)"]
+        .map(String::from)
+        .to_vec();
+    let r = required(GuestKind::Qemu, 101, &cfg, &omitted);
+    let keys: Vec<&str> = r.root_only.iter().map(|x| x.key.as_str()).collect();
+    for k in [
+        "hostpci0",
+        "usb1",
+        "serial0",
+        "affinity",
+        "args",
+        "hookscript",
+        "(unrecognised)",
+    ] {
+        assert!(keys.contains(&k), "{k}: {keys:?}");
+    }
+    // A spice USB device is not a host device.
+    let r = required(GuestKind::Qemu, 101, &obj(json!({"usb0": "spice"})), &[]);
+    assert!(r.root_only.is_empty());
+}
+
+#[test]
+fn container_privileges_and_root_only_keys() {
+    use crate::perms::required;
+    let cfg = obj(json!({
+        "unprivileged": "1", "arch": "amd64", "hostname": "h", "memory": 512, "swap": 0,
+        "cores": 1, "rootfs": "local:102/vm-102-disk-0.raw,size=8G",
+        "mp0": "local:102/vm-102-disk-1.raw,mp=/d,size=1G",
+        "net0": "name=eth0,bridge=vmbr0", "features": "nesting=1", "onboot": "1",
+    }));
+    let r = required(GuestKind::Lxc, 102, &cfg, &[]);
+    assert!(r.root_only.is_empty(), "{:?}", r.root_only);
+    assert!(!r.wants.iter().any(|w| w.privilege == "Sys.Modify"));
+    for p in [
+        "VM.Config.CPU",
+        "VM.Config.Memory",
+        "VM.Config.Disk",
+        "VM.Config.Network",
+        "VM.Config.Options",
+        "VM.Allocate",
+    ] {
+        assert!(r.wants.iter().any(|w| w.privilege == p), "{p}");
+    }
+    // A privileged one adds Sys.Modify; bind, device, dev, hookscript and
+    // other features are root's alone.
+    let cfg = obj(json!({
+        "arch": "amd64", "rootfs": "local:102/vm-102-disk-0.raw,size=8G",
+        "mp0": "/srv/x,mp=/x,shared=1", "mp1": "/dev/sdb,mp=/y", "dev0": "/dev/fuse",
+        "features": "fuse=1,nesting=1",
+    }));
+    let r = required(GuestKind::Lxc, 102, &cfg, &["hookscript".to_string()]);
+    assert!(r
+        .wants
+        .iter()
+        .any(|w| w.privilege == "Sys.Modify" && w.path == "/"));
+    let keys: Vec<&str> = r.root_only.iter().map(|x| x.key.as_str()).collect();
+    for k in ["mp0", "mp1", "dev0", "features", "hookscript"] {
+        assert!(keys.contains(&k), "{k}: {keys:?}");
+    }
 }

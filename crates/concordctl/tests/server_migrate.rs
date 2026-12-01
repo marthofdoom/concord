@@ -88,9 +88,14 @@ fn world(version: &str, addr: &str, free: u64, guest: bool) -> Arc<MockPve> {
     p.insert("/cluster/nextid".into(), json!(101));
     p.insert(
         "/access/permissions".into(),
-        json!({"/": {"Sys.Incoming": 1}, "/vms/101": {"VM.Migrate": 1, "VM.Allocate": 1},
-               "/storage/local": {"Datastore.AllocateSpace": 1}}),
+        json!({"/": {"Sys.Incoming": 1, "Sys.Audit": 1},
+               "/vms/101": {"VM.Migrate": 1, "VM.Allocate": 1, "VM.Config.CPU": 1,
+                            "VM.Config.Memory": 1, "VM.Config.Disk": 1,
+                            "VM.Config.Network": 1, "VM.Config.Options": 1},
+               "/storage/local": {"Datastore.AllocateSpace": 1},
+               "/sdn/zones/localnetwork/vmbr0": {"SDN.Use": 1}}),
     );
+    p.insert("/cluster/ha/resources".into(), json!([]));
     if guest {
         p.insert("/nodes/node1/qemu/101/config".into(), qemu_cfg());
     }
