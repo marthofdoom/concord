@@ -200,8 +200,10 @@ test("action outcomes carry the API's text", () => {
   assert.equal(L.ociOutcome(202, {}).kind, "ok");
   const p = L.ociOutcome(200, { ok: false, refusals: ["no"], steps: ["s"] });
   assert.deepEqual([p.kind, p.ok, p.refusals], ["plan", false, ["no"]]);
+  // The server always codes its 409s; an uncoded one is just a failure with its text.
   assert.equal(L.ociOutcome(409, { error: "busy now" }).error, "busy now");
-  assert.equal(L.ociOutcome(409, null).kind, "busy");
+  assert.equal(L.ociOutcome(409, null).kind, "failed");
+  assert.equal(L.ociOutcome(409, { code: "busy", job: "j9", error: "x" }).kind, "busy");
   assert.equal(L.ociOutcome(403, { error: "read-only: this needs an admin" }).kind, "denied");
   assert.equal(L.ociOutcome(500, { error: "boom" }).error, "boom");
   assert.match(L.ociOutcome(0, null).error, /no answer/);

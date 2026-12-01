@@ -1,0 +1,18 @@
+{
+  "body": {
+    "error": "PVE: mock: no response registered for GET /nodes/node1/lxc/120/pending",
+    "host": "h1",
+    "id": "2d3a0452b477780a758f0aa5",
+    "kind": "update",
+    "progress": [
+      {
+        "at": 1796097539,
+        "msg": "checking everything before the first change"
+      }
+    ],
+    "result": null,
+    "state": "failed",
+    "vmid": 120
+  },
+  "status": 200
+}

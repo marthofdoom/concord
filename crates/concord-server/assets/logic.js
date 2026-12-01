@@ -237,8 +237,11 @@ export function shortDigest(d) {
 export function digestBadge(g) {
   if (g.update_available) return { cls: "warn", glyph: "▲", text: "update available" };
   if (!g.platform_digest) return { cls: "muted", glyph: "○", text: "unknown" };
+  // `latest` is null until a check of the followed reference has run (and
+  // again after an update to another reference), and may carry no digest.
   if (!g.latest) return { cls: "muted", glyph: "○", text: "not checked" };
   if (g.latest.error) return { cls: "bad", glyph: "✕", text: "check failed" };
+  if (!g.latest.platform_digest) return { cls: "muted", glyph: "○", text: "not checked" };
   return { cls: "ok", glyph: "●", text: "current" };
 }
 
@@ -306,30 +309,108 @@ export function ociActions(g, ctx) {
 }
 
 const CONFIRMS = {
-  update: (g) => `Update ${g.name || g.vmid}? The guest will restart, and a protected backup is taken first.`,
+  update: (g, body) => `Update ${g.name || g.vmid}${body && body.to ? " to " + body.to : ""}? The guest will restart, and ` +
+    (body && body.reuse_backup_hours ? `no new backup is taken: a backup of the guest up to ${body.reuse_backup_hours} h old is relied on.` : "a protected backup is taken first."),
   commit: () => "Commit the update? This frees the old root and the bind snapshot, so rollback is no longer possible.",
   rollback: (g) => `Roll ${g.name || g.vmid} back to its state before the update? The update is undone and the guest restarts.`,
   recover: (g) => `Recover ${g.name || g.vmid}? This tries to restore the guest after an interrupted update.`,
   "discard-parked": (g) => `Permanently discard the parked volumes (${(g.parked || []).join(", ")})? They cannot be brought back.`,
 };
 // Text for the confirm dialog, or null for actions that need none.
-export function confirmText(action, g) {
-  return CONFIRMS[action] ? CONFIRMS[action](g) : null;
+export function confirmText(action, g, body) {
+  return CONFIRMS[action] ? CONFIRMS[action](g, body) : null;
 }
 
-// What a POST to an OCI action means: 'job' (202), 'plan' (200), 'ok' (other
-// 2xx), 'busy' (409), 'denied' (403) or 'failed', always with the API's text.
+// The server's 409/503 `code`s, each in words an operator can act on. Codes
+// whose server text carries the specifics (which rule, which host) append it.
+const OCI_CODES = {
+  not_adopted: ["This guest is not adopted yet. Adopt it with an image reference first.", false],
+  no_update: ["No update of this guest is in progress or waiting for commit, so there is nothing to commit, roll back or recover.", false],
+  update_in_progress: ["An update of this guest is already in progress or waiting for commit. Commit it, roll it back or recover it first.", false],
+  updates_disabled: ["Updates are not enabled on this host.", true],
+  refused: ["Concord refused this", true],
+  config_hidden: ["Proxmox does not show Concord this guest's configuration, so its bind mounts cannot be classified.", false],
+  starting: ["The controller is still starting: its first inventory cycle has not finished. Try again in a few seconds.", false],
+  host_unknown: ["The host has not answered the inventory yet, so the guest's node is not known. Try again shortly.", false],
+};
+
+function codedText(code, err) {
+  const c = OCI_CODES[code];
+  if (!c) return null;
+  return c[1] && err ? c[0].replace(/[.:]$/, "") + ": " + err : c[0];
+}
+
+// What a POST to an OCI route means. Kinds: 'job' (202), 'plan', 'adopted',
+// 'guest' (binds answers with the Guest), 'imported', 'ok' (other 2xx),
+// 'busy' (409 busy; `job` is the running job's id when it is a job),
+// 'denied' (403) or 'failed' (with `code` when the server gave one). The
+// text is always fit to show.
 export function ociOutcome(status, body) {
-  const b = body || {};
+  const b = body && typeof body === "object" ? body : {};
   const err = typeof b.error === "string" && b.error ? b.error : null;
+  const code = typeof b.code === "string" ? b.code : null;
   if (status === 202 && b.job !== undefined && b.job !== null) return { kind: "job", job: String(b.job) };
   if (status === 200 && Array.isArray(b.steps) && typeof b.ok === "boolean") {
     return { kind: "plan", ok: b.ok, refusals: (b.refusals || []).map(String), steps: b.steps.map(String) };
   }
+  if (status === 200 && Array.isArray(b.imported)) return { kind: "imported", rows: b.imported };
+  if (status === 200 && typeof b.recorded === "boolean" && typeof b.reference === "string") {
+    return { kind: "adopted", recorded: b.recorded, reference: b.reference, platform_digest: b.platform_digest || null,
+      warnings: (b.warnings || []).map(String), replaces: b.replaces || null };
+  }
+  if (status === 200 && typeof b.vmid === "number" && typeof b.state === "string") return { kind: "guest", guest: b };
   if (status >= 200 && status < 300) return { kind: "ok" };
-  if (status === 409) return { kind: "busy", error: err || "A job is already running for this guest." };
+  if (status === 409 && code === "busy") {
+    const job = b.job === undefined || b.job === null ? null : String(b.job);
+    return { kind: "busy", code, job, error: job
+      ? `Another job is already running for this guest (job ${job}); its progress is shown below.`
+      : "Another change to this guest is being made right now. Try again in a moment." };
+  }
   if (status === 403) return { kind: "denied", error: err || "Read-only users cannot change anything." };
-  return { kind: "failed", error: err || (status ? "HTTP " + status : "no answer from the controller") };
+  const text = codedText(code, err);
+  if (text) return { kind: "failed", code, error: text };
+  return { kind: "failed", code, error: err || (status ? "HTTP " + status : "no answer from the controller") };
+}
+
+// Optional body for plan and update: {to, reuse_backup_hours,
+// accept_image_defaults}. Returns {body} (null when nothing is set, so no
+// body is sent) or {error}.
+export function planOptions({ to, hours, accept }) {
+  const body = {};
+  const t = String(to || "").trim();
+  if (t) { if (/\s/.test(t)) return { error: "The image to follow must not contain spaces." }; body.to = t; }
+  const h = String(hours === undefined || hours === null ? "" : hours).trim();
+  if (h) {
+    if (!/^[0-9]+$/.test(h) || Number(h) < 1) return { error: "Reuse a backup of at most this many hours old: a whole number of hours, 1 or more." };
+    body.reuse_backup_hours = Number(h);
+  }
+  if (accept) body.accept_image_defaults = true;
+  return { body: Object.keys(body).length ? body : null };
+}
+
+// The engine refuses, and says it can be overridden, when it cannot fetch
+// the old image's config; only then is accept_image_defaults offered.
+export function wantsImageDefaults(refusals) {
+  return (refusals || []).some((r) => /image'?s? defaults/i.test(String(r)));
+}
+
+// A concordctl record file ({version: 1, guests: {"node/vmid": ...}}) as
+// text, for POST /api/v1/oci/import. {body} or {error}.
+export function importBody(text) {
+  let v;
+  try { v = JSON.parse(String(text)); } catch { return { error: "That is not JSON." }; }
+  if (!v || typeof v !== "object" || v.version !== 1 || !v.guests || typeof v.guests !== "object" || Array.isArray(v.guests)) {
+    return { error: "That is not a Concord image record file (it needs \"version\": 1 and \"guests\")." };
+  }
+  return { body: v };
+}
+
+// Import rows: result is added | same | kept | skipped.
+export function importSummary(rows) {
+  const n = {};
+  for (const r of rows || []) n[r.result] = (n[r.result] || 0) + 1;
+  const parts = ["added", "same", "kept", "skipped"].filter((k) => n[k]).map((k) => `${n[k]} ${k}`);
+  return parts.length ? parts.join(", ") : "nothing in the file";
 }
 
 // 'running' keeps polling; anything else stops. An unknown state is not

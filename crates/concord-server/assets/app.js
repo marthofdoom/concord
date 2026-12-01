@@ -4,7 +4,7 @@ import {
   attention, buildQuery, countBy, distinct, epochs, estateOutcome, filterGuests, fmtAgo, fmtBytes, fmtDuration,
   freshness, guestBadge, guestResult, signOutOutcome, guestHref, guestRows, hostBadge, loginOutcome, parseHash, pct, sortGuests, tfaAnswer,
   JOB_POLL_MS, adoptBody, bindsBody, confirmText, digestBadge, jobOutcome, lastUpdateText, ociActions, ociHref, ociOutcome, ociRows,
-  ociStateBadge, planKey, shortDigest, unclassifiedBinds,
+  ociStateBadge, planKey, shortDigest, unclassifiedBinds, planOptions, wantsImageDefaults, importBody, importSummary,
 } from "/ui/logic.js";
 
 const REFRESH_MS = 5000;
@@ -23,7 +23,8 @@ const S = {
   oci: null,           // last good /api/v1/oci answer, {data, error}
   ociGuest: null,      // {key, data, error} for the mounted updates detail
   job: null,           // {key, id, action, state, progress, error} latest job for a guest
-  plan: null,          // {key, ok, refusals, steps}: the last plan, valid for planKey only
+  plan: null,          // {key, ok, refusals, steps, opts}: the last plan, valid for planKey only; opts is the body it was made with
+  adopt: null,         // {key, ...adopt answer}: what the last adopt recorded, shown on that guest's page
 };
 const sessions = epochs();
 const now = () => Math.floor(Date.now() / 1000);
@@ -77,7 +78,7 @@ function signedOut() {
   // The next login may be another user or a restarted controller: the old
   // picture must not be repainted as if it were current.
   S.estate = null; S.guest = null; S.fetchedAt = null;
-  S.oci = null; S.ociGuest = null; S.job = null; S.plan = null;
+  S.oci = null; S.ociGuest = null; S.job = null; S.plan = null; S.adopt = null;
   S.waiting = false; S.fetchOk = true; S.error = null;
   renderShell();
 }
@@ -138,7 +139,7 @@ async function refreshOci(current) {
     try {
       const r = await api(url);
       const body = await json(r);
-      return r.ok && body ? { data: body, error: null } : { data: null, error: (body && body.error) || "HTTP " + r.status };
+      return r.ok && body ? { data: body, error: null } : { data: null, error: ociOutcome(r.status, body).error };
     } catch (e) {
       if (e instanceof Unauthorized) throw e;
       return { data: null, error: "no answer from the controller" };
@@ -535,9 +536,46 @@ function ociBanner(o) {
   return o && o.error ? h("p", { class: "banner bad", role: "alert" }, h("strong", { text: "✕ Updates unavailable. " }), o.error) : null;
 }
 
+// Brings a concordctl record file into the server's store (admin only). Kept
+// outside the repainted list so the chosen file and the result stay.
+function importPanel() {
+  if (!isAdmin()) return null;
+  const file = h("input", { id: "imf", type: "file", accept: ".json,application/json", "aria-label": "concordctl image record file" });
+  const out = h("div", { role: "status", "aria-live": "polite" });
+  const go = h("button", { type: "button", text: "Import", onclick: async () => {
+    const f = file.files && file.files[0];
+    if (!f) { replace(out, h("p", { class: "err", text: "Choose a record file first." })); return; }
+    if (f.size > 2 * 1024 * 1024) { replace(out, h("p", { class: "err", text: "That file is too large to be a record file." })); return; }
+    const b = importBody(await f.text());
+    if (b.error) { replace(out, h("p", { class: "err", role: "alert", text: b.error })); return; }
+    go.disabled = true;
+    try {
+      const r = await api("/api/v1/oci/import", { method: "POST", body: JSON.stringify(b.body), timeout: 20000 });
+      const o = ociOutcome(r.status, await json(r));
+      if (o.kind !== "imported") { replace(out, h("p", { class: "err", role: "alert", text: o.error || "The import was not accepted." })); }
+      else {
+        replace(out, h("p", {}, "Imported: " + importSummary(o.rows) + ". Existing records are never replaced."),
+          h("div", { class: "tablewrap" }, h("table", { class: "dense" },
+            h("thead", {}, h("tr", {}, ["Node", "VMID", "Host", "Result", "Detail"].map((x) => h("th", { scope: "col", text: x })))),
+            h("tbody", {}, o.rows.map((x) => h("tr", {}, h("td", { text: x.node }), h("td", { text: String(x.vmid) }), h("td", { text: x.host || "" }),
+              h("td", {}, badge(x.result === "added" || x.result === "same" ? { cls: "ok", glyph: "●", text: x.result } : { cls: "warn", glyph: "▲", text: String(x.result) })),
+              h("td", { class: "why", text: x.detail || "" })))))));
+        refresh();
+      }
+    } catch (e) {
+      if (e instanceof Unauthorized) return;
+      replace(out, h("p", { class: "err", role: "alert", text: "No answer from the controller; the import may or may not have happened. Check the list before retrying." }));
+    }
+    go.disabled = false;
+  } });
+  return h("section", { class: "card" }, h("h2", { text: "Import records" }),
+    h("p", { class: "muted small", text: "Bring in the image records of a concordctl update record file. A guest that already has a record keeps it." }),
+    h("div", { class: "filters" }, h("label", { for: "imf", text: "Record file " }), file, go), out);
+}
+
 function ociView() {
   const box = h("div");
-  return { title: "Updates", el: h("div", {}, h("h1", { text: "Updates" }), box), update() {
+  return { title: "Updates", el: h("div", {}, h("h1", { text: "Updates" }), box, importPanel()), update() {
     const o = S.oci;
     if (!o) { replace(box, h("p", { class: "empty", text: "Loading updates…" })); return; }
     if (!o.data) { replace(box, ociBanner(o)); return; }
@@ -585,6 +623,7 @@ function trackJob(key, id, action) {
       else {
         job.state = o.kind === "done" ? "done" : "failed";
         job.error = o.error || null;
+        job.result = o.result || null;
         S.plan = null;
         refresh();
       }
@@ -605,7 +644,17 @@ function jobBox(job) {
   return h("section", { class: "card", "aria-live": "polite" }, h("h2", { text: "Job: " + job.action }),
     h("p", {}, badge(b), h("span", { class: "muted small", text: "job " + job.id }), job.state === "running" && job.note ? h("span", { class: "warn small", text: " " + job.note }) : null),
     job.error ? h("p", { class: "err", role: "alert", text: job.error }) : null,
+    job.result ? h("pre", { class: "mono small", text: job.result }) : null,
     job.progress.length ? h("ul", { class: "progress" }, job.progress.map((p) => h("li", {}, h("span", { class: "muted small", text: when(p.at) + " " }), p.msg))) : h("p", { class: "muted small", text: "No progress reported yet." }));
+}
+
+// What an adopt recorded, what it replaced, and what the engine warns about.
+function adoptNote(a) {
+  if (!a) return null;
+  return h("section", { class: "card", "aria-live": "polite" }, h("h2", { text: "Adopted" }),
+    h("p", {}, a.recorded ? "Recorded " : "Already recorded as ", h("span", { class: "mono", text: a.reference }), " at ", shortD(a.platform_digest), "."),
+    a.replaces ? h("p", {}, "This replaces the earlier record at ", shortD(a.replaces), ".") : null,
+    (a.warnings || []).length ? h("div", {}, h("h3", { text: "Warnings" }), h("ul", {}, a.warnings.map((w) => h("li", { class: "warn", text: w })))) : null);
 }
 
 function ociGuestView(host, vmid) {
@@ -616,19 +665,35 @@ function ociGuestView(host, vmid) {
   const dig = h("input", { id: "ad", name: "digest", placeholder: "sha256:… (optional)", autocomplete: "off", "aria-label": "Digest (optional)" });
   let sig = "";
   const err = h("p", { class: "err", role: "alert" });
+  // Advanced options for plan (and, through the plan that passed, update). Kept
+  // outside the repainted markup so what is typed survives it.
+  const advTo = h("input", { id: "ato", name: "to", placeholder: "follow another reference, e.g. docker.io/library/nginx:1.28", autocomplete: "off", "aria-label": "Follow this image reference instead" });
+  const advHours = h("input", { id: "ahr", name: "reuse_backup_hours", type: "number", min: "1", step: "1", placeholder: "hours, blank = take a new backup", autocomplete: "off", "aria-label": "Reuse a backup at most this many hours old" });
+  const advAccept = h("input", { id: "aac", name: "accept_image_defaults", type: "checkbox" });
+  const advAcceptLabel = h("label", { hidden: true }, advAccept, " Take the new image's entrypoint and environment as they are (the old image's config could not be fetched)");
 
   // Run one action: confirm if it needs one, post, then follow the job it starts.
   async function run(action, g, body) {
     err.textContent = "";
-    const ask = confirmText(action, g);
+    const ask = confirmText(action, g, body);
     if (ask && !window.confirm(ask)) return;
     try {
-      const r = await api(`/api/v1/oci/${encodeURIComponent(host)}/${encodeURIComponent(vmid)}/${action}`, { method: "POST", body: body ? JSON.stringify(body) : undefined, timeout: 20000 });
+      // A dry run reads the registry and the host agent; the server allows it up to 290 s.
+      const r = await api(`/api/v1/oci/${encodeURIComponent(host)}/${encodeURIComponent(vmid)}/${action}`, { method: "POST", body: body ? JSON.stringify(body) : undefined, timeout: action === "plan" ? 300000 : 20000 });
       const o = ociOutcome(r.status, await json(r));
       if (o.kind === "job") { trackJob(key, o.job, action); }
-      else if (o.kind === "plan") { S.plan = { key: planKey(g), ok: o.ok, refusals: o.refusals, steps: o.steps }; }
+      else if (o.kind === "plan") { S.plan = { key: planKey(g), ok: o.ok, refusals: o.refusals, steps: o.steps, opts: body || null }; }
+      else if (o.kind === "adopted") { S.plan = null; S.adopt = { key, ...o }; }
+      else if (o.kind === "guest") {
+        // binds answers with the Guest: show it now instead of waiting for the next poll.
+        S.plan = null;
+        if (S.ociGuest && S.ociGuest.key === key && S.ociGuest.data) S.ociGuest = { ...S.ociGuest, data: { ...o.guest, history: S.ociGuest.data.history } };
+      }
       else if (o.kind === "ok") { S.plan = null; }
-      else err.textContent = o.error;
+      else {
+        err.textContent = o.error;
+        if (o.kind === "busy" && o.job && (!S.job || S.job.key !== key || S.job.id !== o.job)) trackJob(key, o.job, "job");
+      }
     } catch (e) {
       if (e instanceof Unauthorized) return;
       err.textContent = "No answer from the controller; the action may or may not have started. Check the state before retrying.";
@@ -675,22 +740,34 @@ function ociGuestView(host, vmid) {
         h("button", { type: "submit", text: "Adopt", disabled: !acts.adopt.enabled, title: acts.adopt.why })) : null,
       h("div", { class: "filters" },
         btn("check", "Check now", () => run("check", g), true),
-        btn("plan", "Plan update", () => run("plan", g), true),
-        btn("update", "Update…", () => run("update", g)),
+        btn("plan", "Plan update", () => {
+          const o = planOptions({ to: advTo.value, hours: advHours.value, accept: advAccept.checked });
+          if (o.error) { err.textContent = o.error; return; }
+          run("plan", g, o.body);
+        }, true),
+        btn("update", "Update…", () => run("update", g, S.plan && S.plan.opts)),
         btn("commit", "Commit…", () => run("commit", g)),
         btn("rollback", "Roll back…", () => run("rollback", g), true),
         btn("recover", "Recover…", () => run("recover", g), true),
         btn("discard-parked", "Discard parked…", () => run("discard-parked", g), true)),
+      h("details", {}, h("summary", { text: "Advanced options for the plan" }),
+        h("p", { class: "muted small", text: "The update uses the options of the plan that passed. Changing one means planning again." }),
+        h("label", { for: "ato", text: "Follow this reference instead " }), advTo,
+        h("label", { for: "ahr", text: "Reuse a backup at most this many hours old " }), advHours,
+        advAcceptLabel),
       isAdmin() ? null : h("p", { class: "muted small", text: "You are signed in read-only: the actions are disabled." }),
       err);
   }
 
   function plan(g) {
     const p = S.plan && S.plan.key === planKey(g) ? S.plan : null;
+    // Offered only once a plan says the image's defaults are what stands in the way.
+    advAcceptLabel.hidden = !(advAccept.checked || (p && wantsImageDefaults(p.refusals)));
     if (!p) return h("p", { class: "muted small", text: "No current plan. Update stays disabled until a plan passes." });
     return h("div", {},
       h("p", {}, badge(p.ok ? { cls: "ok", glyph: "●", text: "plan passes" } : { cls: "bad", glyph: "✕", text: "plan refused" })),
-      p.refusals.length ? h("div", {}, h("h3", { text: "Refusals" }), h("ul", {}, p.refusals.map((x) => h("li", { class: "err", text: x })))) : null,
+      p.refusals.length ? h("div", {}, h("h3", { text: "Refusals" }), h("ul", {}, p.refusals.map((x) => h("li", { class: "err", text: x }))),
+        wantsImageDefaults(p.refusals) ? h("p", { class: "muted small", text: "To go on anyway, tick \"Take the new image's entrypoint and environment as they are\" under Advanced options, then plan again." }) : null) : null,
       p.steps.length ? h("div", {}, h("h3", { text: "Steps" }), h("ol", {}, p.steps.map((x) => h("li", { text: x })))) : null);
   }
 
@@ -700,7 +777,7 @@ function ociGuestView(host, vmid) {
     if (!d.data) { replace(box, ociBanner({ error: d.error })); return; }
     const g = d.data;
     // Rebuilt only when something shown changes, so typing and open menus survive the 1 s repaint.
-    const next = JSON.stringify([g, S.job && S.job.key === key ? S.job : null, S.plan, isAdmin(), Math.floor(now() / 30), Object.keys(chosen).map((k) => k + chosen[k])]);
+    const next = JSON.stringify([g, S.job && S.job.key === key ? S.job : null, S.plan, S.adopt && S.adopt.key === key ? S.adopt : null, isAdmin(), Math.floor(now() / 30), Object.keys(chosen).map((k) => k + chosen[k])]);
     if (next === sig) return;
     sig = next;
     const t = now();
@@ -708,6 +785,7 @@ function ociGuestView(host, vmid) {
     replace(box,
       h("h1", {}, g.name || "(unnamed)", " ", h("span", { class: "muted", text: "#" + g.vmid })),
       hostInfo && !hostInfo.updates_enabled ? h("p", { class: "banner warn" }, h("strong", { text: "▲ Updates are disabled on " + host + ". " }), hostInfo.reason || "") : null,
+      adoptNote(S.adopt && S.adopt.key === key ? S.adopt : null),
       h("div", { class: "grid" },
         h("section", { class: "card" }, h("h2", { text: "Image" }), kv([
           ["State", badge(ociStateBadge(g.state))], ["Update", badge(digestBadge(g))],

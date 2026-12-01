@@ -1,0 +1,17 @@
+{
+  "body": {
+    "jobs": [
+      {
+        "error": null,
+        "host": "h1",
+        "id": "662a1db03b90cf4c7237bbcf",
+        "kind": "check",
+        "progress": [],
+        "result": null,
+        "state": "running",
+        "vmid": 120
+      }
+    ]
+  },
+  "status": 200
+}

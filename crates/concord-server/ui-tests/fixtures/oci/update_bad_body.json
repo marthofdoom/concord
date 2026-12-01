@@ -1,0 +1,6 @@
+{
+  "body": {
+    "error": "the request body is not what this endpoint takes (line 1, column 8)"
+  },
+  "status": 400
+}

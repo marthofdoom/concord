@@ -1,0 +1,6 @@
+{
+  "body": {
+    "error": "not a Concord image record file (version 1)"
+  },
+  "status": 400
+}

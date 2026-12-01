@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "no_update",
+    "error": "no update of this guest is in progress or awaiting commit"
+  },
+  "status": 409
+}

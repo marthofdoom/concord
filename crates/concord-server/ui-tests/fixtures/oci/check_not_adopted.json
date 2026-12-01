@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "not_adopted",
+    "error": "the guest is not adopted; adopt it first"
+  },
+  "status": 409
+}
