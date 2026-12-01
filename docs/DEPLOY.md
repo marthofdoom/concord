@@ -974,13 +974,17 @@ Limits to know:
   allow list plus the tags of the guests it can see) and warns only when the
   answer has none; `none` fails; an unreadable answer warns. `cicustom`
   snippets are not carried by the move, and the guest's next start on the
-  target reads each file. The check therefore needs, for each snippet: its
-  storage on the target with `snippets` content, `Datastore.AllocateSpace` or
-  `Datastore.Allocate` for the migration token on it, and the file itself in
-  that storage's snippet listing (`GET /nodes/{node}/storage/{id}/content`,
-  `content=snippets`, read with the inventory token and then the migration
-  token). A file that is missing fails and says to copy it; a listing that
-  cannot be read warns. The guest's `cicustom` value is read with the
+  target reads each file. The check needs, for each snippet, its storage on the
+  target with `snippets` content and `Datastore.AllocateSpace` or
+  `Datastore.Allocate` for the migration token on it. Whether the file itself is
+  there cannot be proven with the documented roles: Proxmox answers a snippet
+  listing (`GET /nodes/{node}/storage/{id}/content`, `content=snippets`) with
+  the snippets removed unless the caller holds `Datastore.Allocate` on the
+  storage, and that privilege also lets a token delete volumes, so the role does
+  not get it. The check reads the listing with the inventory token, passes when
+  every file is listed, and otherwise warns, naming the files, that they could
+  not be checked: make sure they exist on the target, in the same storage under
+  the same names, before the guest's next start. The guest's `cicustom` value is read with the
   inventory token (`VM.Audit` on `/`), because the documented migration role
   has no `VM.Audit` on the guest; the migration token is only the fallback.
 

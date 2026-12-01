@@ -350,8 +350,10 @@ fn binds(layout: &Layout, checks: &mut Vec<Check>) {
 /// (API2/Qemu.pm:280-287, Storage.pm:619-656). Remote migration does not carry
 /// snippets (`foreach_volid` skips `cicustom`), and the guest's next start that
 /// is not a migration start reads each file (`read_cloudinit_snippets_file`
-/// dies when it is absent), so the files must be on the target too: they are
-/// looked up in the target storage's `snippets` listing.
+/// dies when it is absent), so the files must be on the target too. PVE shows
+/// snippets in a listing only to a token with Datastore.Allocate (which the role
+/// does not hold), so the files are confirmed when listed and otherwise warned
+/// about by name, never failed.
 /// The key is outside the inventory's filter, so the raw config is read again,
 /// with the inventory token (it holds VM.Audit on `/`, which the config GET
 /// needs on the guest, API2/Qemu.pm:1815); the migration token, which the
@@ -419,26 +421,22 @@ async fn cicustom(
         if !usable {
             continue;
         }
-        // The inventory token (Datastore.Audit) first, then the migration token
-        // (AllocateSpace, which the listing accepts as well).
-        let mut listing = gather::snippet_listing(to.api.as_ref(), &to.node, sid).await;
-        if let (Err(_), Ok(api)) = (&listing, &to.migrate) {
-            listing = gather::snippet_listing(api.as_ref(), &to.node, sid).await;
-        }
-        match listing {
-            Ok(files) => {
-                for v in volids
-                    .iter()
-                    .filter(|v| v.split_once(':').map(|x| x.0) == Some(sid))
-                {
-                    if !files.iter().any(|f| &f.volid == v) {
-                        problems.push(format!(
-                            "the snippet file {v} is not on the target (the move does not carry it, and the guest's next start there fails without it)"
-                        ));
-                    }
-                }
+        // PVE filters snippets out of a content listing for a token without
+        // Datastore.Allocate on the storage (Content.pm:170-177 passes no type
+        // to check_volume_access, which then dies for snippets, Storage.pm:629,
+        // 645-650), and answers 200 all the same: a file that is listed is there,
+        // a file that is not listed proves nothing. So the listing can only
+        // confirm; whatever it does not show is reported as unchecked.
+        let listed = gather::snippet_listing(to.api.as_ref(), &to.node, sid)
+            .await
+            .unwrap_or_default();
+        for v in volids
+            .iter()
+            .filter(|v| v.split_once(':').map(|x| x.0) == Some(sid))
+        {
+            if !listed.iter().any(|f| &f.volid == v) {
+                unchecked.push(v.clone());
             }
-            Err(e) => unchecked.push(format!("{sid}: {e}")),
         }
     }
     if !problems.is_empty() {
@@ -447,11 +445,11 @@ async fn cicustom(
         Check::warn(
             "cicustom",
             format!(
-                "the snippet files could not be looked up on the target, so whether they are there is unknown (the guest's next start there fails without them): {}",
-                unchecked.join("; ")
+                "the snippet files {} are not carried by the move and could not be checked (Proxmox lists snippets only to a token with Datastore.Allocate, which the migration role does not hold): the guest's next start on the target fails if they are missing",
+                unchecked.join(", ")
             ),
         )
-        .with_fix("copy the snippet files to the same storage on the target, and give the inventory token Datastore.Audit on it")
+        .with_fix("make sure these snippet files exist on the target, in the same storage under the same names, before the guest's next start")
     } else {
         Check::pass(
             "cicustom",

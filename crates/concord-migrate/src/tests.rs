@@ -2037,22 +2037,38 @@ fn snippet_world(snippets_on_target: bool) -> (Paths, Paths, Value) {
             false
         )]),
     );
-    tgt.insert(
-        "/nodes/node1/storage/local/content".into(),
-        json!([{"volid": "local:snippets/u.yaml", "size": 10, "format": "snippet", "content": "snippets"}]),
-    );
+    // The token is the documented one (AllocateSpace, no Allocate): PVE answers
+    // 200 with the snippets filtered out of the listing.
+    set_snippet_listing(&mut tgt, true);
     (src, tgt, cfg)
+}
+
+/// The target's snippet listing as PVE serves it (Content.pm:170-177,
+/// Storage.pm:629, 645-650): the file is listed only to a token holding
+/// Datastore.Allocate on the storage, and everyone else gets a 200 without it.
+/// Re-run after changing the permissions.
+fn set_snippet_listing(tgt: &mut Paths, file_on_disk: bool) {
+    let allocate = tgt["/access/permissions"]["/storage/local"]
+        .get("Datastore.Allocate")
+        .is_some();
+    let listed = if file_on_disk && allocate {
+        json!([{"volid": "local:snippets/u.yaml", "size": 10, "format": "snippet", "content": "snippets"}])
+    } else {
+        json!([])
+    };
+    tgt.insert("/nodes/node1/storage/local/content".into(), listed);
 }
 
 #[tokio::test]
 async fn cicustom_needs_a_snippet_storage_and_allocate_space_on_the_target() {
-    // Present and permitted.
+    // Storage takes snippets and the token may allocate: the file cannot be
+    // confirmed with this token, so the check warns (the move itself is not blocked).
     let (src, tgt, cfg) = snippet_world(true);
     let (a, _) = endpoint("a", &src, true);
     let (b, _) = endpoint("b", &tgt, true);
     let g = guest(GuestKind::Qemu, 101, cfg);
     let r = run(&a, &b, &g, &[]).await;
-    assert_eq!(named(&r.checks, "cicustom").status, Status::Pass, "{r:?}");
+    assert_eq!(named(&r.checks, "cicustom").status, Status::Warn, "{r:?}");
     assert_eq!(named(&r.checks, "token:target").status, Status::Pass);
     // The storage has no snippets content.
     let (src, tgt, _) = snippet_world(false);
@@ -2087,21 +2103,36 @@ async fn cicustom_needs_a_snippet_storage_and_allocate_space_on_the_target() {
                 .contains("Datastore.AllocateSpace or Datastore.Allocate on /storage/local"),
         "{c:?}"
     );
-    // The snippet file is not on the target: a failure that names it and says to copy.
-    let (src, mut tgt, _) = snippet_world(true);
-    tgt.insert("/nodes/node1/storage/local/content".into(), json!([]));
+    // Without Datastore.Allocate the listing is filtered, so the file cannot be
+    // confirmed: a warning that names it, never a failure and never a pass.
+    let (src, tgt, _) = snippet_world(true);
     let (a, _) = endpoint("a", &src, true);
     let (b, _) = endpoint("b", &tgt, true);
     let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
+    let fix = c.fix.as_deref().unwrap_or_default();
     assert!(
-        c.status == Status::Fail && c.reason.contains("local:snippets/u.yaml"),
+        c.status == Status::Warn
+            && c.reason.contains("local:snippets/u.yaml")
+            && c.reason.contains("could not be checked")
+            && fix.contains("before the guest's next start")
+            && !fix.contains("Datastore.Audit"),
         "{c:?}"
     );
-    assert!(
-        c.fix.as_deref().unwrap_or_default().contains("copy"),
-        "{c:?}"
-    );
-    // The listing cannot be read: unknown, a warning, not a pass.
+    // A token that holds Datastore.Allocate sees the file: a pass.
+    let (src, mut tgt, _) = snippet_world(true);
+    tgt.get_mut("/access/permissions").unwrap()["/storage/local"]["Datastore.Allocate"] = json!(1);
+    set_snippet_listing(&mut tgt, true);
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
+    assert_eq!(c.status, Status::Pass, "{c:?}");
+    // The same token with the file really gone: not confirmed, so a warning.
+    tgt.get_mut("/access/permissions").unwrap()["/storage/local"]["Datastore.Allocate"] = json!(1);
+    set_snippet_listing(&mut tgt, false);
+    let (b, _) = endpoint("b", &tgt, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    // The listing cannot be read at all: the same warning.
     let (src, mut tgt, _) = snippet_world(true);
     tgt.remove("/nodes/node1/storage/local/content");
     let (a, _) = endpoint("a", &src, true);
@@ -2138,7 +2169,7 @@ async fn cicustom_reads_the_config_with_the_inventory_token_not_the_migration_to
     a.migrate = Ok(mock(&migrate_only));
     let (b, _) = endpoint("b", &tgt, true);
     let r = run(&a, &b, &g, &[]).await;
-    assert_eq!(named(&r.checks, "cicustom").status, Status::Pass, "{r:?}");
+    assert_eq!(named(&r.checks, "cicustom").status, Status::Warn, "{r:?}");
     // The other way round (the inventory token cannot, the migration token can):
     // the fallback reads it.
     let (mut src, tgt, cfg) = snippet_world(true);
@@ -2151,7 +2182,7 @@ async fn cicustom_reads_the_config_with_the_inventory_token_not_the_migration_to
     let mut g = guest(GuestKind::Qemu, 101, cfg);
     g.config_omitted = vec!["cicustom".into()];
     let r = run(&a, &b, &g, &[]).await;
-    assert_eq!(named(&r.checks, "cicustom").status, Status::Pass, "{r:?}");
+    assert_eq!(named(&r.checks, "cicustom").status, Status::Warn, "{r:?}");
 }
 
 #[test]
