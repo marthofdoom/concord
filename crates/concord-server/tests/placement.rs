@@ -70,7 +70,8 @@ async fn app(cycles: usize) -> App {
         "n1",
         json!([{"vmid": 100, "status": "running"}, {"vmid": 101, "status": "running"}]),
         json!([{"vmid": 102, "status": "running"}, {"vmid": 104, "status": "running"},
-               {"vmid": 105, "status": "running"}, {"vmid": 106, "status": "running"}]),
+               {"vmid": 105, "status": "running"}, {"vmid": 106, "status": "running"},
+               {"vmid": 107, "status": "running"}]),
         &[
             (
                 "qemu",
@@ -107,7 +108,19 @@ async fn app(cycles: usize) -> App {
     )
     // 106's config cannot be read and was never read before.
     .on_err(Method::Get, "/nodes/n1/lxc/106/config", PveError::Timeout)
-    .on(Method::Get, "/nodes/n1/lxc/106/status/current", running());
+    .on(Method::Get, "/nodes/n1/lxc/106/status/current", running())
+    // 107 sets `env`: pve-container 6.1.14 refuses its whole config to a
+    // read-only token (poller.rs, `is_env_config_403`).
+    .on_err(
+        Method::Get,
+        "/nodes/n1/lxc/107/config",
+        PveError::Http {
+            status: 403,
+            message: "Permission check failed (/vms/107, VM.Config.Options)".into(),
+            errors: None,
+        },
+    )
+    .on(Method::Get, "/nodes/n1/lxc/107/status/current", running());
     // The same VMIDs as on h1: standalone hosts number from the same start.
     let h2 = host(
         "n2",
@@ -506,6 +519,77 @@ async fn guests_pve_hides_things_about_are_unknown_never_free_to_move() {
     let (_, v) = get(&a, P106).await;
     assert_eq!(v["config_known"], false);
     assert_eq!(v["profile"]["reasons"][0]["key"], "config");
+}
+
+#[tokio::test]
+async fn a_config_pve_refuses_to_the_token_is_named_as_such() {
+    let a = app(1).await;
+    let (s, v) = get(&a, "/api/v1/guests/h1/107/placement").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["config_known"], false);
+    assert_eq!(v["config_restricted"], true);
+    assert_eq!(v["profile"]["kind"], "unknown");
+    let why = v["profile"]["reasons"][0]["reason"].as_str().unwrap();
+    assert!(
+        why.contains("refuses") && why.contains("environment variables"),
+        "{why}"
+    );
+    // A config that was merely not read is not blamed on PVE.
+    let (_, v) = get(&a, P106).await;
+    assert_eq!(v["config_restricted"], false);
+    let why = v["profile"]["reasons"][0]["reason"].as_str().unwrap();
+    assert!(why.contains("Concord has no configuration"), "{why}");
+}
+
+/// The answers the console's tests read (`ui-tests/fixtures/placement/`) are
+/// the router's own, kept in step here: `CONCORD_WRITE_FIXTURES=1 cargo test
+/// -p concord-server --test placement ui_fixtures` rewrites them.
+#[tokio::test]
+async fn ui_fixtures_are_what_the_server_answers() {
+    let a = app(1).await;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui-tests/fixtures/placement");
+    // Rules of every kind, so the table, the verdicts and the recovery line all have something to show.
+    let (s, _) = put(
+        &a,
+        P101,
+        json!({"rules": [
+            {"kind": "prefer", "hosts": ["h2", "h1"], "reason": "fast disks"},
+            {"kind": "anti", "group": "web", "reason": "spread"}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = put(
+        &a,
+        "/api/v1/guests/h2/103/placement",
+        json!({"rules": [{"kind": "hard", "hosts": ["h2"], "reason": "licence"}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    for (name, uri) in [
+        ("floating", P101),
+        ("tied", P100),
+        ("pinned", "/api/v1/guests/h2/103/placement"),
+        ("unknown_keys", P105),
+        ("unreadable", P106),
+        ("restricted", "/api/v1/guests/h1/107/placement"),
+    ] {
+        let (s, mut v) = get(&a, uri).await;
+        assert_eq!(s, StatusCode::OK, "{uri}");
+        // The clock and the user are not what is being kept.
+        if let Some(rules) = v["rules"].as_array_mut() {
+            for r in rules {
+                r["created_at"] = json!(0);
+            }
+        }
+        let want = serde_json::to_string_pretty(&v).expect("json") + "\n";
+        let file = dir.join(format!("{name}.json"));
+        if std::env::var_os("CONCORD_WRITE_FIXTURES").is_some() {
+            std::fs::create_dir_all(&dir).expect("dir");
+            std::fs::write(&file, &want).expect("write");
+        }
+        let have = std::fs::read_to_string(&file).unwrap_or_default();
+        assert_eq!(have, want, "{name}: rerun with CONCORD_WRITE_FIXTURES=1");
+    }
 }
 
 #[tokio::test]

@@ -151,7 +151,8 @@ function fakeDeps(role, answers) {
     return { status: a[0], body: a[1] };
   };
   const json = async (r) => r.body;
-  return { calls, deps: { h, replace, api, json, host: "h1", vmid: "100", user: () => ({ user: "u", role }), hosts: () => ["h1", "h2"] } };
+  let ms = 1e6;
+  return { calls, tick: () => { ms += 10000; }, deps: { nowMs: () => ms, h, replace, api, json, host: "h1", vmid: "100", user: () => ({ user: "u", role }), hosts: () => ["h1", "h2"] } };
 }
 const walk = (n, f) => { f(n); for (const k of n.kids || []) if (typeof k === "object") walk(k, f); };
 const texts = (n) => {
@@ -217,10 +218,11 @@ test("a refused save is shown and the old picture stays", async () => {
 
 test("a failed load says so and shows no stale picture", async () => {
   globalThis.document = { activeElement: null };
-  const { deps } = fakeDeps("admin", [[200, view()], [500, { error: "boom" }]]);
+  const { deps, tick } = fakeDeps("admin", [[200, view()], [500, { error: "boom" }]]);
   const panel = P.createPlacementPanel(deps);
   await panel.update();
   assert.match(texts(panel.el), /Floating/);
+  tick();
   await panel.update();
   assert.match(texts(panel.el), /could not be loaded: boom/);
   assert.doesNotMatch(texts(panel.el), /Floating/);

@@ -7,6 +7,8 @@
 
 export const KINDS = ["prefer", "hard", "anti"];
 const MAX_REASON = 500;
+// How long an answer is reused by the once-a-second repaint.
+const RELOAD_MS = 5000;
 const GROUP_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export function placementPath(host, vmid) {
@@ -69,6 +71,14 @@ export function ruleView(r) {
   return { source: r.source === "auto" ? "detected" : "operator", kind: r.kind, what, why, removable: r.source === "user" };
 }
 
+// Why the hardware ties could not be looked for. Older servers say nothing of
+// the cause: `config_restricted` is then absent and the wording stays neutral.
+export function configNote(view) {
+  return view.config_restricted === true
+    ? "Proxmox refuses this container's configuration to Concord's read-only token because the container sets environment variables, so hardware ties in it could not be looked for."
+    : "Concord has no configuration for this guest, so hardware ties in it could not be looked for.";
+}
+
 export function recoveryView(view) {
   const r = view.recovery || {};
   if (r.action === "restart_elsewhere") {
@@ -79,7 +89,7 @@ export function recoveryView(view) {
     return { cls: "warn", text: "Waits for " + (r.host || "its host") + " to return" + ((r.reasons || []).length ? " (" + r.reasons.join(", ") + ")" : "") + "." };
   }
   if (r.action === "decide_from_backup") {
-    return { cls: "warn", text: "Check the backup's configuration before restoring it" + ((r.reasons || []).length ? " (" + r.reasons.join(", ") + ")" : "") + ": what ties it to " + (r.host || "its host") + " is not known." };
+    return { cls: "warn", text: "Check the backup's configuration before restoring it" + ((r.reasons || []).length ? " (not seen: " + r.reasons.map((k) => (k === "config" ? "its configuration" : k)).join(", ") + ")" : "") + ": what ties it to " + (r.host || "its host") + " is not known." };
   }
   if (r.action === "blocked") {
     return { cls: "warn", text: "Held by its pin" + (r.reason ? " (" + r.reason + ")" : "") + ": it is not restored elsewhere unless the pin allows it." };
@@ -133,11 +143,13 @@ export function draftToRule(d, known) {
 
 // ---- the panel ----
 
-// deps: h, replace, badge-like helpers from app.js, `api(path, opts)` (a
+// deps: h, replace, badge-like helpers from app.js, optional `nowMs()` (a
+// clock for the reload throttle), `api(path, opts)` (a
 // fetch that signs the page out on 401), `json(response)`, `user()` (the
 // signed-in {user, role}), `hosts()` (host names in the inventory), host, vmid.
 export function createPlacementPanel(deps) {
   const { h, replace, api, json, host, vmid } = deps;
+  const clock = deps.nowMs || (() => Date.now());
   const box = h("div");
   const state = { view: null, error: null, busy: false, loading: false, notice: null, draft: { kind: "prefer", hostsText: "", host: "", group: "", reason: "", recoveryOverride: false } };
 
@@ -159,7 +171,7 @@ export function createPlacementPanel(deps) {
     try {
       const r = await api(placementPath(host, vmid), { method: "PUT", body: JSON.stringify({ version: state.view.rules_version, rules }) });
       const o = saveResult(r.status, await json(r));
-      if (o.data) { state.view = o.data; state.error = null; state.notice = { cls: "ok", text: "Saved." }; done && done(); }
+      if (o.data) { state.view = o.data; state.error = null; state.loadedAt = clock(); state.notice = { cls: "ok", text: "Saved." }; done && done(); }
       else {
         state.notice = { cls: "bad", text: "Not saved: " + o.error + "." };
         // The rules shown are out of date: show the current ones.
@@ -190,7 +202,7 @@ export function createPlacementPanel(deps) {
       h("h2", { text: "Placement" }),
       h("p", {}, h("span", { class: "badge " + p.cls }, h("span", { "aria-hidden": "true", text: p.glyph }), " " + p.text), " " + p.note),
       p.reasons.length ? h("ul", { class: "tally" }, p.reasons.map((r) => h("li", {}, h("span", { class: "mono", text: r.key }), h("span", { class: "muted", text: r.reason })))) : null,
-      !v.config_known ? h("p", { class: "banner warn", text: "Proxmox withholds this guest's configuration, so hardware ties in it could not be looked for." }) : null,
+      !v.config_known ? h("p", { class: "banner warn", text: configNote(v) }) : null,
       h("p", { class: rec.cls, text: "If its host is lost: " + rec.text }),
       h("h3", { text: "Rules" }),
       rows.length ? h("div", { class: "tablewrap" }, h("table", { class: "dense" },
@@ -240,13 +252,15 @@ export function createPlacementPanel(deps) {
 
   return {
     el: h("section", { class: "card", "aria-label": "Placement" }, box),
-    // Called on every page refresh; it does not repaint while a form has focus.
+    // Called on every page repaint (each second); the rules are fetched at most
+    // every RELOAD_MS. A repaint never takes the form from under the cursor:
+    // patching leaves a control that has focus, or text that is selected, as it is.
     async update() {
       if (state.busy || state.loading) return;
-      const typing = box.contains(document.activeElement) && document.activeElement && ["INPUT", "SELECT"].includes(document.activeElement.tagName);
-      if (typing && state.view) return;
+      if (state.loadedAt && clock() - state.loadedAt < RELOAD_MS) { paint(); return; }
       state.loading = true;
       try { await load(); } finally { state.loading = false; }
+      state.loadedAt = clock();
       paint();
     },
   };
@@ -290,8 +304,9 @@ export function discardConfirmText(o) {
 // there is something to show.
 export function createOrphanPanel(deps) {
   const { h, replace, api, json } = deps;
+  const clock = deps.nowMs || (() => Date.now());
   const box = h("div");
-  const state = { rows: null, error: null, busy: false, notice: null };
+  const state = { rows: null, error: null, busy: false, loading: false, notice: null };
 
   async function load() {
     try {
@@ -310,6 +325,7 @@ export function createOrphanPanel(deps) {
       const r = await api(orphanPath(o), { method: "DELETE" });
       state.notice = r.status >= 200 && r.status < 300 ? { cls: "ok", text: "Discarded." } : { cls: "bad", text: "Not discarded: HTTP " + r.status + "." };
       await load();
+      state.loadedAt = clock();
     } catch (e) {
       state.notice = { cls: "bad", text: "Not discarded: no answer from the controller." };
     }
@@ -337,9 +353,13 @@ export function createOrphanPanel(deps) {
 
   return {
     el: h("section", { class: "card", "aria-label": "Orphaned placement rules" }, box),
+    // Called on every page repaint (each second); fetched at most every RELOAD_MS.
     async update() {
-      if (state.busy) return;
-      await load();
+      if (state.busy || state.loading) return;
+      if (state.loadedAt && clock() - state.loadedAt < RELOAD_MS) { paint(); return; }
+      state.loading = true;
+      try { await load(); } finally { state.loading = false; }
+      state.loadedAt = clock();
       paint();
     },
   };

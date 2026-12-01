@@ -1,0 +1,49 @@
+{
+  "config_known": true,
+  "config_restricted": false,
+  "host": "h1",
+  "kind": "qemu",
+  "profile": {
+    "kind": "hardware_tied",
+    "reasons": [
+      {
+        "key": "hostpci0",
+        "reason": "passes a host PCI device through"
+      }
+    ]
+  },
+  "recovery": {
+    "action": "wait_for_host",
+    "host": "h1",
+    "reasons": [
+      "hostpci0"
+    ]
+  },
+  "rules": [
+    {
+      "created_at": 0,
+      "created_by": "",
+      "evidence": "hostpci0",
+      "hosts": [
+        "h1"
+      ],
+      "kind": "hard",
+      "reason": "passes a host PCI device through",
+      "recovery_override": false,
+      "source": "auto"
+    }
+  ],
+  "rules_version": 0,
+  "verdicts": [
+    {
+      "host": "h1",
+      "verdict": "allow"
+    },
+    {
+      "host": "h2",
+      "reason": "tied to h1: passes a host PCI device through",
+      "verdict": "deny"
+    }
+  ],
+  "vmid": 100
+}

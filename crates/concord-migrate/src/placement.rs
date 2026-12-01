@@ -49,6 +49,7 @@ fn facts<'a>(
         omitted,
         ha: g.ha,
         replicated: g.replicated,
+        config_restricted: g.config_restricted,
     }
 }
 

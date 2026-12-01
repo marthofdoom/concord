@@ -8,6 +8,21 @@
   appliance node card and importable pools, a strict `concord-bootctl` output parser, and the typed alerts
   derived from a card. Types and docs only; no server or agent behaviour changes.
 
+### Fixed
+
+- The periodic refresh no longer takes the page from under you. A repaint now
+  updates the nodes that changed in place instead of rebuilding the panel, so an
+  open dropdown, typed text, the caret and focus stay as they were, and a panel
+  with text selected in it waits until the selection is dropped. The placement
+  and orphaned-rule panels also reread the server at most every 5 seconds
+  instead of on every one-second repaint.
+- The placement panel says why a guest's configuration is unknown. PVE
+  (pve-container 6.1.14) refuses the whole configuration of a container that sets
+  environment variables to a read-only token, which makes the guest Unknown; the
+  panel, `concordctl pin show` and the API (`config_restricted`) now say that,
+  instead of "PVE shows no config" for every case. A configuration Concord simply
+  has not read says "Concord has no configuration for this guest".
+
 ## 0.3.0 (2026-12-01)
 
 OCI updates run from the Concord server, through its API and the web console,

@@ -66,6 +66,7 @@ fn facts(g: &Guest) -> GuestFacts<'_> {
         omitted: &g.config_omitted,
         ha: g.ha,
         replicated: g.replicated,
+        config_restricted: g.config_restricted,
     }
 }
 
@@ -213,6 +214,9 @@ struct View {
     /// False when PVE withholds the guest's config, so the config-derived
     /// ties could not be looked for.
     config_known: bool,
+    /// Why it is false: PVE refuses a container's config to a read-only
+    /// token when the container sets `env`.
+    config_restricted: bool,
     rules: Vec<Rule>,
     /// What a `PUT` must quote; 409 if the rules changed since.
     rules_version: u64,
@@ -273,6 +277,7 @@ fn view(store: &Store, snap: &EstateSnapshot, host: &str, g: &Guest) -> Result<V
         kind: g.kind,
         profile: p,
         config_known: g.config.is_some(),
+        config_restricted: g.config_restricted,
         rules,
         rules_version,
         verdicts,

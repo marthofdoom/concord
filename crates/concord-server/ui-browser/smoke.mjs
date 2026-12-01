@@ -22,12 +22,20 @@ let role = "admin";
 const posts = [];
 const API = {
   "GET /api/v1/session": () => [200, { user: "smoke", role }],
-  "GET /api/v1/estate": () => [200, { hosts: [], guests: [], taken_at: Math.floor(Date.now() / 1000) }],
+  "GET /api/v1/estate": () => [200, { cycle: 1, conflicts: [], taken_at: Math.floor(Date.now() / 1000),
+    hosts: [{ name: "h1", status: "ok", last_success: 1, guests: [gst] }, { name: "h2", status: "ok", last_success: 1, guests: [] }] }],
+  "GET /api/v1/guests/h1/101": () => [200, gst],
+  "GET /api/v1/guests/h1/101/placement": () => [200, placement],
+  "GET /api/v1/guests/h1/101/lease": () => [200, { lease: null }],
+  "GET /api/v1/placement/orphans": () => [200, { orphans: [] }],
   "GET /api/v1/oci": () => [200, fx("list_adopted").body],
   "GET /api/v1/oci/h1/120": () => [200, fx("detail").body],
   "POST /api/v1/oci/h1/120/plan": () => [200, { ok: false, refusals: ["cannot read the old image's config; accept the new image's defaults explicitly"], steps: [] }],
   "POST /api/v1/oci/h1/120/adopt": () => [200, fx("adopt_again").body],
 };
+const plfx = (n) => JSON.parse(readFileSync(new URL(`../ui-tests/fixtures/placement/${n}.json`, here), "utf8"));
+let placement = plfx("floating");
+const gst = { vmid: 101, kind: "qemu", node: "n1", name: "web", status: "running", cpus: 1, mem: 1, maxmem: 2, uptime: 5, template: false, tags: [], stale: false, config: { cores: 1 }, config_omitted: [], config_restricted: false };
 const types = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", html: "text/html" };
 const server = http.createServer((req, res) => {
   let body = "";
@@ -113,6 +121,36 @@ try {
   await run("Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'Re-adopt…').click()");
   await until("document.getElementById('main').innerText.includes('This replaces the earlier record')", "the adopt note");
   check(posts.includes("POST /api/v1/oci/h1/120/adopt"), "re-adopt posted to the adopt route and the note shows `replaces`");
+
+  // Placement: every readout of the server's own answers, then a refresh while the person is typing,
+  // has a dropdown chosen and has text selected. The page refreshes every 5 s; the waits below span two.
+  await open("/guests/h1/101");
+  const panel = "[...document.querySelectorAll('section')].find((s) => s.getAttribute('aria-label') === 'Placement')";
+  await until(`(() => { const p = ${panel}; return !!p && /Floating/.test(p.innerText); })()`, "the placement panel");
+  t = await run(`${panel}.innerText`);
+  check(/prefer\s+h2 > h1\s+fast disks/.test(t) && /anti\s+group web\s+spread/.test(t) && /h2 first/.test(t) && !/undefined|null|NaN/.test(t), "placement readouts: rules, verdicts and recovery render from the server's answer");
+  for (const [name, want] of [["tied", /Hardware-tied[\s\S]*hostpci0[\s\S]*Waits for h1 to return/], ["restricted", /refuses this container's configuration to Concord's read-only token/], ["unreadable", /Concord has no configuration/], ["pinned", /Held by its pin \(licence\)/]]) {
+    placement = plfx(name);
+    await until(`/${want.source.replace(/\//g, "\\/")}/.test(${panel}.innerText)`, "the " + name + " answer");
+    check(!/undefined|null|NaN/.test(await run(`${panel}.innerText`)), "placement " + name + ": shown, nothing blank");
+  }
+  placement = plfx("floating");
+  await until(`/Floating/.test(${panel}.innerText)`, "floating again");
+  await run(`(() => { const f = ${panel}.querySelector('form'); const [, reason] = f.querySelectorAll('input'); reason.focus(); reason.value = 'half a sen'; reason.setSelectionRange(3, 3); reason.dispatchEvent(new Event('input', { bubbles: true })); window.__reason = reason; })()`);
+  placement = plfx("tied");
+  await until(`/Hardware-tied/.test(${panel}.innerText)`, "new data while typing");
+  check(await run("document.activeElement === window.__reason && window.__reason.value === 'half a sen' && window.__reason.selectionStart === 3"), "refresh while typing keeps the node, focus, text and caret");
+  await run(`(() => { const sel = ${panel}.querySelector('select'); sel.value = 'anti'; sel.dispatchEvent(new Event('change', { bubbles: true })); window.__kind = ${panel}.querySelector('select'); window.__kind.focus(); })()`);
+  placement = plfx("pinned");
+  await until(`/licence/.test(${panel}.innerText)`, "new data with a dropdown chosen");
+  check(await run("window.__kind.isConnected && document.activeElement === window.__kind && window.__kind.value === 'anti'"), "refresh keeps the chosen, focused dropdown");
+  await run(`(() => { document.activeElement.blur(); const c = [...${panel}.querySelectorAll('th')].find((x) => x.textContent === 'h2'); window.getSelection().selectAllChildren(c); window.__sel = window.getSelection().toString(); })()`);
+  placement = plfx("floating");
+  await new Promise((r) => setTimeout(r, 7000));
+  check(await run("window.getSelection().toString() === window.__sel && window.__sel === 'h2'") && /Held by its pin/.test(await run(`${panel}.innerText`)), "a refresh leaves the panel as it is while text in it is selected");
+  await run("window.getSelection().removeAllRanges()");
+  await until(`/Floating/.test(${panel}.innerText)`, "the page to catch up after the selection is dropped");
+  check(true, "and the page catches up once the selection is dropped");
 
   // Read-only: no import panel, actions off.
   role = "readonly";

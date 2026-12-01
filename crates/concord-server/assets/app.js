@@ -11,6 +11,7 @@ import { createLeasePanel, leaseText } from "/ui/leases.js";
 import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 import { DEFAULT_WINDOW, pressureCard, pressureOutcome } from "/ui/pressure.js";
 import { createMovePanel } from "/ui/migrate.js";
+import { listen, mount, onSettled, patch, rendered } from "/ui/dom.js";
 
 const REFRESH_MS = 5000;
 const root = document.getElementById("app");
@@ -43,7 +44,7 @@ function h(tag, props, ...kids) {
     if (v === null || v === undefined || v === false) continue;
     if (k === "class") el.className = v;
     else if (k === "text") el.textContent = v;
-    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k.startsWith("on")) listen(el, k.slice(2), v);
     else if (k in el && k !== "list") el[k] = v;
     else el.setAttribute(k, v);
   }
@@ -51,11 +52,16 @@ function h(tag, props, ...kids) {
     if (kid === null || kid === undefined || kid === false) continue;
     el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
+  rendered(el);
   return el;
 }
 const badge = (b) => h("span", { class: "badge " + b.cls }, h("span", { "aria-hidden": "true", text: b.glyph }), " " + b.text);
 const link = (href, text) => h("a", { href, text });
-function replace(el, ...kids) { el.replaceChildren(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false)); }
+// Repaints in place: the nodes that did not change are kept, so a refresh does
+// not take the focus, caret, open dropdown or text selection from the person
+// (see dom.js). Only for regions that are rebuilt whole from state; a page
+// change, which keeps nothing, uses `mount`.
+function replace(el, ...kids) { patch(el, ...kids); }
 
 // ---- API ----
 const API_TIMEOUT_MS = 8000;
@@ -216,7 +222,7 @@ function renderShell() {
       const [id, label, href] = s.split(":");
       return h("a", { href, "data-nav": id, text: label });
     }));
-  replace(root,
+  mount(root,
     h("header", { class: "top" },
       h("div", { class: "brand" }, h("img", { src: "/ui/favicon.svg", alt: "", width: 20, height: 20 }), h("span", { text: "Concord" })),
       els.nav,
@@ -252,7 +258,7 @@ function renderLogin() {
     h("label", { for: "p", text: "Password" }), pw,
     err, btn,
     h("p", { class: "muted small", text: "A Concord user, or root@host for a tracked Proxmox VE host, with that host's root password (if enabled)." }));
-  replace(root, h("main", { class: "login-wrap", id: "main" }, form));
+  mount(root, h("main", { class: "login-wrap", id: "main" }, form));
   user.focus();
 }
 
@@ -286,7 +292,7 @@ function renderTfa({ challenge, kinds }) {
     renderLogin();
     const el = root.querySelector(".err"); if (el) el.textContent = why + " Sign in again.";
   };
-  replace(root, h("main", { class: "login-wrap", id: "main" }, h("form", { class: "login card", onsubmit: submit },
+  mount(root, h("main", { class: "login-wrap", id: "main" }, h("form", { class: "login card", onsubmit: submit },
     h("h1", { text: "Concord" }),
     h("p", { class: "muted", text: "This account has a second factor." }),
     kinds.length > 1 ? [h("label", { for: "k", text: "Kind" }), kind] : null,
@@ -335,12 +341,15 @@ function paint() {
   if (S.waiting) notes.push(h("div", { class: "banner warn" }, h("strong", { text: "○ Starting up. " }), "The controller has not finished its first inventory cycle yet."));
   replace(els.banner, notes);
   els.main.classList.toggle("is-stale", fr !== "live");
-  els.updated.textContent = S.fetchedAt ? "Updated " + fmtAgo(S.fetchedAt, t) : "Not updated yet";
+  const updated = S.fetchedAt ? "Updated " + fmtAgo(S.fetchedAt, t) : "Not updated yet";
+  if (els.updated.textContent !== updated) els.updated.textContent = updated;
   els.updated.className = "updated" + (fr !== "live" ? " bad" : "");
   if (S.view) S.view.update();
 }
 setInterval(() => { if (S.user && !document.hidden) paint(); }, 1000);
 setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
+// A repaint that skipped what the person was using is made good once they let go.
+onSettled(() => { if (S.user && !document.hidden) paint(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { refresh(); if (S.job && S.job.resume) S.job.resume(); } });
 
 // ---- routing ----
@@ -365,7 +374,7 @@ function route(first) {
     if (l.dataset.nav === nav) l.setAttribute("aria-current", "page"); else l.removeAttribute("aria-current");
   }
   S.view = view;
-  replace(els.main, view.el);
+  mount(els.main, view.el);
   document.title = view.title + " · Concord";
   if (!first) { window.scrollTo(0, 0); els.main.focus({ preventScroll: true }); }
   paint();
@@ -611,7 +620,9 @@ function guestsView(initial) {
 
 // ---- guest page ----
 function guestView(host, vmid) {
-  const box = h("div");
+  // The panels below keep their own nodes between repaints, so they sit in the
+  // page's fixed frame; only `top` and `bottom` are rebuilt around them.
+  const top = h("div"), bottom = h("div");
   const key = host + "/" + vmid;
   // Kept across refreshes, so a form being filled in is not rebuilt under the cursor.
   const placement = createPlacementPanel({
@@ -625,12 +636,17 @@ function guestView(host, vmid) {
     hosts: () => (S.estate ? S.estate.hosts.map((x) => x.name) : []),
   });
   const lease = createLeasePanel({ h, replace, api, json, host, vmid, user: () => S.user, now, confirm: (t) => window.confirm(t) });
-  return { title: "Guest " + vmid, el: h("div", {}, h("p", { class: "crumb" }, link("#/guests", "Guests"), " / ", link("#/hosts/" + encodeURIComponent(host), host), " / " + vmid), box), update() {
+  // Hidden until the guest is known, so a missing guest shows no Move button.
+  const panels = h("div", { hidden: true }, lease.el, placement.el, move.el);
+  const frame = h("div", {}, h("p", { class: "crumb" }, link("#/guests", "Guests"), " / ", link("#/hosts/" + encodeURIComponent(host), host), " / " + vmid), top, panels, bottom);
+  return { title: "Guest " + vmid, el: frame, update() {
     const d = S.guest && S.guest.key === key ? S.guest : null;
     const fromEstate = S.estate && (S.estate.hosts.find((x) => x.name === host) || { guests: [] }).guests.find((g) => String(g.vmid) === vmid);
     const g = (d && d.data) || fromEstate;
+    panels.hidden = !g;
     if (!g) {
-      replace(box, d && d.status === 404 ? h("p", { class: "empty", text: "No guest " + vmid + " on host “" + host + "”." }) : waitingView("the guest"));
+      replace(top, d && d.status === 404 ? h("p", { class: "empty", text: "No guest " + vmid + " on host “" + host + "”." }) : waitingView("the guest"));
+      replace(bottom);
       return;
     }
     placement.update();
@@ -640,7 +656,7 @@ function guestView(host, vmid) {
     const hostObj = S.estate && S.estate.hosts.find((x) => x.name === host);
     const memPct = pct(g.mem, g.maxmem);
     const cfg = g.config ? Object.keys(g.config).sort() : [];
-    replace(box,
+    replace(top,
       h("h1", {}, g.name || "(unnamed)", " ", h("span", { class: "muted", text: "#" + g.vmid })),
       g.stale ? h("p", { class: "banner warn" }, h("strong", { text: "▲ Stale. " }), "The host or node did not answer, so these values are from an earlier poll" + (hostObj && hostObj.status === "unreachable" && hostObj.error ? " (" + hostObj.error + ")" : "") + ".") : null,
       g.detail_error ? h("p", { class: "banner warn" }, h("strong", { text: "▲ Detail unavailable. " }), g.detail_error + ". The list data below is the latest known.") : null,
@@ -654,10 +670,8 @@ function guestView(host, vmid) {
           ["CPUs", g.cpus ?? "n/a"],
           ["Memory used", g.mem !== null && g.mem !== undefined ? fmtBytes(g.mem) : "n/a"],
           ["Memory limit", g.maxmem !== null && g.maxmem !== undefined ? fmtBytes(g.maxmem) : "n/a"],
-          ["Memory use", memPct === null ? "n/a" : [h("meter", { min: 0, max: 100, value: memPct, "aria-label": "Memory use" }), " " + memPct + "%"]]]))),
-      lease.el,
-      placement.el,
-      move.el,
+          ["Memory use", memPct === null ? "n/a" : [h("meter", { min: 0, max: 100, value: memPct, "aria-label": "Memory use" }), " " + memPct + "%"]]]))));
+    replace(bottom,
       h("section", { class: "card" }, h("h2", { text: "Configuration" }),
         g.config ? h("dl", { class: "kv cfg" }, cfg.flatMap((k) => [h("dt", { class: "mono", text: k }), h("dd", { class: "mono", text: cfgValue(g.config[k]) })]))
           : g.config_restricted ? h("p", { class: "muted", text: "Configuration hidden: Proxmox refuses it to read-only tokens when the container sets environment variables." })

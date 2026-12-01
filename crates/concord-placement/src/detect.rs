@@ -15,8 +15,9 @@ use crate::rules::{Rule, RuleKind, Source, MIGRATION_ONLY};
 #[derive(Clone, Copy, Debug)]
 pub struct GuestFacts<'a> {
     pub kind: GuestKind,
-    /// The `/config` keys the inventory shows; `None` when PVE would not
-    /// show them (nothing is then known of the config's ties).
+    /// The `/config` keys the inventory shows; `None` when Concord has none
+    /// (PVE refused it or the read failed): nothing is then known of the
+    /// config's ties.
     pub config: Option<&'a Map<String, Value>>,
     /// Names of the container's raw `lxc.*` settings. Their values stay out
     /// of the inventory, so the names are all there is to judge by.
@@ -29,6 +30,10 @@ pub struct GuestFacts<'a> {
     pub ha: bool,
     /// A replication job covers the guest.
     pub replicated: bool,
+    /// Why `config` is `None`, when PVE refused it to the read-only token (a
+    /// container that sets `env`) rather than the poll failing. Only changes
+    /// the wording of the reason.
+    pub config_restricted: bool,
 }
 
 /// One reason a guest is tied to its host, or why its ties are unknown.
@@ -270,7 +275,11 @@ pub fn profile(f: &GuestFacts<'_>) -> Profile {
         opaque(f, &mut unknown);
         unknown.push(tie(
             "config",
-            "PVE shows no config for this guest, so what ties it to its host is not known",
+            if f.config_restricted {
+                "PVE refuses this container's configuration to the read-only token because it sets environment variables, so what ties it to its host is not known"
+            } else {
+                "Concord has no configuration for this guest, so what ties it to its host is not known"
+            },
         ));
     }
     let sort = |v: &mut Vec<Tie>| {
