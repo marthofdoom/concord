@@ -168,9 +168,9 @@ reader ignores fields it does not know. Types: `concord_core::appliance::Applian
   bootctl never looked at them: they are unchecked, not damaged, and only the raw copy on boot1 is judged. The check runs only after `boot_confirm_done`, because it can
   false-alarm right after boot; the result is cached and refreshed every 15 minutes or on request.
 - **`pools[].upgrade_available`** is information only. There is no upgrade endpoint.
-- **`pools[].taken_over_from`** is `{hostid, host, at}`, present when the daemon force-imported the pool at
-  boot (see [Pools](#pools-action-token)). It is a report for the controller, which owns the ownership
-  record; nothing on the board acts on it.
+- **`import_reports`** are the board's unacknowledged import reports, oldest first (see
+  [Pools](#pools-action-token), "Import reports"). They are reports for the controller, which owns the
+  ownership record; nothing on the board acts on them.
 - **`fenced`** is `null` or `{since, reason, by}` (`since` in unix seconds, `by` the id of the controller that
   fenced the board): the fence record of the [emergency x86 fallback](APPLIANCE.md#emergency-x86-fallback),
   kept in `/state/concord/fenced`. While it is set the daemon imports no pool and starts no guest, and
@@ -258,7 +258,9 @@ Each returns `{"data": "<UPID>"}`. They mirror PVE's paths and parameters.
 | `POST /v1/appliance/pools/{name}/export` | Refused while any guest whose bind or rootfs is on the pool is running. UPID `zpoolexport`. |
 | `POST /v1/appliance/pools/{name}/scrub` | Body `{action: "start" or "pause"}`. UPID `zpoolscrub`. |
 
-Import is refused with 422 and the reason when:
+Import is refused with 422 and the reason when (the first four also apply to **every import the
+daemon makes by itself at boot**, normal or forced: a refused pool is reported, not imported, and
+`boot_import_allowed` / `boot_auto_takeover` carry the list):
 
 - an expected vdev is missing;
 - `features_unsupported` is not empty;
@@ -290,28 +292,47 @@ stamped on the pool, so a later power cut falls under the own-hostid rule above.
 
 **Unattended boot.** The daemon force-imports by itself only a pool that is listed as expected in
 `/state/concord/appliance.toml` **and** `single_attach` **and** `foreign_unexported`, and never on a fenced
-board (`boot_auto_takeover`). Migration day is moving the cable: the pool is expected, so the board imports
+board, and only when none of the refusals above (missing vdev, unsupported features, dedup table or
+property, fenced) applies, since a pool that gains a dedup table while it is away would otherwise run the
+board out of memory on every boot (`boot_auto_takeover`, which includes `boot_import_allowed`). Migration day is moving the cable: the pool is expected, so the board imports
 it. Every other foreign pool, an unexpected USB pool plugged in included, is reported `foreign_unexported`
-and never imported; a pool reachable by more than one host is never forced unattended. When the daemon forces
-an import at boot it sets `taken_over_from: {hostid, host, at}` (the previous importer, from the pool's
-label) on that pool's entry in the node card. The controller reads that field as a takeover: it records the
-ownership below and tells the previous host to release the pool.
+and never imported; a pool reachable by more than one host is never forced unattended. Every boot import, forced
+or normal, writes an import report (below).
+
+**Import reports.** Every pool import on any host (boot normal or forced, API import, takeover) writes a
+persisted `ImportReport` `{guid, hostid, host, kind: normal|forced, seq, at}` (`concord_core::appliance`):
+on an appliance in `/state/concord/import-reports/`, on a PVE host in its agent's store. `seq` is monotonic
+per host across pools; `at` is unix seconds. A report is kept until the controller acknowledges it through
+`seq`, so a daemon restart or a controller that was down loses nothing. At most the newest report per pool
+guid is kept (an older one for the same guid is superseded, never lost to the controller's ordering), so
+the store is bounded by the number of pools. The board serves its pending reports on the node card
+(`import_reports`); the acknowledgement call, the PVE-host equivalent and their authentication are open for
+C3/C8, like the other boot queries. The controller applies a report with
+`PoolOwnership::apply(report) -> bool`, which changes the record only when the report is newer than it:
+from the current owner a higher `seq`, from any other host a later `at`. A late or replayed report from a
+host that was cut off changes nothing. The owner is never derived from which host lists the pool as
+imported: in the stale-host case both do.
 
 **Stale-host guard.** The real USB hazard is disks returning to a host that still has the pool imported or
 SUSPENDED after a cable pull while another host wrote to it. Ownership is a **controller-side record**,
 `concord_core::appliance::PoolOwnership`, in the controller's state store keyed by pool guid:
 `{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed}`. The board keeps no
 marker and serves none. "Taken over elsewhere" means the record's `owner_hostid` differs from the asking
-host's hostid. Every successful import, normal or forced (on a board or on a PVE host's agent), updates the
-owner, so a reverse migration simply makes the old board the owner again. On every takeover the controller
+host's hostid. Every import, normal or forced (on a board or on a PVE host's agent), reaches the record as an
+import report applied with `PoolOwnership::apply`, so a reverse migration (the board imports the exported pool
+normally) makes the old board the owner again. On every owner change the controller
 writes the record and, when the previous host is reachable, calls `POST /v1/appliance/pools/{name}/release`
 there (an agent on a PVE host does the equivalent) to drop the pool with `zpool export -f` (or the host
 reboots). `previous_confirmed` is set when the previous host reports the pool is not imported; until then the
 controller treats it as ineligible for the pool (`PoolOwnership::previous_ineligible`), and that host's agent
 refuses `zpool clear` and onlining of the pool's vdevs while the controller says another host owns it.
-An agent force-exports an imported pool (at start-up and on hotplug) **only after asking the controller
-and being told the owner is another host** (`should_force_export`), never from a cached marker; if no
-controller answers it does nothing. The agent-to-controller query route and its authentication are open for
+Before it answers any ownership query the controller fetches and applies every pending import report
+it can reach from the asking host, and the answer carries the highest `seq` of that host's reports it has
+ingested (`OwnerAnswer`). An agent force-exports an imported pool (at start-up and on hotplug) **only after
+asking the controller and being told the owner is another host by an answer that has ingested the agent's
+own newest report** (`should_force_export`), never from a cached marker; if no controller answers, or the
+answer has not yet ingested its reports, it does nothing. So a board that re-imported a pool normally
+after a takeover is the owner once the controller has read its report, and its USB hotplug never exports it. The agent-to-controller query route and its authentication are open for
 C3/C8. Open: whether ZED's device-add handling can resume a SUSPENDED pool when its USB disks reappear is
 not verified; if it can, the agent must also guard ZED's auto-online for single-attach pools on hosts that
 may lose the cable. There is **no upgrade endpoint**, and no import ever changes a pool or dataset property,
@@ -366,6 +387,8 @@ The record lives in `/state/concord/update.json` and is served as `update` on th
   update record is open" below). A controller that reads a state it does not know (`unknown`) infers no
   refusal from it; the appliance's own answer to the request decides.
 
+0. The controller first runs `POST /v1/appliance/ack` (step 5) so that a stale `last_trial_failed` or
+   `auto_switched` from an earlier update cannot mislabel this update's result.
 1. `POST /v1/appliance/update` with `{version, image_sha256, image_bytes, manifest_sha256}`. Local
    pre-checks; refused with 422 or 423 and the reason when:
    - the running slot is not the confirmed active one, a trial is pending, or this is a fallback boot;
@@ -384,7 +407,8 @@ The record lives in `/state/concord/update.json` and is served as `update` on th
    [Pools](#pools-action-token)), and reboots. It answers an `osupdate` UPID. After boot the outcome is
    reconciled from `update.json` and the boot state (`concord_core::appliance::reconcile_update`), but
    **only once the boot is settled**: `concord-boot-confirm` has finished (`boot_confirm_done`), or the trial
-   deadline plus 120 s of grace has passed. A `rebooting` record is never resolved during an unconfirmed
+   deadline plus 300 s of grace (`RECONCILE_GRACE_S`, above the second independent forced-reboot unit's
+   120 s, so a board about to be rebooted into a rollback is not marked failed first) has passed. A `rebooting` record is never resolved during an unconfirmed
    trial (`booted_trial=1` with the old slot still active is normal until boot-confirm runs). Then the first
    rule that matches wins, in this order: the target slot booted and is the confirmed active slot with no
    trial pending is `succeeded`; `auto_switched=yes` is `auto_switched`; `last_trial_failed` naming the target
@@ -392,7 +416,8 @@ The record lives in `/state/concord/update.json` and is served as `update` on th
    `last_trial_failed=B`, `auto_switched=yes`) matches the second and third rule and is `auto_switched`.
 4. `POST /v1/appliance/update/{id}/cancel`: before the reboot only, from `open` or `installed`; cancels the
    trial and the record.
-5. `POST /v1/appliance/ack`: clears `last_trial_failed` and `auto_switched` once an operator has seen them.
+5. `POST /v1/appliance/ack`: clears `last_trial_failed` and `auto_switched`. The controller runs it as the
+   first step of every new update (step 0), after showing them to the operator.
 6. `POST /v1/appliance/revert`: sets the other slot as the trial and reboots. For an update that confirmed
    but then broke something the health gate does not watch. Like `install`, it is refused unless the
    running slot is the confirmed active one.

@@ -66,6 +66,7 @@ fn view(status: &str) -> ApplianceView {
         tasks_running: vec![],
         update: None,
         fenced: None,
+        import_reports: vec![],
     }
 }
 
@@ -592,14 +593,13 @@ fn importable_pool_import_state_and_takeover_request() {
     )
     .unwrap();
     assert!(s.single_attach);
-    let pool: Pool = serde_json::from_str(
-        r#"{"name":"t","guid":"1","state":"ONLINE","taken_over_from":{"hostid":"a1","host":"old","at":5}}"#,
+    let r: ImportReport = serde_json::from_str(
+        r#"{"guid":"1","hostid":"a1","host":"old","kind":"forced","seq":3,"at":5}"#,
     )
     .unwrap();
-    let from = pool.taken_over_from.unwrap();
     assert_eq!(
-        (from.hostid.as_str(), from.host.as_str(), from.at),
-        ("a1", "old", 5)
+        (r.kind, r.seq, r.at, r.hostid.as_str()),
+        (ImportKind::Forced, 3, 5, "a1")
     );
     for e in [
         serde_json::json!({"kind": "owner_confirmation", "token": "t"}),
@@ -785,24 +785,142 @@ fn a_controller_answer_never_clears_a_local_fence() {
     assert!(!boot_fenced(false, None));
 }
 
+fn report(hostid: &str, kind: ImportKind, seq: u64, at: u64) -> ImportReport {
+    ImportReport {
+        guid: "g1".into(),
+        hostid: hostid.into(),
+        host: format!("host-{hostid}"),
+        kind,
+        seq,
+        at,
+    }
+}
+
+fn answer(rec: &PoolOwnership, ingested_seq: u64) -> OwnerAnswer {
+    OwnerAnswer {
+        record: Some(rec.clone()),
+        ingested_seq,
+    }
+}
+
 #[test]
 fn force_export_needs_a_controller_naming_another_owner() {
-    let rec = PoolOwnership {
-        owner_hostid: "new".into(),
-        owner_host: "fallback".into(),
-        previous_hostid: Some("old".into()),
-        previous_host: Some("board".into()),
-        at: 1,
-        previous_confirmed: false,
+    let rec = PoolOwnership::from_report(&report("new", ImportKind::Forced, 1, 10));
+    let a = answer(&rec, 4);
+    assert!(should_force_export(Some(&a), "old", 4));
+    assert!(
+        !should_force_export(Some(&a), "new", 4),
+        "this host owns it"
+    );
+    assert!(!should_force_export(None, "old", 4), "no controller answer");
+    let none = OwnerAnswer {
+        record: None,
+        ingested_seq: 4,
     };
-    assert!(should_force_export(Some(&rec), "old"));
-    assert!(!should_force_export(Some(&rec), "new"), "this host owns it");
-    assert!(!should_force_export(None, "old"), "no controller answer");
+    assert!(!should_force_export(Some(&none), "old", 4), "no record");
+    let mut rec = rec;
+    rec.previous_hostid = Some("old".into());
     assert!(rec.previous_ineligible("old"));
     assert!(!rec.previous_ineligible("new"));
-    let confirmed = PoolOwnership {
-        previous_confirmed: true,
-        ..rec
-    };
-    assert!(!confirmed.previous_ineligible("old"));
+    rec.previous_confirmed = true;
+    assert!(!rec.previous_ineligible("old"));
+}
+
+#[test]
+fn force_export_waits_for_the_asking_hosts_reports_to_be_ingested() {
+    // The record still names another owner, but the asking host has a newer report the
+    // controller has not ingested: it may predate that host's own import.
+    let rec = PoolOwnership::from_report(&report("f", ImportKind::Forced, 1, 10));
+    assert!(!should_force_export(Some(&answer(&rec, 5)), "board", 6));
+    assert!(should_force_export(Some(&answer(&rec, 6)), "board", 6));
+    assert!(should_force_export(Some(&answer(&rec, 6)), "board", 0));
+}
+
+#[test]
+fn takeover_then_normal_reimport_makes_the_board_owner_and_hotplug_does_not_export() {
+    // Fallback host F takes the pool over from the board; later F exports it and the board
+    // imports it normally, with no -f. The board's report is what moves the owner back.
+    let forced = report("f", ImportKind::Forced, 1, 100);
+    let mut rec = PoolOwnership::from_report(&forced);
+    assert_eq!(rec.owner_hostid, "f");
+    let back = report("board", ImportKind::Normal, 7, 200);
+    // Before the controller ingests it, the board's hotplug must not export.
+    assert!(!should_force_export(Some(&answer(&rec, 6)), "board", 7));
+    assert!(rec.apply(&back));
+    assert_eq!(rec.owner_hostid, "board");
+    assert_eq!(rec.previous_hostid.as_deref(), Some("f"));
+    assert!(!rec.previous_confirmed);
+    assert!(!should_force_export(Some(&answer(&rec, 7)), "board", 7));
+    // F is now the one that would be exported if it still held the pool.
+    assert!(should_force_export(Some(&answer(&rec, 1)), "f", 1));
+}
+
+#[test]
+fn a_stale_host_report_never_takes_the_owner_back() {
+    // Stale F (pool SUSPENDED, still listed imported) wrote seq 3 at t=100; the new host H
+    // imported at t=200. Either arrival order ends with H as owner.
+    let stale = report("f", ImportKind::Normal, 3, 100);
+    let new = report("h", ImportKind::Forced, 1, 200);
+    let mut a = PoolOwnership::from_report(&stale);
+    assert!(a.apply(&new));
+    assert!(!a.apply(&stale), "replayed stale report");
+    assert_eq!(a.owner_hostid, "h");
+    let mut b = PoolOwnership::from_report(&new);
+    assert!(!b.apply(&stale), "late stale report");
+    assert_eq!(b.owner_hostid, "h");
+    assert_eq!(b.previous_hostid, None);
+    assert!(should_force_export(Some(&answer(&b, 3)), "f", 3));
+}
+
+#[test]
+fn apply_orders_one_hosts_reports_by_seq_and_is_idempotent() {
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Normal, 5, 100));
+    assert!(
+        !rec.apply(&report("a", ImportKind::Normal, 5, 300)),
+        "same seq"
+    );
+    assert!(
+        !rec.apply(&report("a", ImportKind::Normal, 4, 300)),
+        "older seq"
+    );
+    assert!(
+        rec.apply(&report("a", ImportKind::Forced, 6, 90)),
+        "newer seq wins over time"
+    );
+    assert_eq!((rec.owner_seq, rec.at), (6, 90));
+    assert_eq!(rec.previous_hostid, None, "same owner keeps no previous");
+    // Another host's report at an equal time is not newer.
+    assert!(!rec.apply(&report("b", ImportKind::Normal, 1, 90)));
+    assert!(rec.apply(&report("b", ImportKind::Normal, 1, 91)));
+}
+
+#[test]
+fn boot_import_applies_every_refusal() {
+    let mut p = importable(true, ImportState::ForeignUnexported);
+    assert!(boot_auto_takeover(&p, true, false));
+    p.ddt_entries = 1;
+    assert!(!boot_auto_takeover(&p, true, false), "dedup table");
+    assert!(!boot_import_allowed(&p, false));
+    let mut p = importable(true, ImportState::ForeignUnexported);
+    p.features_unsupported = vec!["x".into()];
+    assert!(!boot_auto_takeover(&p, true, false), "unsupported features");
+    let mut p = importable(true, ImportState::ForeignUnexported);
+    p.vdevs[0].present = false;
+    assert!(!boot_auto_takeover(&p, true, false), "missing vdev");
+    // A normal boot import of an exported pool applies them too.
+    let mut e = importable(false, ImportState::Exported);
+    assert!(boot_import_allowed(&e, false));
+    e.ddt_entries = 2;
+    assert!(!boot_import_allowed(&e, false));
+    assert!(
+        !boot_import_allowed(&importable(false, ImportState::Exported), true),
+        "fenced"
+    );
+}
+
+#[test]
+fn reconcile_grace_exceeds_the_second_forced_reboot_unit() {
+    // The second independent forced-reboot unit fires 120 s after the deadline; a board about to
+    // be rebooted into a rollback must not be reconciled `failed` first.
+    const { assert!(RECONCILE_GRACE_S > 120) };
 }

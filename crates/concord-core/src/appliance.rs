@@ -57,6 +57,9 @@ pub struct ApplianceView {
     /// imports pools or starts guests, and still serves every read.
     #[serde(default)]
     pub fenced: Option<Fenced>,
+    /// Import reports the controller has not acknowledged yet, oldest first; see [`ImportReport`].
+    #[serde(default)]
+    pub import_reports: Vec<ImportReport>,
 }
 
 /// `/state/concord/fenced`: written by a controller through `POST /v1/appliance/fence` before an
@@ -537,21 +540,6 @@ pub struct Pool {
     /// Information only: there is no upgrade endpoint.
     #[serde(default)]
     pub upgrade_available: bool,
-    /// Set when this board's daemon force-imported the pool by itself at boot (the unattended
-    /// takeover of an expected single-attach pool). The controller reads it, records the takeover
-    /// in its own state ([`PoolOwnership`]) and tells the previous host to drop the pool. It is a
-    /// report, not the ownership record, and no agent acts on it.
-    #[serde(default)]
-    pub taken_over_from: Option<TakenOverFrom>,
-}
-
-/// The host a pool was force-imported from, as the pool's last-importer label named it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TakenOverFrom {
-    pub hostid: String,
-    pub host: String,
-    /// Unix seconds of the forced import.
-    pub at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -690,7 +678,9 @@ pub struct UpdateRecord {
 
 /// Seconds past the trial deadline after which a boot counts as settled even if boot-confirm
 /// never finished.
-pub const RECONCILE_GRACE_S: u64 = 120;
+/// 300 s, above the second independent forced-reboot unit's 120 s: a board that is about to be
+/// rebooted into a rollback must not be marked `Failed` first.
+pub const RECONCILE_GRACE_S: u64 = 300;
 
 /// Resolve a `rebooting` update record from the boot state, or `None` while it must stay open.
 ///
@@ -807,6 +797,10 @@ pub enum ImportRefusal {
 /// Which route asks for the import.
 #[derive(Clone, Copy, Debug)]
 pub enum ImportRoute<'a> {
+    /// The daemon's own import at boot, normal or forced: every refusal of the plain import
+    /// except `UseTakeover`, because [`boot_auto_takeover`] decides separately whether a foreign
+    /// pool may be forced.
+    Boot,
     Plain,
     Takeover(&'a TakeoverRequest),
 }
@@ -837,6 +831,7 @@ pub fn import_refusals(
         out.push(ImportRefusal::DedupTable);
     }
     match route {
+        ImportRoute::Boot => {}
         ImportRoute::Plain => {
             if pool.import_state == ImportState::ForeignUnexported {
                 out.push(ImportRefusal::UseTakeover);
@@ -857,12 +852,22 @@ pub fn import_refusals(
     out
 }
 
+/// Whether the daemon imports `pool` at all at boot, normal or forced: no refusal of
+/// [`import_refusals`] with [`ImportRoute::Boot`] applies. A refused pool is reported, not imported.
+pub fn boot_import_allowed(pool: &ImportablePool, fenced: bool) -> bool {
+    import_refusals(pool, ImportRoute::Boot, fenced).is_empty()
+}
+
 /// Whether the daemon force-imports `pool` by itself at boot: only a pool listed as expected in
-/// `/state/concord/appliance.toml` that is single-attach and foreign-unexported, and never on a
-/// fenced board. Any other foreign pool is reported, not imported. The same refusals as an import
-/// still apply ([`import_refusals`] with [`ImportRoute::Plain`] minus `UseTakeover`).
+/// `/state/concord/appliance.toml` that is single-attach and foreign-unexported, never on a
+/// fenced board, and only when [`boot_import_allowed`] holds, so a missing vdev, unsupported
+/// features or a dedup table stop it (a dedup table would otherwise loop the board out of memory
+/// on every boot). Any other foreign pool is reported, not imported.
 pub fn boot_auto_takeover(pool: &ImportablePool, expected: bool, fenced: bool) -> bool {
-    expected && !fenced && pool.single_attach && pool.import_state == ImportState::ForeignUnexported
+    expected
+        && pool.single_attach
+        && pool.import_state == ImportState::ForeignUnexported
+        && boot_import_allowed(pool, fenced)
 }
 
 /// The board's fence state at boot. A controller's "not fenced" answer (or no answer) never
@@ -871,35 +876,123 @@ pub fn boot_fenced(local_record: bool, controller_says_fenced: Option<bool>) -> 
     local_record || controller_says_fenced == Some(true)
 }
 
+/// How a pool was brought in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportKind {
+    Normal,
+    /// `zpool import -f`: a takeover, or the unattended boot rule.
+    Forced,
+}
+
+/// Written by a host for every pool import it performs (boot normal or forced, API import,
+/// takeover), persisted (appliances in `/state/concord/import-reports/`, PVE hosts in their
+/// agent's store) and kept until the controller acknowledges it, so a daemon restart or a
+/// controller that was down loses nothing. `seq` is monotonic per host (across pools), so a
+/// controller can tell what it has ingested; `at` is unix seconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub guid: String,
+    pub hostid: String,
+    pub host: String,
+    pub kind: ImportKind,
+    pub seq: u64,
+    pub at: u64,
+}
+
 /// Who owns a pool, as the CONTROLLER records it, keyed by pool guid in its state store. The
 /// board keeps no such marker and never serves one: "taken over elsewhere" means this record's
-/// `owner_hostid` differs from the asking host's hostid. Every successful import (normal or
-/// forced, including a board's boot-time forced import reported as [`TakenOverFrom`]) updates
-/// the owner; `previous_confirmed` is set when the previous host reports the pool not imported.
+/// `owner_hostid` differs from the asking host's hostid. The owner changes only through
+/// [`PoolOwnership::apply`] on an [`ImportReport`] newer than the record, never from which host
+/// lists the pool imported (in the stale-host case both do).
+/// `previous_confirmed` is set when the previous host reports the pool not imported.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolOwnership {
     pub owner_hostid: String,
     pub owner_host: String,
     pub previous_hostid: Option<String>,
     pub previous_host: Option<String>,
-    /// Unix seconds of the takeover.
+    /// Unix seconds of the import that made `owner_hostid` the owner.
     pub at: u64,
     /// The previous host reported the pool is not imported there.
     pub previous_confirmed: bool,
+    /// `seq` of that import in the owner's own sequence.
+    pub owner_seq: u64,
 }
 
 impl PoolOwnership {
+    /// The record for a pool with no record yet.
+    pub fn from_report(report: &ImportReport) -> Self {
+        PoolOwnership {
+            owner_hostid: report.hostid.clone(),
+            owner_host: report.host.clone(),
+            previous_hostid: None,
+            previous_host: None,
+            at: report.at,
+            previous_confirmed: false,
+            owner_seq: report.seq,
+        }
+    }
+
     /// Until the previous host confirms, it is ineligible for the pool.
     pub fn previous_ineligible(&self, hostid: &str) -> bool {
         !self.previous_confirmed && self.previous_hostid.as_deref() == Some(hostid)
     }
+
+    /// Apply `report` if it is newer than this record; true when the record changed. Newer means:
+    /// from the current owner, a higher `seq`; from any other host (whose sequence is not
+    /// comparable), a later `at`. A replayed or stale report (a host that was cut off and
+    /// reports late) changes nothing, so reports can arrive in any order and more than once.
+    /// A different host becoming owner makes the old owner the previous one, unconfirmed.
+    pub fn apply(&mut self, report: &ImportReport) -> bool {
+        let newer = if report.hostid == self.owner_hostid {
+            report.seq > self.owner_seq
+        } else {
+            report.at > self.at
+        };
+        if !newer {
+            return false;
+        }
+        if report.hostid != self.owner_hostid {
+            self.previous_hostid = Some(std::mem::replace(
+                &mut self.owner_hostid,
+                report.hostid.clone(),
+            ));
+            self.previous_host = Some(std::mem::replace(&mut self.owner_host, report.host.clone()));
+            self.previous_confirmed = false;
+        }
+        self.at = report.at;
+        self.owner_seq = report.seq;
+        true
+    }
+}
+
+/// The controller's answer to an agent's ownership query for one pool: its record (if any) and
+/// the highest `seq` of the asking host's reports it has ingested. The controller must fetch and
+/// apply every pending report it can reach from the asking host before it answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerAnswer {
+    pub record: Option<PoolOwnership>,
+    pub ingested_seq: u64,
 }
 
 /// What an agent may do about an imported pool after asking the controller: force-export only
-/// when the controller answered with a record naming another owner. No answer, no record, or
-/// this host as owner means do nothing, and a marker cached locally is never a reason.
-pub fn should_force_export(controller_answer: Option<&PoolOwnership>, own_hostid: &str) -> bool {
-    controller_answer.is_some_and(|o| o.owner_hostid != own_hostid)
+/// when the answer names another owner **and** has ingested the agent's own newest report
+/// (`own_latest_seq`, 0 when it has written none). An answer that has not yet seen this host's
+/// reports may predate its own import (a normal reimport after a takeover), so it is treated as
+/// "do nothing". No answer, no record, or this host as owner also mean do nothing, and a marker
+/// cached locally is never a reason.
+pub fn should_force_export(
+    answer: Option<&OwnerAnswer>,
+    own_hostid: &str,
+    own_latest_seq: u64,
+) -> bool {
+    answer.is_some_and(|a| {
+        a.ingested_seq >= own_latest_seq
+            && a.record
+                .as_ref()
+                .is_some_and(|o| o.owner_hostid != own_hostid)
+    })
 }
 
 /// How a pool in the importable listing may be brought in. A clean export is the preferred path

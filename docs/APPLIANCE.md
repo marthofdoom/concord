@@ -144,8 +144,10 @@ certificate fingerprint recorded at enrolment.
   every disk is USB cannot be cabled to two hosts at once, so its takeover needs
   one confirmation and no fence evidence; at boot the daemon forces such a pool
   itself only when it is listed as expected and the board is not fenced, so
-  moving the cable is the migration, and it reports the forced import on the
-  node card for the controller to record. Any other foreign pool is reported,
+  moving the cable is the migration, only when no import refusal applies (a
+  boot import never ignores a missing disk, an unsupported feature or a dedup
+  table), and every import is written as a persisted import report that the
+  controller reads and acknowledges. Any other foreign pool is reported,
   never imported. A pool more than one host can reach needs fence evidence and
   is never forced unattended. Pool ownership is the controller's record, and a
   host that still holds a pool another host took over is told to drop it
