@@ -102,7 +102,7 @@ crates/concordctl       command-line client of the API        → binary `concor
 crates/concord-agent    host agent: copies configuration binds → binary `concord-agent`
 crates/concord-pve      PVE API client: token auth, certificate pinning, mock
 testbed/                nested-PVE test estate and its dashboard (docs/TESTBED.md)
-docs/                   ARCHITECTURE.md (mechanism) · APPLIANCE.md (island appliance, spec) · TESTBED.md (test estate)
+docs/                   ARCHITECTURE.md (mechanism) · APPLIANCE.md (island appliance, spec) · APPLIANCE-API.md (its wire contract) · TESTBED.md (test estate)
 ```
 
 The design runs both on **every** host: a small Concord container beside the guests, and

@@ -1,0 +1,12 @@
+booted_slot=B
+booted_trial=1
+booted_why=autoswitch
+booted_script=main
+state=valid
+active=A
+trial=B
+trial_tries_left=0
+unconfirmed_boots=0
+last_trial_failed=B
+auto_switched=yes
+script_candidate=-

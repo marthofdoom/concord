@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Appliance API contract (`docs/APPLIANCE-API.md`) and `concord_core::appliance`: serde types for the
+  appliance node card and importable pools, a strict `concord-bootctl` output parser, and the typed alerts
+  derived from a card. Types and docs only; no server or agent behaviour changes.
+
 ## 0.3.0 (2026-12-01)
 
 OCI updates run from the Concord server, through its API and the web console,
