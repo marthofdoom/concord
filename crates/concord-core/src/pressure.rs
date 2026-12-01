@@ -3,11 +3,16 @@
 //! them through.
 //!
 //! The rule that matters is the spike-versus-sustained one. A guest that
-//! saturates a host for three minutes is not a reason to move anything;
-//! pressure that holds for the whole long window is. "Sustained" is therefore
-//! only ever said when the p90 over the **whole** long window is past the
-//! enter threshold, and once said it is kept until that p90 falls under the
-//! lower exit threshold, so a reading that hovers at the line does not flap.
+//! saturates a host for a few minutes is not a reason to move anything;
+//! pressure that lasted the whole long window is. "Sustained" is therefore
+//! only entered when the long window was observed end to end (at least 90% of
+//! it, with no sampling gap over two minutes) **and** every 5-minute
+//! sub-window of it has its p90 over the enter line. A burst shorter than
+//! about 21 minutes cannot make every sub-window hot, however hard it hits
+//! (a slice is hot once more than a tenth of it is, so the two end slices
+//! need only 45 seconds each). Once
+//! entered the state is kept until the 30-minute p90 falls to the lower exit
+//! line, so a reading that hovers at the line does not flap.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,18 +26,26 @@ pub const LONG_WINDOW_SECS: u64 = 1800;
 pub const ENTER_PCT: f64 = 25.0;
 /// Percent under which sustained pressure is over.
 pub const EXIT_PCT: f64 = 10.0;
-/// A window is "covered" when its samples span this share of it, and number
-/// at least [`MIN_FILL`] of what a gapless run would hold. A sampler that was
-/// down for half the window has not observed it.
+/// A window is "covered" when its samples span this share of it, and no gap
+/// between samples (or between a window edge and its nearest sample) is longer
+/// than [`MAX_GAP_SECS`]. A sampler that was down for ten minutes of the half
+/// hour has not observed it, however many samples crowd the rest.
 const MIN_SPAN: f64 = 0.9;
-const MIN_FILL: f64 = 0.5;
-/// Fewest samples a short-window verdict is given on.
+/// Longest silence a covered window may hold: two missed 60-second ticks,
+/// which is also why the sampler interval is capped at 60 seconds.
+pub const MAX_GAP_SECS: u64 = 120;
+/// Fewest samples a short-window verdict is given on. A 300-second window at
+/// the slowest allowed interval (60 s) holds 5, so it can always be reached.
 const MIN_SHORT_SAMPLES: usize = 4;
 /// Spacing of the replay that carries the hysteresis forward in time.
 const REPLAY_STEP_SECS: u64 = 60;
+/// How much history the verdicts replay, whatever window the caller asked
+/// the figures for: the verdict is a property of the host now, not of the
+/// view of it.
+pub const VERDICT_HISTORY_SECS: u64 = 6 * 3600;
 
-/// A guest's rolling 5-minute buckets are this long.
-pub const ROLLUP_SECS: u64 = 300;
+/// Rollup buckets are this long (an hour; see the store for why).
+pub const ROLLUP_SECS: u64 = 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -164,6 +177,10 @@ pub mod event {
     pub const AGENT_DOWN: &str = "agent_down";
     pub const AGENT_UP: &str = "agent_up";
     pub const NO_AGENT: &str = "no_agent";
+    /// Sampling stopped (and later resumed) because the state filesystem ran
+    /// low; recorded on every host, since it is the whole sampler that stops.
+    pub const SAMPLES_PAUSED: &str = "samples_paused";
+    pub const SAMPLES_RESUMED: &str = "samples_resumed";
 }
 
 // ---- served shapes ----
@@ -344,30 +361,51 @@ fn p90_of(w: &[(u64, f64)]) -> Option<f64> {
 }
 
 /// Whether `w` observed the window `(now - secs, now]` end to end.
-fn covered(w: &[(u64, f64)], secs: u64, interval: u64) -> bool {
+fn covered(w: &[(u64, f64)], now: u64, secs: u64) -> bool {
     let (Some(first), Some(last)) = (w.first(), w.last()) else {
         return false;
     };
+    let lo = now.saturating_sub(secs);
     let span = last.0.saturating_sub(first.0) as f64;
-    // One interval of slack at each end: the first sample after the window
-    // opens and the last before it closes are not the window's edges.
-    let expected = (secs / interval.max(1)) as f64;
-    span + 2.0 * interval as f64 >= MIN_SPAN * secs as f64 && w.len() as f64 >= MIN_FILL * expected
+    let edge = first.0.saturating_sub(lo).max(now.saturating_sub(last.0));
+    let gap = w.windows(2).map(|p| p[1].0 - p[0].0).max().unwrap_or(0);
+    span >= MIN_SPAN * secs as f64 && edge.max(gap) <= MAX_GAP_SECS
+}
+
+/// What the long window ending at `at` says about the sustained state:
+/// `Some(true)` enter, `Some(false)` exit, `None` hold (or not observed).
+fn long_move(series: &[(u64, f64)], at: u64) -> Option<bool> {
+    let w = window(series, at, LONG_WINDOW_SECS);
+    if !covered(w, at, LONG_WINDOW_SECS) {
+        return None;
+    }
+    // Every 5-minute slice of the half hour must be hot on its own: that is
+    // what "lasted the whole window" means.
+    let all_hot = (0..LONG_WINDOW_SECS / SHORT_WINDOW_SECS).all(|k| {
+        let end = at - k * SHORT_WINDOW_SECS;
+        p90_of(window(series, end, SHORT_WINDOW_SECS)).is_some_and(|p| p > ENTER_PCT)
+    });
+    if all_hot {
+        return Some(true);
+    }
+    p90_of(w).filter(|p| *p <= EXIT_PCT).map(|_| false)
 }
 
 /// The verdict on `series` (PSI `some` for one resource, percent, time
 /// ordered) at `now`.
 ///
-/// Sustained is a state with memory: it is entered when the long window's p90
-/// is over [`ENTER_PCT`], and left when that p90 is at or under
-/// [`EXIT_PCT`]. The state at `now` therefore depends on the history, so it
-/// is replayed minute by minute over the series given, starting from quiet.
-/// Give it at least a long window of history before `now`, and a few more
-/// hours when the exit side matters.
-pub fn classify(series: &[(u64, f64)], now: u64, interval: u64) -> Verdict {
+/// Sustained is a state with memory: it is entered when every 5-minute
+/// sub-window of the long window is over [`ENTER_PCT`] (p90), and left when
+/// the long window's p90 is at or under [`EXIT_PCT`]. The state at `now`
+/// therefore depends on the history, so it is replayed minute by minute over
+/// the last [`VERDICT_HISTORY_SECS`] of the series given, starting from quiet,
+/// whatever more the caller passed.
+pub fn classify(series: &[(u64, f64)], now: u64) -> Verdict {
+    let from = now.saturating_sub(VERDICT_HISTORY_SECS);
+    let series = &series[series.partition_point(|(t, _)| *t <= from)..];
     let long_w = window(series, now, LONG_WINDOW_SECS);
     let short_w = window(series, now, SHORT_WINDOW_SECS);
-    let long_covered = covered(long_w, LONG_WINDOW_SECS, interval);
+    let long_covered = covered(long_w, now, LONG_WINDOW_SECS);
     let long_p90 = p90_of(long_w);
     let short_p90 = (short_w.len() >= MIN_SHORT_SAMPLES)
         .then(|| p90_of(short_w))
@@ -377,15 +415,14 @@ pub fn classify(series: &[(u64, f64)], now: u64, interval: u64) -> Verdict {
     if let Some(first) = series.first() {
         let mut at = first.0 + LONG_WINDOW_SECS;
         while at < now {
-            let w = window(series, at, LONG_WINDOW_SECS);
-            if covered(w, LONG_WINDOW_SECS, interval) {
-                sustained = step(sustained, p90_of(w));
+            if let Some(s) = long_move(series, at) {
+                sustained = s;
             }
             at += REPLAY_STEP_SECS;
         }
     }
-    if long_covered {
-        sustained = step(sustained, long_p90);
+    if let Some(s) = long_move(series, now) {
+        sustained = s;
     }
 
     let level = if sustained && long_covered {
@@ -407,27 +444,16 @@ pub fn classify(series: &[(u64, f64)], now: u64, interval: u64) -> Verdict {
     }
 }
 
-/// One hysteresis step.
-fn step(sustained: bool, p90: Option<f64>) -> bool {
-    match p90 {
-        None => sustained,
-        Some(p) if p > ENTER_PCT => true,
-        Some(p) if p <= EXIT_PCT => false,
-        Some(_) => sustained,
-    }
-}
-
 /// Verdicts for the three resources, from their `some` series.
 pub fn verdicts(
     cpu: &[(u64, f64)],
     memory: &[(u64, f64)],
     io: &[(u64, f64)],
     now: u64,
-    interval: u64,
 ) -> Verdicts {
-    let cpu = classify(cpu, now, interval);
-    let memory = classify(memory, now, interval);
-    let io = classify(io, now, interval);
+    let cpu = classify(cpu, now);
+    let memory = classify(memory, now);
+    let io = classify(io, now);
     let level = [cpu.level, memory.level, io.level]
         .into_iter()
         .flatten()
@@ -500,7 +526,12 @@ pub struct HostPressure {
     pub series: Vec<HostPoint>,
     pub stats: PressureStats,
     pub commitment: Option<Commitment>,
+    /// The newest events of the last 24 hours, capped (see `events_total`).
     pub events: Vec<HostEvent>,
+    /// How many events the last 24 hours held, of which `events` shows the
+    /// newest.
+    #[serde(default)]
+    pub events_total: usize,
     /// Why something is missing, in words.
     pub notes: Vec<String>,
 }
@@ -594,9 +625,10 @@ pub fn some_series(points: &[(u64, Psi6)], r: Resource) -> Vec<(u64, f64)> {
         .collect()
 }
 
-/// Stats for `timed` (oldest first, as much history as is wanted for the
-/// verdicts), figures over the last `win_secs` of it.
-pub fn stats(timed: &[(u64, Psi6)], now: u64, win_secs: u64, interval: u64) -> PressureStats {
+/// Stats for `timed` (oldest first), figures over the last `win_secs` of it.
+/// The verdicts replay only the last [`VERDICT_HISTORY_SECS`], so they are the
+/// same whatever `win_secs` and however much more history was loaded.
+pub fn stats(timed: &[(u64, Psi6)], now: u64, win_secs: u64) -> PressureStats {
     let lo = now.saturating_sub(win_secs);
     let in_win: Vec<Psi6> = timed
         .iter()
@@ -611,7 +643,6 @@ pub fn stats(timed: &[(u64, Psi6)], now: u64, win_secs: u64, interval: u64) -> P
             &some_series(timed, Resource::Memory),
             &some_series(timed, Resource::Io),
             now,
-            interval,
         ),
     }
 }

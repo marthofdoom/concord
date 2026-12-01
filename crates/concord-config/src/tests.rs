@@ -531,8 +531,30 @@ fn the_sampler_interval_defaults_and_is_bounded() {
     assert_eq!(c.sampler_interval_secs, 15);
     let c = Config::parse(&format!("sampler_interval_secs = 30\n{EXAMPLE}")).unwrap();
     assert_eq!(c.sampler_interval_secs, 30);
-    for bad in [0, 4, 301] {
+    for bad in [0, 4, 61, 301] {
         let e = err(&format!("sampler_interval_secs = {bad}\n{EXAMPLE}"));
         assert!(e.starts_with("sampler_interval_secs"), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn the_samples_budget_and_floor_default_and_are_bounded() {
+    let c = Config::parse(EXAMPLE).unwrap();
+    assert_eq!((c.samples_max_mb, c.samples_min_free_mb), (128, 100));
+    let c = Config::parse(&format!(
+        "samples_max_mb = 64\nsamples_min_free_mb = 500\n{EXAMPLE}"
+    ))
+    .unwrap();
+    assert_eq!((c.samples_max_mb, c.samples_min_free_mb), (64, 500));
+    for (key, bad) in [
+        ("samples_max_mb", 0),
+        ("samples_max_mb", 15),
+        ("samples_max_mb", 8193),
+        ("samples_min_free_mb", 0),
+        ("samples_min_free_mb", 15),
+        ("samples_min_free_mb", 102_401),
+    ] {
+        let e = err(&format!("{key} = {bad}\n{EXAMPLE}"));
+        assert!(e.starts_with(key), "{key} {bad}: {e}");
     }
 }

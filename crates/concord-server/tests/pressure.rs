@@ -16,7 +16,7 @@ use concord_pve::{FixtureSet, PveApi};
 use concord_server::pressure;
 use concord_server::users::{Role, Users};
 use concord_server::{router_with, AppState, Auth, AuthConfig};
-use concord_store::Store;
+use concord_store::SampleStore;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -24,7 +24,7 @@ use tower::ServiceExt;
 struct App {
     router: axum::Router,
     token: String,
-    store: Arc<Store>,
+    store: Arc<SampleStore>,
     _dir: tempfile::TempDir,
 }
 
@@ -47,7 +47,7 @@ async fn app(cycles: usize) -> App {
     for _ in 0..cycles {
         poller.run_cycle().await;
     }
-    let store = Arc::new(Store::open(&dir.path().join("c.db")).unwrap());
+    let store = Arc::new(SampleStore::open(&dir.path().join("samples.db"), u64::MAX).unwrap());
     let extra = pressure::routes(store.clone(), inventory.clone(), 15);
     App {
         router: router_with(AppState { inventory }, auth, extra),
@@ -363,4 +363,57 @@ async fn dump_ui_fixtures() {
     save("starting", s, &v);
     let (s, v) = get(&a, "/api/v1/hosts/nope/pressure").await;
     save("unknown_host", s, &v);
+}
+
+#[tokio::test]
+async fn a_ten_minute_burst_is_never_sustained_through_the_api() {
+    let a = app(1).await;
+    // Fifty minutes with ten pinned at 95% ending five minutes ago.
+    feed(
+        &a,
+        50,
+        |age| if (20..60).contains(&age) { 95.0 } else { 2.0 },
+    );
+    let (_, v) = get(&a, "/api/v1/hosts/h1/pressure?window=30m").await;
+    let p: HostPressure = serde_json::from_value(v).unwrap();
+    assert_ne!(p.stats.verdicts.cpu.level, Some(Level::Sustained));
+}
+
+#[tokio::test]
+async fn the_verdict_does_not_depend_on_the_window_asked_for() {
+    let a = app(1).await;
+    // Two hours at 60% (sustained), then seven hours at 15%, between the
+    // lines: the six hours the verdict replays never saw the first part, so
+    // it is quiet whatever window the figures cover.
+    feed(&a, 9 * 60, |age| if age >= 7 * 240 { 60.0 } else { 15.0 });
+    let mut levels = Vec::new();
+    for w in ["5m", "30m", "24h"] {
+        let (s, v) = get(&a, &format!("/api/v1/hosts/h1/pressure?window={w}")).await;
+        assert_eq!(s, StatusCode::OK);
+        let p: HostPressure = serde_json::from_value(v).unwrap();
+        levels.push((p.stats.verdicts.cpu.level, p.stats.verdicts.level));
+    }
+    assert_eq!(levels[0], levels[1]);
+    assert_eq!(levels[1], levels[2]);
+    assert_eq!(levels[0].0, Some(Level::Quiet));
+}
+
+#[tokio::test]
+async fn events_are_capped_and_counted() {
+    let a = app(1).await;
+    let at = now();
+    let events: Vec<concord_core::pressure::HostEvent> = (0..120)
+        .map(|i| concord_core::pressure::HostEvent {
+            t: at - 3000 + i,
+            kind: "agent_down".into(),
+            detail: format!("flap {i}"),
+        })
+        .collect();
+    a.store.record_tick("h1", None, &[], &events).unwrap();
+    feed(&a, 5, |_| 1.0);
+    let (_, v) = get(&a, "/api/v1/hosts/h1/pressure?window=5m").await;
+    let p: HostPressure = serde_json::from_value(v).unwrap();
+    assert_eq!(p.events.len(), 50);
+    assert_eq!(p.events_total, 120);
+    assert_eq!(p.events.last().unwrap().detail, "flap 119");
 }

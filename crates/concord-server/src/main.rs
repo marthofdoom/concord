@@ -96,18 +96,33 @@ async fn main() -> anyhow::Result<()> {
         inventory: inventory.clone(),
     };
     let _pin_sync = placement::spawn_sync(store.clone(), inventory.clone());
-    let _sampler = pressure::Sampler::new(
-        sampler_hosts,
-        inventory.clone(),
-        store.clone(),
-        Duration::from_secs(config.sampler_interval_secs),
-    )
-    .spawn();
-    let pressure_routes = pressure::routes(
-        store.clone(),
-        inventory.clone(),
-        config.sampler_interval_secs,
-    );
+    // The pressure history is its own file and must never keep OCI updates
+    // from starting: if it cannot be opened there is no history, not no Concord.
+    let (_sampler, pressure_routes) = match concord_store::SampleStore::open(
+        &config.state_dir.join("samples.db"),
+        config.samples_max_mb.saturating_mul(1 << 20),
+    ) {
+        Ok(samples) => {
+            let samples = std::sync::Arc::new(samples);
+            let tasks = pressure::Sampler::new(
+                sampler_hosts,
+                inventory.clone(),
+                samples.clone(),
+                Duration::from_secs(config.sampler_interval_secs),
+            )
+            .with_floor(
+                config.samples_min_free_mb.saturating_mul(1 << 20),
+                pressure::Sampler::probe_of(config.state_dir.clone()),
+            )
+            .spawn();
+            let routes = pressure::routes(samples, inventory.clone(), config.sampler_interval_secs);
+            (Some(tasks), routes)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "cannot open the pressure history (samples.db): pressure sampling is off");
+            (None, axum::Router::new())
+        }
+    };
     let oci = Oci::new(store, inventory.clone(), resolver, oci_hosts, settings)?;
     let _checks = oci.spawn_checks();
     let app = guard_host(

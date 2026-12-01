@@ -449,6 +449,7 @@ dependencies = [
  "concord-core",
  "concord-oci",
  "concord-placement",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

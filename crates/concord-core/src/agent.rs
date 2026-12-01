@@ -171,7 +171,14 @@ pub struct HostFacts {
     pub pressure: Pressure,
     pub mem_total_bytes: Option<u64>,
     pub mem_available_bytes: Option<u64>,
+    /// `pages_shared`: deduplicated pages in use. Kept for older readers; the
+    /// figure PVE shows, and Concord stores, is `ksm_saved_bytes`.
     pub ksm_pages_shared: Option<u64>,
+    /// Memory KSM saves: `pages_sharing` (the sites that share a page) times
+    /// the kernel's page size, the same counter PVE's node status reports.
+    /// Absent from agents that predate it.
+    #[serde(default)]
+    pub ksm_saved_bytes: Option<u64>,
     /// `None` when the host has no ZFS.
     pub zfs_arc: Option<ZfsArc>,
     pub cpu: CpuFacts,

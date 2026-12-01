@@ -6,8 +6,20 @@ use concord_core::pressure::{event, GuestPsi};
 use concord_inventory::{InventoryConfig, Poller};
 use concord_pve::{FixtureSet, NodeStatusInfo, PveApi};
 
-use super::collect::{build, AgentOutcome, Collected, HostState, RawGuest};
+use super::collect::{AgentOutcome, Collected, HostState, Mark, RawGuest};
 use super::*;
+
+/// A fixed origin for the monotonic clock, so a test's ticks are as far apart
+/// on it as it says.
+fn origin() -> Instant {
+    static O: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *O.get_or_init(Instant::now)
+}
+
+/// `build` with the monotonic clock following the wall clock `at`.
+fn build(st: &mut HostState, got: Collected, at: u64) -> collect::Tick {
+    collect::build(st, got, at, origin() + Duration::from_secs(at))
+}
 
 fn line(avg10: f64) -> PsiLine {
     PsiLine {
@@ -33,7 +45,8 @@ fn facts(boot: Option<&str>, uptime: f64, cpu_some: f64) -> HostFacts {
         },
         mem_total_bytes: Some(64 << 30),
         mem_available_bytes: Some(32 << 30),
-        ksm_pages_shared: Some(10),
+        ksm_pages_shared: Some(3),
+        ksm_saved_bytes: Some(10 * 4096),
         zfs_arc: Some(ZfsArc {
             c_max: 8 << 30,
             size: 4 << 30,
@@ -323,13 +336,13 @@ impl ReportSource for Fake {
     }
 }
 
-async fn rig(agent: Result<Arc<dyn ReportSource>, String>) -> (Sampler, Arc<Store>) {
+async fn rig(agent: Result<Arc<dyn ReportSource>, String>) -> (Sampler, Arc<SampleStore>) {
     let set = FixtureSet::committed("9.2.21").unwrap();
     let pve: Arc<dyn PveApi> = Arc::new(set.mock());
     let (mut poller, inventory) =
         Poller::new(vec![("h1".into(), pve.clone())], InventoryConfig::default());
     poller.run_cycle().await;
-    let store = Arc::new(Store::in_memory().unwrap());
+    let store = Arc::new(SampleStore::in_memory(u64::MAX).unwrap());
     let host = SamplerHost {
         name: "h1".into(),
         pve,
@@ -384,7 +397,7 @@ async fn a_tick_without_an_agent_records_guests_memory_and_the_reason() {
     let l = &store.guest_samples("h1", 101, 0, u64::MAX / 2).unwrap()[0];
     assert_eq!(l.psi.cpu_some, Some(0.01));
     // One no_agent event, however many ticks.
-    let ev = store.host_events("h1", 0).unwrap();
+    let ev = store.host_events("h1", 0, 50).unwrap().0;
     assert_eq!(ev.iter().filter(|e| e.kind == event::NO_AGENT).count(), 1);
     assert!(ev[0].detail.contains("no agent configured"));
 }
@@ -401,8 +414,9 @@ async fn a_restarted_sampler_still_sees_the_reboot_that_happened_meanwhile() {
     let (mut s, store) = rig(Ok(q("b1"))).await;
     s.tick(10_000_000).await;
     assert!(store
-        .host_events("h1", 0)
+        .host_events("h1", 0, 50)
         .unwrap()
+        .0
         .iter()
         .all(|e| e.kind != event::REBOOT));
     // Concord restarts (a new Sampler over the same store) after the host did.
@@ -422,7 +436,7 @@ async fn a_restarted_sampler_still_sees_the_reboot_that_happened_meanwhile() {
         Duration::from_secs(15),
     );
     s2.tick(10_000_600).await;
-    let ev = store.host_events("h1", 0).unwrap();
+    let ev = store.host_events("h1", 0, 50).unwrap().0;
     assert_eq!(ev.iter().filter(|e| e.kind == event::REBOOT).count(), 1);
     // The agent's pressure is in the history.
     let last = store.latest_host_sample("h1").unwrap().unwrap();
@@ -442,8 +456,9 @@ async fn an_agent_going_dark_and_coming_back_is_two_events() {
         s.tick(10_000_000 + i * 15).await;
     }
     let kinds: Vec<String> = store
-        .host_events("h1", 0)
+        .host_events("h1", 0, 50)
         .unwrap()
+        .0
         .into_iter()
         .map(|e| e.kind)
         .collect();
@@ -460,7 +475,7 @@ async fn nothing_is_sampled_before_the_inventory_has_a_cycle() {
     let pve: Arc<dyn PveApi> = Arc::new(set.mock());
     let (_poller, inventory) =
         Poller::new(vec![("h1".into(), pve.clone())], InventoryConfig::default());
-    let store = Arc::new(Store::in_memory().unwrap());
+    let store = Arc::new(SampleStore::in_memory(u64::MAX).unwrap());
     let mut s = Sampler::new(
         vec![SamplerHost {
             name: "h1".into(),
@@ -473,14 +488,14 @@ async fn nothing_is_sampled_before_the_inventory_has_a_cycle() {
     );
     s.tick(5).await;
     assert!(store.host_samples("h1", 0, 100).unwrap().is_empty());
-    assert!(store.host_events("h1", 0).unwrap().is_empty());
+    assert!(store.host_events("h1", 0, 50).unwrap().0.is_empty());
 }
 
 #[tokio::test]
-async fn ticks_apply_retention_hourly() {
+async fn retention_runs_on_its_own_not_in_the_tick() {
     let (mut s, store) = rig(Err("none".into())).await;
     let now = 100 * 86_400;
-    // A sample older than the raw window, which the first tick rolls up.
+    // A sample older than the raw window.
     store
         .record_tick(
             "h1",
@@ -494,9 +509,241 @@ async fn ticks_apply_retention_hourly() {
         )
         .unwrap();
     s.tick(now).await;
+    // A tick prunes nothing: the old sample is still raw.
+    assert!(!store
+        .host_samples("h1", 0, now - 86_400)
+        .unwrap()
+        .is_empty());
+    retention(store.clone(), now).await;
     assert!(store
         .host_samples("h1", 0, now - 86_400)
         .unwrap()
         .is_empty());
     assert!(!store.rollups(false, "h1", 0, 0).unwrap().is_empty());
+}
+
+// ---- the rules the review found missing ----
+
+#[test]
+fn a_clock_step_is_not_a_reboot_but_a_real_reset_still_is() {
+    let mut st = HostState::default();
+    // Uptime 5000 s at wall 1000 / monotonic +1000.
+    collect::build(
+        &mut st,
+        ok(facts(None, 5000.0, 0.0)),
+        1000,
+        origin() + Duration::from_secs(1000),
+    );
+    // The system clock jumps forward an hour while 15 s pass: uptime 5015.
+    let t = collect::build(
+        &mut st,
+        ok(facts(None, 5015.0, 0.0)),
+        1000 + 3600 + 15,
+        origin() + Duration::from_secs(1015),
+    );
+    assert!(t.events.is_empty(), "{:?}", t.events);
+    // And a backward step does not hide a real reset.
+    let t = collect::build(
+        &mut st,
+        ok(facts(None, 20.0, 0.0)),
+        500,
+        origin() + Duration::from_secs(1030),
+    );
+    assert_eq!(kinds(&t), [event::REBOOT]);
+}
+
+#[test]
+fn a_seeded_uptime_falls_back_to_wall_time() {
+    // After a Concord restart only the stored wall time is known.
+    let mut st = HostState {
+        uptime: Some((5000.0, Mark::Wall(1000))),
+        no_agent_recorded: true,
+        ..HostState::default()
+    };
+    assert!(build(&mut st, ok(facts(None, 5615.0, 0.0)), 1600)
+        .events
+        .is_empty());
+    let mut st = HostState {
+        uptime: Some((5000.0, Mark::Wall(1000))),
+        ..HostState::default()
+    };
+    let t = build(&mut st, ok(facts(None, 100.0, 0.0)), 1600);
+    assert!(kinds(&t).contains(&event::REBOOT));
+}
+
+#[test]
+fn one_reboot_seen_by_uptime_then_the_agent_is_one_event() {
+    let status: NodeStatusInfo = serde_json::from_value(
+        FixtureSet::committed("9.2.21")
+            .unwrap()
+            .data("/nodes/node1/status")
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    let mut st = HostState::default();
+    build(&mut st, ok(facts(Some("b1"), 90_000.0, 0.0)), 1000);
+    // PVE is back, the agent is not: uptime says the host rebooted.
+    let mut got = down("refused");
+    let mut n = status;
+    n.uptime = Some(30);
+    got.node = Ok(Box::new(n));
+    assert!(kinds(&build(&mut st, got, 1015)).contains(&event::REBOOT));
+    // The agent returns with the new boot id: the same reboot, not a second.
+    let t = build(&mut st, ok(facts(Some("b2"), 45.0, 0.0)), 1030);
+    assert_eq!(kinds(&t), [event::AGENT_UP]);
+    // And the new boot id is the one remembered.
+    let t = build(&mut st, ok(facts(Some("b2"), 60.0, 0.0)), 1045);
+    assert!(t.events.is_empty());
+    let t = build(&mut st, ok(facts(Some("b3"), 5.0, 0.0)), 1060);
+    assert_eq!(kinds(&t), [event::REBOOT]);
+}
+
+#[test]
+fn a_host_that_times_out_has_an_agent_down_only_if_it_has_an_agent() {
+    let agentless: Result<(), String> = Err("no agent_url".into());
+    let mut st = HostState::default();
+    let t = build(
+        &mut st,
+        Collected::timed_out(Duration::from_secs(10), &agentless),
+        1000,
+    );
+    assert_eq!(kinds(&t), [event::NO_AGENT]);
+    assert_eq!(st.agent_ok, None);
+    // The agent's own state is left alone by a later timeout too.
+    assert!(build(
+        &mut st,
+        Collected::timed_out(Duration::from_secs(10), &agentless),
+        1015
+    )
+    .events
+    .is_empty());
+    assert_eq!(st.agent_ok, None);
+    // A host with an agent that does not answer in time does get one.
+    let with: Result<(), String> = Ok(());
+    let mut st = HostState::default();
+    let t = build(
+        &mut st,
+        Collected::timed_out(Duration::from_secs(10), &with),
+        1000,
+    );
+    assert_eq!(kinds(&t), [event::AGENT_DOWN]);
+}
+
+#[test]
+fn the_host_deadline_never_outlasts_the_interval() {
+    let inv = |secs| {
+        let set = FixtureSet::committed("9.2.21").unwrap();
+        let pve: Arc<dyn PveApi> = Arc::new(set.mock());
+        let (_p, inventory) = Poller::new(vec![("h1".into(), pve)], InventoryConfig::default());
+        Sampler::new(
+            vec![],
+            inventory,
+            Arc::new(SampleStore::in_memory(u64::MAX).unwrap()),
+            Duration::from_secs(secs),
+        )
+        .deadline
+    };
+    assert_eq!(inv(5), Duration::from_secs(4));
+    assert_eq!(inv(15), Duration::from_secs(10));
+    assert_eq!(inv(60), HOST_DEADLINE);
+}
+
+#[test]
+fn the_ksm_figure_is_the_saved_bytes_from_either_source() {
+    let mut st = HostState::default();
+    let t = build(&mut st, ok(facts(Some("b"), 1.0, 0.0)), 1000);
+    // The agent's pages_sharing times its page size, not pages_shared.
+    assert_eq!(t.sample.unwrap().ksm_shared, Some(10 * 4096));
+    // An older agent that does not send it leaves the column empty rather
+    // than mixing in the other counter.
+    let mut old = facts(Some("b"), 2.0, 0.0);
+    old.ksm_saved_bytes = None;
+    let t = build(&mut st, ok(old), 1015);
+    assert_eq!(t.sample.unwrap().ksm_shared, None);
+}
+
+// ---- PVE's lists as captured ----
+
+#[test]
+fn the_captured_qemu_list_has_no_disk_counters_and_the_lxc_one_has() {
+    let set = FixtureSet::committed("9.2.21").unwrap();
+    let q = collect::parse_list("qemu", set.data("/nodes/node1/qemu").unwrap()).unwrap();
+    let vm = q.iter().find(|g| g.vmid == 9001).unwrap();
+    assert!(vm.running);
+    assert_eq!((vm.disk_read, vm.disk_write), (None, None));
+    // The VM's zero pressure is real here: its cgroup memory is not zero.
+    assert_eq!(vm.psi.cpu_some, Some(0.0));
+    let l = collect::parse_list("lxc", set.data("/nodes/node1/lxc").unwrap()).unwrap();
+    let ct = l.iter().find(|g| g.vmid == 101).unwrap();
+    assert_eq!(ct.disk_read, Some(1_000_000));
+    assert_eq!(ct.psi.cpu_some, Some(0.01));
+}
+
+#[test]
+fn a_running_vm_whose_cgroup_pve_could_not_read_has_no_pressure_not_zero() {
+    let list = serde_json::json!([
+        {"vmid": 1, "status": "running", "memhost": 0, "mem": 0,
+         "pressurecpusome": 0, "pressurecpufull": 0, "pressureiosome": 0,
+         "pressureiofull": 0, "pressurememorysome": 0, "pressurememoryfull": 0},
+        {"vmid": 2, "status": "running", "memhost": 1073741824,
+         "pressurecpusome": 0, "pressurecpufull": 0, "pressureiosome": 0,
+         "pressureiofull": 0, "pressurememorysome": 0, "pressurememoryfull": 0},
+    ]);
+    let g = collect::parse_list("qemu", &list).unwrap();
+    assert_eq!(g[0].psi, GuestPsi::default());
+    assert_eq!(g[1].psi.cpu_some, Some(0.0));
+    // LXC sends null for what it cannot read, and a zero memhost means nothing.
+    let l = collect::parse_list("lxc", &list).unwrap();
+    assert_eq!(l[0].psi.cpu_some, Some(0.0));
+}
+
+// ---- free space ----
+
+fn probe(v: Arc<Mutex<Option<u64>>>) -> SpaceProbe {
+    Arc::new(move || *v.lock().unwrap())
+}
+
+#[tokio::test]
+async fn sampling_stops_under_the_floor_and_resumes_above_it() {
+    let (s, store) = rig(Err("none".into())).await;
+    let avail = Arc::new(Mutex::new(Some(500u64 << 20)));
+    let mut s = s.with_floor(100 << 20, probe(avail.clone()));
+    let t0 = 10_000_000;
+    s.tick(t0).await;
+    let n = |store: &SampleStore| store.host_samples("h1", 0, u64::MAX / 2).unwrap().len();
+    assert_eq!(n(&store), 1);
+
+    // The disk fills: nothing is sampled, and the pause is an event once.
+    *avail.lock().unwrap() = Some(50 << 20);
+    s.tick(t0 + 15).await;
+    s.tick(t0 + 30).await;
+    assert_eq!(n(&store), 1);
+    let ev = store.host_events("h1", 0, 50).unwrap().0;
+    let paused: Vec<_> = ev
+        .iter()
+        .filter(|e| e.kind == event::SAMPLES_PAUSED)
+        .collect();
+    assert_eq!(paused.len(), 1);
+    assert!(paused[0].detail.contains("50 MB") && paused[0].detail.contains("100 MB"));
+
+    // Just over the floor is not enough (it would flap); a quarter over is.
+    *avail.lock().unwrap() = Some(110 << 20);
+    s.tick(t0 + 45).await;
+    assert_eq!(n(&store), 1);
+    *avail.lock().unwrap() = Some(125 << 20);
+    s.tick(t0 + 60).await;
+    assert_eq!(n(&store), 2);
+    let ev = store.host_events("h1", 0, 50).unwrap().0;
+    assert_eq!(
+        ev.iter()
+            .filter(|e| e.kind == event::SAMPLES_RESUMED)
+            .count(),
+        1
+    );
+
+    // A filesystem that cannot be read is not a reason to stop.
+    *avail.lock().unwrap() = None;
+    s.tick(t0 + 75).await;
+    assert_eq!(n(&store), 3);
 }

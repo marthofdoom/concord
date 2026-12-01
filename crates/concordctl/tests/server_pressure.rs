@@ -44,7 +44,9 @@ async fn pressure_commands_show_what_the_sampler_recorded() {
         InventoryConfig::default(),
     );
     poller.run_cycle().await;
-    let store = Arc::new(concord_store::Store::open(&dir.path().join("c.db")).expect("store"));
+    let store = Arc::new(
+        concord_store::SampleStore::open(&dir.path().join("samples.db"), u64::MAX).expect("store"),
+    );
     let mut sampler = Sampler::new(
         vec![SamplerHost {
             name: "h1".into(),

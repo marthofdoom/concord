@@ -397,9 +397,36 @@ rest of Concord runs as before. `oci_check_interval_secs` (top level, default
 21600, 300 to 604800) is how often every adopted guest's reference is resolved
 again.
 
-`sampler_interval_secs` (top level, default 15, 5 to 300) is how often the
+`sampler_interval_secs` (top level, default 15, 5 to 60) is how often the
 server samples every host's pressure; the host agent, where one is configured
 under `[hosts.updates]`, is asked for the host's PSI, ARC and boot id each time.
+Each tick costs PVE three calls per host (the QEMU and LXC lists and the node
+status), on top of the inventory poller's own.
+
+The pressure history is its own file, `samples.db` (0600), in `state_dir`, so
+it cannot fail OCI update records in `concord.db`. `samples_max_mb` (default
+128, 16 to 8192) is the most it may hold: over it, the oldest hourly rollups
+go, then the oldest raw samples. `samples_min_free_mb` (default 100, 16 to
+102400) is the free space on the state filesystem under which sampling stops
+(an event on every host and a log line; it resumes at a quarter above). Size it
+from the figures below (measured: about 0.95 MB per running guest per day at 15
+seconds, about 1.5 MB per host per day, 0.7 MB per guest and 0.5 MB per host for
+30 days of rollups; all scale with 15 / interval):
+
+| guests | hosts | interval | disk for 7 days raw + 30 days rollups |
+|---|---|---|---|
+| 10 | 3 | 15 s | about 110 MB |
+| 30 | 3 | 15 s | about 255 MB |
+| 60 | 3 | 15 s | about 475 MB |
+| 30 | 3 | 30 s | about 140 MB |
+| 60 | 3 | 30 s | about 260 MB |
+| 60 | 3 | 60 s | about 155 MB |
+
+With the default 128 MB budget the history of the larger rows is shorter than
+7 days (about 3.5 days of raw samples at 30 guests and 15 s, no rollups), not
+larger: raise `samples_max_mb`, or the interval, for more. The container
+template's root disk is 1 GB by default; the budget plus `concord.db` fit
+easily, and the floor stops sampling long before the disk is full.
 
 The server keeps its state in `state_dir`: `concord.db` (SQLite, 0600: image
 records, bind classes, the last registry check, every guest's update history,

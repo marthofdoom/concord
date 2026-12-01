@@ -46,19 +46,19 @@ fn window_is_open_below_and_closed_above() {
 
 #[test]
 fn no_data_is_no_verdict_not_quiet() {
-    let v = classify(&[], 10_000, IV);
+    let v = classify(&[], 10_000);
     assert_eq!(v.level, None);
     assert!(!v.long_covered);
     assert_eq!(v.long_p90, None);
     // A handful of old samples are no verdict now either.
     let s = gen(0, 100, |_| 90.0);
-    assert_eq!(classify(&s, 100_000, IV).level, None);
+    assert_eq!(classify(&s, 100_000).level, None);
 }
 
 #[test]
 fn flat_load_over_the_enter_line_is_sustained() {
     let s = gen(0, 130, |_| 60.0);
-    let v = classify(&s, at(&s), IV);
+    let v = classify(&s, at(&s));
     assert!(v.long_covered);
     assert_eq!(v.level, Some(Level::Sustained));
     assert_eq!(v.long_p90, Some(60.0));
@@ -67,10 +67,10 @@ fn flat_load_over_the_enter_line_is_sustained() {
 #[test]
 fn flat_load_under_the_enter_line_is_quiet() {
     let s = gen(0, 130, |_| 24.9);
-    assert_eq!(classify(&s, at(&s), IV).level, Some(Level::Quiet));
+    assert_eq!(classify(&s, at(&s)).level, Some(Level::Quiet));
     // Exactly the line is not over it.
     let s = gen(0, 130, |_| 25.0);
-    assert_eq!(classify(&s, at(&s), IV).level, Some(Level::Quiet));
+    assert_eq!(classify(&s, at(&s)).level, Some(Level::Quiet));
 }
 
 #[test]
@@ -82,13 +82,13 @@ fn a_synthetic_spike_is_a_spike_and_never_sustained() {
     // Right at the end of the burst, and four samples after it.
     for upto in [133, 137] {
         let end = s[upto - 1].0;
-        let v = classify(&s[..upto], end, IV);
+        let v = classify(&s[..upto], end);
         assert_ne!(v.level, Some(Level::Sustained), "at {end}");
         assert!(v.long_p90.unwrap() < ENTER_PCT, "long p90 {:?}", v.long_p90);
     }
     // While it is happening the short window sees it: that is what a spike is.
     let end = s[132].0;
-    let v = classify(&s[..133], end, IV);
+    let v = classify(&s[..133], end);
     assert_eq!(v.level, Some(Level::Spike));
     assert_eq!(v.short_p90, Some(95.0));
     // And once it has aged out of the short window it is quiet again.
@@ -99,27 +99,51 @@ fn a_synthetic_spike_is_a_spike_and_never_sustained() {
             2.0
         }
     });
-    assert_eq!(classify(&s2, at(&s2), IV).level, Some(Level::Quiet));
+    assert_eq!(classify(&s2, at(&s2)).level, Some(Level::Quiet));
 }
 
 #[test]
-fn a_burst_longer_than_a_tenth_of_the_window_is_sustained() {
-    // 14 samples of 120 is over 10 %: the p90 is the burst.
-    let s = gen(0, 121, |i| if i >= 107 { 90.0 } else { 1.0 });
-    let v = classify(&s, at(&s), IV);
-    assert_eq!(v.level, Some(Level::Sustained));
+fn a_burst_shorter_than_the_window_is_never_sustained() {
+    // 30 minutes of 1% with a pinned 95% burst at the end: from 3 minutes up
+    // to 20, it is never sustained, at the end of the burst or at any later
+    // point while it stays in the window. (A sub-window counts as hot when
+    // more than a tenth of it is, so the shortest burst that can fill all six
+    // is about 21.5 minutes: four whole slices and 45 s at each end.)
+    for burst in [13usize, 14, 40, 80] {
+        let s = gen(0, 121 + burst, |i| if i >= 121 { 95.0 } else { 1.0 });
+        for upto in [121 + burst, 121 + burst + 30, 121 + burst + 60] {
+            let tail = gen(s.last().unwrap().0 + IV, upto - s.len(), |_| 1.0);
+            let all: Vec<_> = s.iter().chain(tail.iter()).copied().collect();
+            let v = classify(&all, at(&all));
+            assert_ne!(v.level, Some(Level::Sustained), "burst {burst} upto {upto}");
+        }
+    }
+}
+
+#[test]
+fn pressure_that_fills_every_sub_window_is_sustained() {
+    // A full half hour above the line, even if each 5-minute slice only just
+    // clears it.
+    let s = gen(0, 121, |_| 26.0);
+    assert_eq!(classify(&s, at(&s)).level, Some(Level::Sustained));
+    // One slice that dips under (the oldest 5 minutes) is enough to refuse it.
+    let s = gen(0, 121, |i| if i < 25 { 5.0 } else { 90.0 });
+    assert_ne!(classify(&s, at(&s)).level, Some(Level::Sustained));
+    // The same pressure a little later has filled the window.
+    let s = gen(0, 150, |i| if i < 25 { 5.0 } else { 90.0 });
+    assert_eq!(classify(&s, at(&s)).level, Some(Level::Sustained));
 }
 
 #[test]
 fn nothing_is_sustained_until_the_long_window_is_observed() {
     // Twenty minutes of 99% is not yet a long window.
     let s = gen(0, 80, |_| 99.0);
-    let v = classify(&s, at(&s), IV);
+    let v = classify(&s, at(&s));
     assert!(!v.long_covered);
     assert_eq!(v.level, Some(Level::Spike));
     // Ten more minutes make it one.
     let s = gen(0, 121, |_| 99.0);
-    assert_eq!(classify(&s, at(&s), IV).level, Some(Level::Sustained));
+    assert_eq!(classify(&s, at(&s)).level, Some(Level::Sustained));
 }
 
 #[test]
@@ -128,13 +152,54 @@ fn a_gappy_window_is_not_covered() {
     let mut s = gen(0, 20, |_| 99.0);
     s.extend(gen(1500, 20, |_| 99.0));
     let end = at(&s);
-    let v = classify(&s, end, IV);
+    let v = classify(&s, end);
     assert!(!v.long_covered);
     assert_ne!(v.level, Some(Level::Sustained));
-    // Span is there but only a quarter of the samples are.
-    let sparse: Vec<(u64, f64)> = (0..31).map(|i| (i * 60, 99.0)).collect();
-    let v = classify(&sparse, 1800, IV);
+    // Span is there but samples are 150 s apart: gaps over two minutes.
+    let sparse: Vec<(u64, f64)> = (0..13).map(|i| (i * 150, 99.0)).collect();
+    let v = classify(&sparse, 1800);
     assert!(!v.long_covered);
+}
+
+#[test]
+fn a_sampling_outage_is_not_hidden_by_crowding() {
+    // Four samples at the start, a 14-minute outage, then the rest crowded in
+    // at 99%: more than half the window's samples, but not observed.
+    let mut s = gen(0, 4, |_| 99.0);
+    s.extend(gen(900, 61, |_| 99.0));
+    let v = classify(&s, at(&s));
+    assert!(!v.long_covered);
+    assert_ne!(v.level, Some(Level::Sustained));
+    // A single missed tick (30 s) is no outage.
+    let mut s = gen(0, 60, |_| 99.0);
+    s.extend(gen(60 * IV + IV, 61, |_| 99.0));
+    assert_eq!(classify(&s, at(&s)).level, Some(Level::Sustained));
+}
+
+#[test]
+fn verdicts_work_at_the_slowest_allowed_interval() {
+    // One sample a minute: the short window holds five.
+    let s: Vec<(u64, f64)> = (0..40).map(|i| (i * 60, 60.0)).collect();
+    let v = classify(&s, at(&s));
+    assert!(v.short_p90.is_some());
+    assert_eq!(v.level, Some(Level::Sustained));
+    let q: Vec<(u64, f64)> = (0..40).map(|i| (i * 60, 1.0)).collect();
+    assert_eq!(classify(&q, at(&q)).level, Some(Level::Quiet));
+}
+
+#[test]
+fn verdicts_do_not_depend_on_how_much_history_was_given() {
+    // Two hours at 60%, then seven hours at 15%: sustained from the first
+    // part is out of the replay's reach, so 24 hours of input and 6 hours of
+    // input give the same answer.
+    let mut s = gen(0, 480, |_| 60.0);
+    s.extend(gen(480 * IV, 7 * 240, |_| 15.0));
+    let now = at(&s);
+    let all = classify(&s, now);
+    let cut = s.partition_point(|(t, _)| *t <= now - VERDICT_HISTORY_SECS);
+    let last = classify(&s[cut..], now);
+    assert_eq!(all, last);
+    assert_eq!(all.level, Some(Level::Quiet));
 }
 
 #[test]
@@ -143,7 +208,7 @@ fn hysteresis_holds_between_exit_and_enter() {
     let mut s = gen(0, 240, |_| 60.0);
     s.extend(gen(240 * IV, 140, |_| 15.0));
     let end = at(&s);
-    let v = classify(&s, end, IV);
+    let v = classify(&s, end);
     assert_eq!(v.level, Some(Level::Sustained));
     assert!(v.long_p90.unwrap() > EXIT_PCT);
 }
@@ -153,7 +218,7 @@ fn it_leaves_sustained_once_the_window_is_under_exit() {
     let mut s = gen(0, 240, |_| 60.0);
     s.extend(gen(240 * IV, 300, |_| 3.0));
     let end = at(&s);
-    let v = classify(&s, end, IV);
+    let v = classify(&s, end);
     assert_eq!(v.level, Some(Level::Quiet));
     assert!(v.long_p90.unwrap() <= EXIT_PCT);
 }
@@ -165,7 +230,7 @@ fn hovering_at_the_enter_line_does_not_flap() {
     let s = gen(0, 400, |i| if i % 2 == 0 { 24.0 } else { 26.0 });
     let mut levels = Vec::new();
     for k in 125..400 {
-        levels.push(classify(&s[..=k], s[k].0, IV).level);
+        levels.push(classify(&s[..=k], s[k].0).level);
     }
     assert!(levels.iter().all(|l| *l == Some(Level::Sustained)));
 }
@@ -175,7 +240,7 @@ fn a_dip_inside_the_band_never_enters() {
     // Between the lines from a quiet start: not sustained, since it never
     // went over the enter line.
     let s = gen(0, 300, |_| 15.0);
-    assert_eq!(classify(&s, at(&s), IV).level, Some(Level::Quiet));
+    assert_eq!(classify(&s, at(&s)).level, Some(Level::Quiet));
 }
 
 #[test]
@@ -183,14 +248,14 @@ fn verdicts_take_the_worst_resource() {
     let calm = gen(0, 130, |_| 1.0);
     let hot = gen(0, 130, |_| 80.0);
     let now = at(&calm);
-    let v = verdicts(&calm, &calm, &hot, now, IV);
+    let v = verdicts(&calm, &calm, &hot, now);
     assert_eq!(v.io.level, Some(Level::Sustained));
     assert_eq!(v.cpu.level, Some(Level::Quiet));
     assert_eq!(v.level, Some(Level::Sustained));
-    let v = verdicts(&calm, &[], &[], now, IV);
+    let v = verdicts(&calm, &[], &[], now);
     assert_eq!(v.level, Some(Level::Quiet));
     assert_eq!(v.memory.level, None);
-    let v = verdicts(&[], &[], &[], now, IV);
+    let v = verdicts(&[], &[], &[], now);
     assert_eq!(v.level, None);
 }
 
@@ -323,7 +388,7 @@ fn stats_cover_the_window_and_verdicts_the_history() {
         })
         .collect();
     let now = 479 * 15;
-    let s = stats(&timed, now, 300, IV);
+    let s = stats(&timed, now, 300);
     assert_eq!(s.samples, 20);
     assert_eq!(s.dists.memory_some.unwrap().p90, 40.0);
     assert_eq!(s.dists.io_some, None);

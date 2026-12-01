@@ -152,6 +152,27 @@ fn notes_text(notes: &[String], out: &mut String) {
     }
 }
 
+/// Unix seconds as `2026-12-01 09:30:05Z` (Howard Hinnant's civil calendar
+/// algorithm, so this needs no date dependency).
+fn utc_text(secs: u64) -> String {
+    let z = secs / 86400 + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    let t = secs % 86400;
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z",
+        t / 3600,
+        t / 60 % 60,
+        t % 60
+    )
+}
+
 pub(super) fn host_text(p: &HostPressure) -> String {
     let mut s = format!(
         "{}: pressure over the last {} ({} samples)\n\n",
@@ -164,12 +185,15 @@ pub(super) fn host_text(p: &HostPressure) -> String {
         commitment_text(c, &mut s);
     }
     if !p.events.is_empty() {
-        s.push_str("\n\nevents, last 24h:");
+        let _ = write!(s, "\n\nevents, last 24h:");
+        if p.events_total > p.events.len() {
+            let _ = write!(s, " (newest {} of {})", p.events.len(), p.events_total);
+        }
         for e in &p.events {
             let _ = write!(
                 s,
                 "\n  {}  {}  {}",
-                e.t,
+                utc_text(e.t),
                 sanitize(&e.kind),
                 sanitize(&e.detail)
             );
@@ -244,8 +268,9 @@ mod tests {
                 threads: Some(8),
                 vcpu_ratio: Some(0.75),
             }),
+            events_total: 1,
             events: vec![HostEvent {
-                t: 5,
+                t: 1_796_113_109,
                 kind: "reboot".into(),
                 detail: "boot id\u{1b}[31m changed".into(),
             }],
@@ -274,9 +299,26 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("reboot"));
+        // Event times are readable UTC, not epoch seconds.
+        assert!(t.contains("2026-12-01 08:18:29Z  reboot"), "{t}");
+        assert!(!t.contains("1796113109"), "{t}");
         // Text from the server is never passed to the terminal as it came.
         assert!(!t.contains('\u{1b}'), "{t:?}");
         assert!(t.contains("note: x"));
+    }
+
+    #[test]
+    fn utc_text_is_the_calendar_date() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00Z");
+        assert_eq!(utc_text(951_782_400 + 86_399), "2000-02-29 23:59:59Z");
+        assert_eq!(utc_text(1_796_113_109), "2026-12-01 08:18:29Z");
+    }
+
+    #[test]
+    fn capped_events_say_how_many_there_were() {
+        let mut p = host();
+        p.events_total = 900;
+        assert!(host_text(&p).contains("events, last 24h: (newest 1 of 900)"));
     }
 
     #[test]

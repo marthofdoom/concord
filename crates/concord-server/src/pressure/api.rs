@@ -2,8 +2,9 @@
 //!
 //! Read-only, so the API gate lets read-only users through. The series is
 //! what was sampled; the verdicts are always judged on the fixed short and
-//! long windows, over a longer stretch of history than any window asked for,
-//! because "sustained" has memory (see `concord_core::pressure::classify`).
+//! long windows, over the same fixed six hours of history whatever window was
+//! asked for, because "sustained" has memory (see
+//! `concord_core::pressure::classify`).
 
 use std::sync::Arc;
 
@@ -17,25 +18,25 @@ use concord_core::pressure::{
     HostPoint, HostPressure, Psi6,
 };
 use concord_inventory::InventoryHandle;
-use concord_store::Store;
+use concord_store::SampleStore;
 use serde::Deserialize;
 
 use super::now;
 use crate::{coded, error};
 
-/// History the verdicts replay over.
-const VERDICT_HISTORY: u64 = 6 * 3600;
-/// Events shown, whatever window was asked for.
+/// Events looked at, whatever window was asked for.
 const EVENT_HISTORY: u64 = 86_400;
+/// Most events an answer carries (the newest); the answer counts the rest.
+pub const EVENTS_SHOWN: usize = 50;
 
 #[derive(Clone)]
 struct St {
-    store: Arc<Store>,
+    store: Arc<SampleStore>,
     inventory: InventoryHandle,
     interval: u64,
 }
 
-pub fn routes(store: Arc<Store>, inventory: InventoryHandle, interval_secs: u64) -> Router {
+pub fn routes(store: Arc<SampleStore>, inventory: InventoryHandle, interval_secs: u64) -> Router {
     Router::new()
         .route("/api/v1/hosts/{host}/pressure", get(host))
         .route("/api/v1/guests/{host}/{vmid}/pressure", get(guest))
@@ -84,18 +85,18 @@ async fn host(State(s): State<St>, Path(host): Path<String>, Query(q): Query<Q>)
         return error(StatusCode::NOT_FOUND, "no such host");
     };
     let at = now();
-    let from = at.saturating_sub(VERDICT_HISTORY.max(wsecs));
+    let from = at.saturating_sub(pressure::VERDICT_HISTORY_SECS.max(wsecs));
     let store = s.store.clone();
     let name = host.clone();
     let loaded = tokio::task::spawn_blocking(move || {
         Ok::<_, concord_store::StoreError>((
             store.host_samples(&name, from, at)?,
-            store.host_events(&name, at.saturating_sub(EVENT_HISTORY))?,
+            store.host_events(&name, at.saturating_sub(EVENT_HISTORY), EVENTS_SHOWN)?,
             store.last_host_event(&name, &[ev::NO_AGENT, ev::AGENT_DOWN, ev::AGENT_UP])?,
         ))
     })
     .await;
-    let (samples, events, last_agent) = match loaded {
+    let (samples, (events, events_total), last_agent) = match loaded {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return internal(e),
         Err(e) => return internal(e),
@@ -113,7 +114,7 @@ async fn host(State(s): State<St>, Path(host): Path<String>, Query(q): Query<Q>)
             arc_size: x.arc_size,
         })
         .collect();
-    let stats = pressure::stats(&timed, at, wsecs, s.interval);
+    let stats = pressure::stats(&timed, at, wsecs);
 
     let mut notes = Vec::new();
     let has_psi = samples.iter().any(|x| !x.psi.is_empty());
@@ -134,7 +135,7 @@ async fn host(State(s): State<St>, Path(host): Path<String>, Query(q): Query<Q>)
     }
     if stats.verdicts.cpu.level.is_some() && !stats.verdicts.cpu.long_covered {
         notes.push(
-            "less than the 30-minute window has been observed, so nothing can be called sustained yet"
+            "the 30-minute window has not been observed end to end (at least 90% of it, with no gap over two minutes), so nothing can be called sustained yet"
                 .into(),
         );
     }
@@ -162,6 +163,7 @@ async fn host(State(s): State<St>, Path(host): Path<String>, Query(q): Query<Q>)
         stats,
         commitment: Some(commit),
         events,
+        events_total,
         notes,
     })
     .into_response()
@@ -188,7 +190,7 @@ async fn guest(
     };
     let known = h.guests.iter().find(|g| g.vmid == vmid);
     let at = now();
-    let from = at.saturating_sub(VERDICT_HISTORY.max(wsecs));
+    let from = at.saturating_sub(pressure::VERDICT_HISTORY_SECS.max(wsecs));
     let store = s.store.clone();
     let name = host.clone();
     let samples =
@@ -216,7 +218,7 @@ async fn guest(
             mem: x.mem,
         })
         .collect();
-    let stats = pressure::stats(&timed, at, wsecs, s.interval);
+    let stats = pressure::stats(&timed, at, wsecs);
     let mut notes = Vec::new();
     if samples.is_empty() {
         notes.push("no samples of this guest: it is stopped, or not sampled yet".into());

@@ -20,7 +20,15 @@ const DEFAULT_POLL_SECS: u64 = 10;
 const DEFAULT_OCI_CHECK_SECS: u64 = 6 * 3600;
 const OCI_CHECK_SECS: std::ops::RangeInclusive<u64> = 300..=7 * 86400;
 const DEFAULT_SAMPLER_SECS: u64 = 15;
-const SAMPLER_SECS: std::ops::RangeInclusive<u64> = 5..=300;
+/// At most 60: the short pressure window (5 minutes) must hold enough samples
+/// to judge, and the long window may not have a gap over two ticks.
+const SAMPLER_SECS: std::ops::RangeInclusive<u64> = 5..=60;
+/// Disk the pressure history may use, in MB (its own database file).
+const DEFAULT_SAMPLES_MAX_MB: u64 = 128;
+const SAMPLES_MAX_MB: std::ops::RangeInclusive<u64> = 16..=8192;
+/// Sampling stops while the state filesystem has less than this free.
+const DEFAULT_SAMPLES_MIN_FREE_MB: u64 = 100;
+const SAMPLES_MIN_FREE_MB: std::ops::RangeInclusive<u64> = 16..=102_400;
 /// The platforms PVE nodes run on that Concord maps; skopeo pulls the node's own.
 const NODE_PLATFORMS: [&str; 2] = ["linux/amd64", "linux/arm64"];
 /// Far past any sensible setting; keeps arithmetic on the durations, such as
@@ -57,6 +65,10 @@ pub struct Config {
     pub oci_check_interval_secs: u64,
     /// Seconds between pressure samples of every host (CON-35).
     pub sampler_interval_secs: u64,
+    /// Most the pressure history may take on disk, in MB.
+    pub samples_max_mb: u64,
+    /// Free space on the state filesystem under which sampling pauses, in MB.
+    pub samples_min_free_mb: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -132,6 +144,8 @@ struct RawConfig {
     budget: Option<toml::Value>,
     oci_check_interval_secs: Option<u64>,
     sampler_interval_secs: Option<u64>,
+    samples_max_mb: Option<u64>,
+    samples_min_free_mb: Option<u64>,
 }
 
 // Optional so that a missing field is reported by its own path.
@@ -255,6 +269,30 @@ impl Config {
                 format!("must be {} to {}", SAMPLER_SECS.start(), SAMPLER_SECS.end()),
             ));
         }
+        let samples_max_mb = raw.samples_max_mb.unwrap_or(DEFAULT_SAMPLES_MAX_MB);
+        if !SAMPLES_MAX_MB.contains(&samples_max_mb) {
+            return Err(invalid(
+                "samples_max_mb",
+                format!(
+                    "must be {} to {}",
+                    SAMPLES_MAX_MB.start(),
+                    SAMPLES_MAX_MB.end()
+                ),
+            ));
+        }
+        let samples_min_free_mb = raw
+            .samples_min_free_mb
+            .unwrap_or(DEFAULT_SAMPLES_MIN_FREE_MB);
+        if !SAMPLES_MIN_FREE_MB.contains(&samples_min_free_mb) {
+            return Err(invalid(
+                "samples_min_free_mb",
+                format!(
+                    "must be {} to {}",
+                    SAMPLES_MIN_FREE_MB.start(),
+                    SAMPLES_MIN_FREE_MB.end()
+                ),
+            ));
+        }
         Ok(Config {
             listen: raw.listen.unwrap_or(DEFAULT_LISTEN),
             poll_interval_secs,
@@ -269,6 +307,8 @@ impl Config {
             budget,
             oci_check_interval_secs,
             sampler_interval_secs,
+            samples_max_mb,
+            samples_min_free_mb,
         })
     }
 

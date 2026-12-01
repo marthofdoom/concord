@@ -246,6 +246,7 @@ fn report_text(r: &concord_core::agent::HostFacts) -> String {
             r.mem_total_bytes.map_or("-".into(), mib)
         ),
         format!("ksm pages shared: {}", hopt(&r.ksm_pages_shared)),
+        format!("ksm saved: {}", r.ksm_saved_bytes.map_or("-".into(), mib)),
         format!(
             "zfs arc: {}",
             r.zfs_arc.as_ref().map_or("none".into(), |z| format!(
