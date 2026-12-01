@@ -1,0 +1,943 @@
+//! The appliance node card and everything read from it (`docs/APPLIANCE-API.md`):
+//! the serde types of `GET /v1/appliance` and `GET /v1/appliance/pools/importable`, a strict parser
+//! for `concord-bootctl` output, and the typed alerts the controller derives from a card.
+//!
+//! Both sides of the wire use these types. They are tolerant on read (an unknown field is ignored,
+//! so a newer appliance still parses within `api: 1`) and strict only where the contract says so:
+//! the bootctl parser. Nothing here does I/O.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::Vmid;
+
+/// The API version these types describe.
+pub const API_VERSION: u32 = 1;
+
+fn yes() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The node card
+// ---------------------------------------------------------------------------------------------
+
+/// `GET /v1/appliance`: the whole node card in one call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApplianceView {
+    pub api: u32,
+    pub version: String,
+    pub node: String,
+    #[serde(default)]
+    pub role: String,
+    pub identity: Identity,
+    pub board: Board,
+    pub bootctl_status: BootctlStatus,
+    #[serde(default)]
+    pub script_check: Option<ScriptCheck>,
+    /// Keyed by slot name (`A`, `B`).
+    #[serde(default)]
+    pub slots: BTreeMap<String, SlotInfo>,
+    pub health: Health,
+    #[serde(default)]
+    pub resources: Resources,
+    #[serde(default)]
+    pub pools: Vec<Pool>,
+    #[serde(default)]
+    pub guests: Vec<GuestEntry>,
+    /// Task ids (UPIDs) running now; opaque to the controller.
+    #[serde(default)]
+    pub tasks_running: Vec<String>,
+    /// The running or last OS update; `null` when there has never been one.
+    #[serde(default)]
+    pub update: Option<UpdateRecord>,
+    /// The emergency x86 fallback (APPLIANCE.md); absent until a fallback host is designated.
+    #[serde(default)]
+    pub fallback: Option<Fallback>,
+}
+
+/// Who a board is. The pin plus `base_mac` identify it, never its address.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Identity {
+    pub cert_fingerprint: String,
+    pub base_mac: String,
+    #[serde(default)]
+    pub machine_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Board {
+    pub profile: String,
+    pub model: String,
+    #[serde(default)]
+    pub soc: Option<String>,
+    pub arch: String,
+    #[serde(default)]
+    pub isa: Option<Isa>,
+    pub cpus: u32,
+    pub ram_bytes: u64,
+    #[serde(default)]
+    pub kvm: bool,
+    #[serde(default)]
+    pub storage: Vec<StorageDevice>,
+    #[serde(default)]
+    pub ports: Vec<Port>,
+    #[serde(default)]
+    pub usb_ports: Vec<UsbPort>,
+    #[serde(default)]
+    pub radios: Vec<Radio>,
+    #[serde(default)]
+    pub watchdog: Option<Watchdog>,
+    #[serde(default)]
+    pub bootctl: Option<BootctlCapability>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Isa {
+    pub level: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StorageDevice {
+    pub name: String,
+    /// `system` or `data`.
+    pub role: String,
+    pub transport: String,
+    pub bytes: u64,
+    #[serde(default)]
+    pub by_id: Option<String>,
+    #[serde(default)]
+    pub partitions: Vec<Partition>,
+    /// The pool this disk belongs to, when it is a member of an imported one.
+    #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
+    pub usb: Option<UsbInfo>,
+    #[serde(default)]
+    pub smart: Option<Smart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Partition {
+    pub label: String,
+    #[serde(default)]
+    pub mount: Option<String>,
+    #[serde(default)]
+    pub fs: Option<String>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub avail: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsbInfo {
+    pub vendor_id: String,
+    pub product_id: String,
+    #[serde(default)]
+    pub speed_mbps: Option<u32>,
+    #[serde(default)]
+    pub port: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Smart {
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Port {
+    /// The label on the case.
+    pub label: String,
+    pub ifname: String,
+    pub kind: String,
+    #[serde(default)]
+    pub mac: Option<String>,
+    #[serde(default)]
+    pub link: Option<String>,
+    #[serde(default)]
+    pub speed_mbps: Option<u32>,
+    /// The port guests' bridge is built over.
+    #[serde(default)]
+    pub uplink: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsbPort {
+    pub label: String,
+    pub bus: String,
+    pub max_mbps: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Radio {
+    pub ifname: String,
+    #[serde(default)]
+    pub bands: Vec<String>,
+    /// `client`, `ap` or `mesh`.
+    pub mode: String,
+    #[serde(default)]
+    pub calibration_backed_up: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Watchdog {
+    pub driver: String,
+    pub timeout_s: u32,
+}
+
+/// What the board's boot control can do: lets the controller offer only what exists.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BootctlCapability {
+    pub kind: String,
+    pub version: String,
+    #[serde(default)]
+    pub slots: Vec<String>,
+    pub trial_deadline_s: u32,
+    #[serde(default)]
+    pub commands: Vec<String>,
+}
+
+/// `concord-bootctl status`, kept verbatim as key to string so a key a newer bootctl adds
+/// survives a round trip, plus the two fields the daemon adds. The typed accessors parse on read.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BootctlStatus {
+    /// Unix seconds when the daemon read the status.
+    #[serde(default)]
+    pub read_at: Option<u64>,
+    /// `concord-boot-confirm.service` has finished; `script-check` is only trusted after that.
+    #[serde(default)]
+    pub boot_confirm_done: bool,
+    #[serde(flatten)]
+    pub keys: BTreeMap<String, String>,
+}
+
+/// An A/B slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SlotId {
+    A,
+    B,
+}
+
+impl SlotId {
+    fn parse(s: &str) -> Option<SlotId> {
+        match s {
+            "A" => Some(SlotId::A),
+            "B" => Some(SlotId::B),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SlotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SlotId::A => "A",
+            SlotId::B => "B",
+        })
+    }
+}
+
+/// Which copy of the boot script the bootloader ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootSrc {
+    /// `boot.scr`: normal.
+    Main,
+    /// `boot.scr.bak`: U-Boot could not run `boot.scr`.
+    Bak,
+    /// The raw copy on boot1: as `Bak`, and every `update-script` candidate fails.
+    Raw,
+    /// A value a newer bootctl reports.
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootState {
+    Valid,
+    /// No valid state sector on the state device.
+    Invalid,
+    Other(String),
+}
+
+impl BootctlStatus {
+    pub fn from_text(text: &str) -> Result<Self, BootctlParseError> {
+        Ok(BootctlStatus {
+            read_at: None,
+            boot_confirm_done: false,
+            keys: parse_bootctl(text)?,
+        })
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.keys.get(key).map(String::as_str)
+    }
+
+    /// `None` when the board booted from removable media (`usb`) or the key is absent.
+    pub fn booted_slot(&self) -> Option<SlotId> {
+        SlotId::parse(self.get("booted_slot")?)
+    }
+
+    /// The slot the running system was booted as a trial.
+    pub fn booted_trial(&self) -> bool {
+        self.get("booted_trial") == Some("1")
+    }
+
+    pub fn booted_src(&self) -> Option<BootSrc> {
+        Some(match self.get("booted_src")? {
+            "main" => BootSrc::Main,
+            "bak" => BootSrc::Bak,
+            "raw" => BootSrc::Raw,
+            o => BootSrc::Other(o.to_string()),
+        })
+    }
+
+    pub fn state(&self) -> Option<BootState> {
+        Some(match self.get("state")? {
+            "valid" => BootState::Valid,
+            "invalid" => BootState::Invalid,
+            o => BootState::Other(o.to_string()),
+        })
+    }
+
+    /// The confirmed active slot. `None` when the state is invalid.
+    pub fn active(&self) -> Option<SlotId> {
+        SlotId::parse(self.get("active")?)
+    }
+
+    /// The slot set to be tried on the next boot (`-` means none).
+    pub fn trial(&self) -> Option<SlotId> {
+        SlotId::parse(self.get("trial")?)
+    }
+
+    pub fn trial_tries_left(&self) -> Option<u32> {
+        self.get("trial_tries_left")?.parse().ok()
+    }
+
+    pub fn unconfirmed_boots(&self) -> Option<u32> {
+        self.get("unconfirmed_boots")?.parse().ok()
+    }
+
+    /// The slot whose last trial failed and has not been acknowledged.
+    pub fn last_trial_failed(&self) -> Option<SlotId> {
+        SlotId::parse(self.get("last_trial_failed")?)
+    }
+
+    pub fn auto_switched(&self) -> bool {
+        self.get("auto_switched") == Some("yes")
+    }
+
+    /// `pending`, `running` or `failed` while a boot-script candidate exists.
+    pub fn script_candidate(&self) -> Option<&str> {
+        self.get("script_candidate").filter(|v| *v != "-")
+    }
+}
+
+/// The result of `concord-bootctl script-check`: the three copies of the confirmed boot script.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScriptCheck {
+    pub ok: bool,
+    /// `ok` or `bad`.
+    pub boot_scr: String,
+    pub boot_scr_bak: String,
+    pub raw: String,
+    /// `unreadable` (partition 1 needs repair) or `busy` (mounted elsewhere; ask again). Only set
+    /// when the partition could not be checked.
+    #[serde(default)]
+    pub boot_partition: Option<String>,
+    #[serde(default)]
+    pub checked_at: Option<u64>,
+}
+
+impl ScriptCheck {
+    /// Parse `script-check` stdout: one `<copy>=<ok|bad>` line per copy, each followed by
+    /// ` sha256=<16 hex>` or ` (absent)`, and a `boot_partition=<why>` line when the partition
+    /// could not be read. `ok` is derived the way bootctl derives its exit status.
+    pub fn from_text(text: &str) -> Result<Self, BootctlParseError> {
+        let (mut m, mut k, mut r, mut part) = (None, None, None, None);
+        for (n, line) in lines(text) {
+            let (key, val) = split_kv(n, line)?;
+            let word = val.split(' ').next().unwrap_or("");
+            let rest = val[word.len()..].trim_start();
+            let copy = |slot: &mut Option<String>| -> Result<(), BootctlParseError> {
+                if !matches!(word, "ok" | "bad") {
+                    return Err(BootctlParseError::new(
+                        n,
+                        format!("{key}: expected ok or bad"),
+                    ));
+                }
+                let tail_ok = rest.is_empty()
+                    || rest == "(absent)"
+                    || rest
+                        .strip_prefix("sha256=")
+                        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                if !tail_ok {
+                    return Err(BootctlParseError::new(
+                        n,
+                        format!("{key}: unexpected {rest:?}"),
+                    ));
+                }
+                if slot.replace(word.to_string()).is_some() {
+                    return Err(BootctlParseError::new(n, format!("duplicate key {key}")));
+                }
+                Ok(())
+            };
+            match key {
+                "boot.scr" => copy(&mut m)?,
+                "boot.scr.bak" => copy(&mut k)?,
+                "raw" => copy(&mut r)?,
+                "boot_partition" => {
+                    if !matches!(val, "unreadable" | "busy") {
+                        return Err(BootctlParseError::new(
+                            n,
+                            format!("boot_partition: unknown reason {val:?}"),
+                        ));
+                    }
+                    if part.replace(val.to_string()).is_some() {
+                        return Err(BootctlParseError::new(n, "duplicate key boot_partition"));
+                    }
+                }
+                _ => return Err(BootctlParseError::new(n, format!("unknown key {key:?}"))),
+            }
+        }
+        let missing = |k: &str| BootctlParseError::new(0, format!("missing {k} line"));
+        let boot_scr = m.ok_or_else(|| missing("boot.scr"))?;
+        let boot_scr_bak = k.ok_or_else(|| missing("boot.scr.bak"))?;
+        let raw = r.ok_or_else(|| missing("raw"))?;
+        let ok = boot_scr == "ok" && boot_scr_bak == "ok" && raw == "ok" && part.is_none();
+        Ok(ScriptCheck {
+            ok,
+            boot_scr,
+            boot_scr_bak,
+            raw,
+            boot_partition: part,
+            checked_at: None,
+        })
+    }
+
+    /// Names of the copies that are damaged or missing.
+    pub fn bad_copies(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.boot_scr != "ok" {
+            v.push("boot.scr");
+        }
+        if self.boot_scr_bak != "ok" {
+            v.push("boot.scr.bak");
+        }
+        if self.raw != "ok" {
+            v.push("raw");
+        }
+        v
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SlotInfo {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub image_sha256: Option<String>,
+    #[serde(default)]
+    pub installed_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub healthy: bool,
+    /// `/run/concord/healthy` exists.
+    #[serde(default)]
+    pub healthy_file: bool,
+    #[serde(default)]
+    pub since: Option<u64>,
+    #[serde(default)]
+    pub checks: Vec<HealthCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HealthCheck {
+    pub name: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// The memory budget, in bytes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Resources {
+    #[serde(default)]
+    pub mem_total: u64,
+    #[serde(default)]
+    pub os_used: u64,
+    #[serde(default)]
+    pub agent_rss: u64,
+    #[serde(default)]
+    pub arc_max: u64,
+    #[serde(default)]
+    pub arc_size: u64,
+    #[serde(default)]
+    pub zram_bytes: u64,
+    #[serde(default)]
+    pub guests_maxmem_sum: u64,
+    #[serde(default)]
+    pub unallocated: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pool {
+    pub name: String,
+    pub guid: String,
+    /// ONLINE, DEGRADED, FAULTED, UNAVAIL, ...
+    pub state: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub alloc: u64,
+    #[serde(default)]
+    pub free: u64,
+    #[serde(default)]
+    pub frag: Option<u32>,
+    #[serde(default)]
+    pub scan: Option<Scan>,
+    #[serde(default)]
+    pub vdevs: Vec<Vdev>,
+    #[serde(default)]
+    pub zfs_version: Option<String>,
+    /// Information only: there is no upgrade endpoint.
+    #[serde(default)]
+    pub upgrade_available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scan {
+    /// `scrub` or `resilver`.
+    pub func: String,
+    /// `scanning`, `finished`, `canceled`, ...
+    pub state: String,
+    #[serde(default)]
+    pub end: Option<u64>,
+    #[serde(default)]
+    pub errors: u64,
+}
+
+/// A vdev group (`name`, with `children`) or a disk (`by_id`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Vdev {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub by_id: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub read: u64,
+    #[serde(default)]
+    pub write: u64,
+    #[serde(default)]
+    pub cksum: u64,
+    #[serde(default)]
+    pub children: Vec<Vdev>,
+}
+
+impl Vdev {
+    fn label(&self) -> &str {
+        self.by_id
+            .as_deref()
+            .or(self.name.as_deref())
+            .unwrap_or("?")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GuestEntry {
+    pub vmid: Vmid,
+    pub arch: String,
+    #[serde(default)]
+    pub critical_hint: bool,
+    #[serde(default)]
+    pub hardware: Vec<HardwareItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HardwareItem {
+    /// The guest config key: `mp0`, `dev0`, ...
+    pub key: String,
+    /// `zfs_dataset`, `device`, ...
+    pub kind: String,
+    #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
+    pub dataset: Option<String>,
+    /// `/dev/disk/by-id` names of the disks behind it.
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    /// Accepted; the image has not been installed.
+    Open,
+    /// The image is written and verified in the target slot.
+    Installed,
+    /// The trial boot has been requested and the board is rebooting.
+    Rebooting,
+    /// Booted the target slot and confirmed.
+    Succeeded,
+    /// The target slot failed its trial and the old slot is running.
+    RolledBack,
+    /// Cancelled before the reboot.
+    Cancelled,
+    /// A newer appliance reports a state this controller does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl UpdateState {
+    /// The record is closed: a new update may start.
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            UpdateState::Succeeded | UpdateState::RolledBack | UpdateState::Cancelled
+        )
+    }
+}
+
+/// A running or last OS update (`/state/concord/update.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRecord {
+    pub id: String,
+    pub version: String,
+    pub target_slot: SlotId,
+    pub state: UpdateState,
+    #[serde(default)]
+    pub image_sha256: Option<String>,
+    /// The `osupdate` task, once the trial has been requested.
+    #[serde(default)]
+    pub upid: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// The emergency x86 fallback of this appliance. No behaviour hangs on it here; it is reported
+/// so the card can say each guest is "tied, with emergency fallback to <host>".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fallback {
+    /// The designated x86 PVE host, as the controller names it.
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub twins: Vec<Twin>,
+}
+
+/// The stopped x86 twin of one appliance guest on the fallback host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Twin {
+    pub vmid: Vmid,
+    pub present: bool,
+    /// Unix seconds of the last config-set sync.
+    #[serde(default)]
+    pub last_config_sync: Option<u64>,
+    /// Seconds since that sync, when it was computed.
+    #[serde(default)]
+    pub age_s: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /v1/appliance/pools/importable
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImportablePool {
+    pub name: String,
+    pub guid: String,
+    pub state: String,
+    #[serde(default)]
+    pub last_hostname: Option<String>,
+    #[serde(default)]
+    pub last_hostid: Option<String>,
+    pub cleanly_exported: bool,
+    #[serde(default)]
+    pub vdevs: Vec<ImportableVdev>,
+    #[serde(default)]
+    pub features_unsupported: Vec<String>,
+    #[serde(default)]
+    pub ddt_entries: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImportableVdev {
+    pub by_id: String,
+    #[serde(default)]
+    pub serial: Option<String>,
+    /// The disk is attached now.
+    #[serde(default = "yes")]
+    pub present: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The strict bootctl parser
+// ---------------------------------------------------------------------------------------------
+
+/// A line the parser refused. `line` is 1-based; 0 means the text as a whole (a line is missing).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("bootctl output line {line}: {msg}")]
+pub struct BootctlParseError {
+    pub line: usize,
+    pub msg: String,
+}
+
+impl BootctlParseError {
+    fn new(line: usize, msg: impl Into<String>) -> Self {
+        BootctlParseError {
+            line,
+            msg: msg.into(),
+        }
+    }
+}
+
+/// Non-blank lines with their 1-based numbers. Trailing `\r` is not tolerated: bootctl never
+/// writes one, so one means the text was mangled on the way.
+fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split('\n')
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .filter(|(_, l)| !l.is_empty())
+}
+
+fn split_kv(n: usize, line: &str) -> Result<(&str, &str), BootctlParseError> {
+    let Some((k, v)) = line.split_once('=') else {
+        return Err(BootctlParseError::new(
+            n,
+            format!("not key=value: {line:?}"),
+        ));
+    };
+    let key_ok = !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.');
+    if !key_ok {
+        return Err(BootctlParseError::new(n, format!("bad key {k:?}")));
+    }
+    if v.contains('\r') || v.contains('\0') {
+        return Err(BootctlParseError::new(n, "control character in value"));
+    }
+    Ok((k, v))
+}
+
+/// Parse `concord-bootctl status` output: one `key=value` per line, keys lowercase letters,
+/// digits and `_`, the value everything after the first `=` (it may be empty). Blank lines are
+/// skipped. Unknown keys are kept. A line that is not `key=value`, an invalid key or a repeated
+/// key is an error naming the line: the board's state is never guessed at.
+pub fn parse_bootctl(text: &str) -> Result<BTreeMap<String, String>, BootctlParseError> {
+    let mut out = BTreeMap::new();
+    for (n, line) in lines(text) {
+        let (k, v) = split_kv(n, line)?;
+        if k.contains('.') {
+            return Err(BootctlParseError::new(n, format!("bad key {k:?}")));
+        }
+        if out.insert(k.to_string(), v.to_string()).is_some() {
+            return Err(BootctlParseError::new(n, format!("duplicate key {k}")));
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Alerts (the F7 table)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertLevel {
+    Warning,
+    Alert,
+    Critical,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AlertKind {
+    /// The bootloader ran `bak` or `raw` instead of `boot.scr`.
+    BootScriptFallback { src: String },
+    /// A copy of the boot script is damaged, or partition 1 could not be checked.
+    ScriptCheck {
+        bad: Vec<String>,
+        partition: Option<String>,
+    },
+    /// The last OS update trial failed and was rolled back; acknowledge to clear.
+    TrialFailed { slot: SlotId },
+    /// The board switched slots by itself; acknowledge to clear.
+    AutoSwitched,
+    /// The board booted without confirming, this many times in a row.
+    UnconfirmedBoots { count: u32 },
+    /// No valid boot state on the board.
+    StateInvalid,
+    /// A pool is DEGRADED or FAULTED; `devices` names the disks that are not online.
+    PoolUnhealthy {
+        pool: String,
+        state: String,
+        devices: Vec<String>,
+    },
+    /// A health check is failing.
+    HealthCheck { name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alert {
+    pub level: AlertLevel,
+    pub kind: AlertKind,
+    /// A sentence for the operator.
+    pub message: String,
+    /// The alert can be cleared with the Ack action.
+    pub ackable: bool,
+}
+
+fn offline_devices(v: &Vdev, out: &mut Vec<String>) {
+    if v.children.is_empty() {
+        if v.state != "ONLINE" {
+            out.push(v.label().to_string());
+        }
+    } else {
+        for c in &v.children {
+            offline_devices(c, out);
+        }
+    }
+}
+
+/// Derive the alerts a node card calls for (APPLIANCE-API.md, "Alerts"), most severe first. Pure:
+/// the same card always yields the same list, so the controller can compare lists to see change.
+pub fn alerts(view: &ApplianceView) -> Vec<Alert> {
+    let mut out = Vec::new();
+    let b = &view.bootctl_status;
+
+    match b.booted_src() {
+        None | Some(BootSrc::Main) => {}
+        Some(src) => {
+            let (name, why) = match &src {
+                BootSrc::Bak => (
+                    "bak".to_string(),
+                    "U-Boot could not run boot.scr and ran its backup copy",
+                ),
+                BootSrc::Raw => (
+                    "raw".to_string(),
+                    "U-Boot could not run boot.scr or its backup and ran the raw copy; every update-script candidate will fail",
+                ),
+                BootSrc::Other(o) => (o.clone(), "the boot script came from an unknown copy"),
+                BootSrc::Main => unreachable!(),
+            };
+            out.push(Alert {
+                level: AlertLevel::Warning,
+                kind: AlertKind::BootScriptFallback { src: name },
+                message: why.to_string(),
+                ackable: false,
+            });
+        }
+    }
+
+    if let Some(sc) = &view.script_check {
+        if !sc.ok {
+            let bad: Vec<String> = sc.bad_copies().iter().map(|s| s.to_string()).collect();
+            let mut message = if bad.is_empty() {
+                "the boot script check failed".to_string()
+            } else {
+                format!("damaged boot script copy: {}", bad.join(", "))
+            };
+            match sc.boot_partition.as_deref() {
+                Some("unreadable") => {
+                    message.push_str("; partition 1 is unreadable and needs repair")
+                }
+                Some("busy") => message.push_str("; partition 1 is busy, ask again"),
+                Some(o) => message.push_str(&format!("; partition 1: {o}")),
+                None => {}
+            }
+            out.push(Alert {
+                level: AlertLevel::Warning,
+                kind: AlertKind::ScriptCheck {
+                    bad,
+                    partition: sc.boot_partition.clone(),
+                },
+                message,
+                ackable: false,
+            });
+        }
+    }
+
+    if let Some(slot) = b.last_trial_failed() {
+        out.push(Alert {
+            level: AlertLevel::Alert,
+            kind: AlertKind::TrialFailed { slot },
+            message: format!("update to slot {slot} rolled back"),
+            ackable: true,
+        });
+    }
+    if b.auto_switched() {
+        out.push(Alert {
+            level: AlertLevel::Alert,
+            kind: AlertKind::AutoSwitched,
+            message: "the board switched slots by itself".to_string(),
+            ackable: true,
+        });
+    }
+    if let Some(count) = b.unconfirmed_boots().filter(|c| *c > 0) {
+        out.push(Alert {
+            level: AlertLevel::Warning,
+            kind: AlertKind::UnconfirmedBoots { count },
+            message: format!("{count} boot(s) not confirmed"),
+            ackable: false,
+        });
+    }
+    if b.state() == Some(BootState::Invalid) {
+        out.push(Alert {
+            level: AlertLevel::Critical,
+            kind: AlertKind::StateInvalid,
+            message: "no valid boot state on the board".to_string(),
+            ackable: false,
+        });
+    }
+
+    for p in &view.pools {
+        if matches!(p.state.as_str(), "DEGRADED" | "FAULTED") {
+            let mut devices = Vec::new();
+            for v in &p.vdevs {
+                offline_devices(v, &mut devices);
+            }
+            let named = if devices.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", devices.join(", "))
+            };
+            out.push(Alert {
+                level: AlertLevel::Alert,
+                kind: AlertKind::PoolUnhealthy {
+                    pool: p.name.clone(),
+                    state: p.state.clone(),
+                    devices,
+                },
+                message: format!("pool {} is {}{named}", p.name, p.state),
+                ackable: false,
+            });
+        }
+    }
+
+    for c in view.health.checks.iter().filter(|c| !c.ok) {
+        out.push(Alert {
+            level: AlertLevel::Alert,
+            kind: AlertKind::HealthCheck {
+                name: c.name.clone(),
+            },
+            message: format!("health check {} failing: {}", c.name, c.detail),
+            ackable: false,
+        });
+    }
+
+    out.sort_by_key(|a| std::cmp::Reverse(a.level));
+    out
+}
+
+#[cfg(test)]
+mod tests;

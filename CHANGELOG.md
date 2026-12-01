@@ -121,6 +121,9 @@ agent facts. Nothing here moves a guest yet: the preflight only reads.
   guest page. The `term` is stored for the future election (CON-17), and
   survives release and break, so a grant never moves a guest's term backwards;
   nothing else uses it yet.
+- Appliance API contract (`docs/APPLIANCE-API.md`) and `concord_core::appliance`: serde types for the
+  appliance node card and importable pools, a strict `concord-bootctl` output parser, and the typed alerts
+  derived from a card. Types and docs only; no server or agent behaviour changes.
 - Placement and pinning: per-guest `prefer`, `hard` and `anti` rules, and
   automatic rules derived from what ties a guest to its host (passthrough,
   host paths and devices, HA, replication). One evaluator decides whether a

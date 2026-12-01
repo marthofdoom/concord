@@ -1,7 +1,8 @@
 # Island appliance
 
-A specification, not a description: nothing here is built. It is written for
-whoever builds it, who should read [ARCHITECTURE.md](ARCHITECTURE.md) first.
+A specification, not a description: parts of it are built on the first board and the rest is not. It is
+written for whoever builds it, who should read [ARCHITECTURE.md](ARCHITECTURE.md) first. The wire contract
+between the controller and an appliance is [APPLIANCE-API.md](APPLIANCE-API.md).
 
 ## Why it exists
 
@@ -33,14 +34,19 @@ flexible. It is not a cheaper PVE host and does not grow into one.
 
 ## What it is not
 
-- Not a place for movable guests. A guest that does not depend on the
-  appliance's own hardware is refused there with a reason, because putting it
-  there pins it for nothing.
+- Not a place for guests that need more than the board has. It also hosts
+  **free-floating guests** (network mounts only, no local hardware) that are
+  very light, or that an operator targets there explicitly, within the board's
+  RAM, CPU and virtualization limits; guests tied to the appliance's hardware
+  keep priority for its resources. A guest must match the board's CPU
+  architecture, so a free-floating arm64 guest can only move or be restored to
+  another arm64 target. With a single arm64 appliance it is pinned in practice,
+  and Concord shows its availability that way instead of implying it can move.
 - Not highly available. Its guests are, by definition, tied to it; when it is
   down they are down, and Concord reports that instead of trying to restore
   them elsewhere.
 - Not a backup target. Its guests' backups go to a full host, under the usual
-  rule that backups never live only where the guest runs.
+  rule that backups never live only where the guest runs (see [Backups](#backups)).
 - Not a Concord controller. It holds no lease and acts on no host.
 
 ## Membership and the vote
@@ -79,9 +85,10 @@ than the fence deadline, whatever the vote says.
   virtualization available. Where it does not, VMs are not offered:
   `NotSupported` with that reason, not slow emulation pretending to be support.
 - Guests must match the appliance's CPU architecture. A guest image built for
-  another architecture is refused at creation; moving a critical service onto
-  the appliance therefore usually means rebuilding it for that architecture, and
-  carrying over its configuration and data, not its disk.
+  another architecture is refused at creation (the create call answers 422 with
+  the reason); moving a service onto the appliance therefore means rebuilding it
+  for that architecture, and carrying over its configuration and data, not its
+  disk. Placement denies a target whose architecture differs from the guest's.
 - Hardware is passed to a guest explicitly (a USB device, a block device, a
   dataset path), and that passthrough is what marks the guest as critical.
 - Concord's normal features apply where they make sense: inventory, expected
@@ -90,19 +97,27 @@ than the fence deadline, whatever the vote says.
 
 ## The control interface
 
-Concord drives full hosts through Proxmox's API. The appliance has none, so it
-exposes its own small HTTPS API, authenticated and pinned the same way as a PVE
-host: a read-only token for inventory, a separate one for actions, and a
-certificate fingerprint pinned at enrolment.
+Concord drives full hosts through Proxmox's API. The appliance has none, so its
+daemon (`concord-agent` with `role = "appliance"`, the same binary as on a PVE
+host) serves a small HTTPS API on port 8017, specified in
+[APPLIANCE-API.md](APPLIANCE-API.md): authenticated with two bearer tokens (a
+read-only one for inventory, a separate one for actions) and pinned by the
+certificate fingerprint recorded at enrolment.
 
-- It covers only what the appliance can do: list guests and their status, read a
-  guest's config, start, stop, and the steps the OCI update needs.
-- Where it mirrors a PVE operation, it uses the same meaning, so Concord's
-  inventory and expected-state code treat it as one more kind of host rather
-  than a special case. Where it cannot match PVE, it says so in the response
+- It mirrors the PVE read paths the inventory, the sampler and task waiting
+  already use, with PVE's field names and `{"data": ...}` envelope, so the
+  controller treats the appliance as one more kind of host through a thin
+  client. Anything that is not PVE's goes to separate `/v1/appliance` endpoints,
+  never into the PVE-shaped config.
+- It adds the appliance-only surface: the node card (board, ports, storage,
+  A/B slots, health, memory budget, pools, hardware per guest), pool import,
+  export and scrub, and the OS update flow.
+- Where it cannot match PVE it says so with `501 not_supported` and the reason,
   instead of approximating.
-- It is versioned from the first release, because appliances will be updated
-  less often than the controller.
+- It is versioned from the first release (`api: 1`, additive within v1),
+  because appliances are updated less often than the controller.
+- The appliance does not know about dependents. The controller refuses or
+  drains before it acts.
 
 ## Storage
 
@@ -110,7 +125,21 @@ certificate fingerprint pinned at enrolment.
   on the attached hardware.
 - **OpenZFS** is supported, so an existing pool can be imported unchanged and a
   file server can move by exporting the pool on its old host and importing it
-  here. The ARC is capped by default to suit the RAM.
+  here. The ARC is capped by default to suit the RAM, and a monthly scrub runs
+  from a timer (the controller pauses a running scrub before any OS update).
+- **The daemon imports pools itself**, at boot for the pools listed as expected
+  and on request through the API, always by `/dev/disk/by-id` with the altroot
+  `/pool` and no cache file. Nothing is ever forced, upgraded or changed: no
+  pool or dataset property is touched, so a pool exported from the appliance
+  imports back on its old host unchanged. An import is refused when a disk is
+  missing, the pool uses a feature the appliance's ZFS lacks, it carries a
+  deduplication table (fatal on this little RAM), or it was not cleanly
+  exported.
+- Datasets therefore mount under `/pool/<their own mountpoint>`. `/pool` is a
+  small memory-backed mount in the image, so ZFS can create the mountpoints on
+  the read-only root. A guest's binds name a dataset by identity, never by path.
+- A guest's root filesystem is a dataset in the pool, not on the board's flash:
+  the flash holds the board's identity and must neither fill nor wear.
 - Scrubs and pool health are reported to Concord like any other health check,
   and a degraded pool is a GUI warning with the device named.
 - Other filesystems on attached disks are allowed. Storage is detected, not
@@ -124,12 +153,81 @@ certificate fingerprint pinned at enrolment.
   board boots the previous slot. This is the same promise as Concord's own
   container upgrade, made at the OS level because nobody may be near a serial
   console when it fails.
+- **Updates are driven through the API** (stage, stream the image, trial,
+  cancel, acknowledge, revert; see [APPLIANCE-API.md](APPLIANCE-API.md#os-update-action-token-one-at-a-time)).
+  The appliance refuses an update while a guest task or a scrub runs or a
+  trial is pending; the controller adds its own refusals (the vote, a critical
+  guest with live dependents).
+- **The health gate that ends a trial never depends on a pool or on a guest.**
+  It checks only the image's own parts: `/state`, the configuration and
+  tokens, the API answering through its own certificate, the cgroups and LXC
+  tools, and the `zfs` and `tun` modules. A failed disk, hub or enclosure must
+  never roll back the OS or loop the boot, since another slot cannot fix a
+  disk. Pool state and guest start are reported and alerted instead, and a
+  manual **revert** to the previous slot covers an image that confirmed and
+  then broke something the gate ignores.
 - Read-only root where the board allows it, so a power cut cannot corrupt the
   system.
 - Serial console on by default, since these boards often have no display.
-- Network: static address by default. A file server must not depend on another
-  machine to get its address at boot.
+- Network: every port is a DHCP client (the owner's ruling), with a reservation
+  for the host. Guests attach to a bridge built over the board's designated
+  uplink port, which keeps that port's MAC so its lease does not change; a guest
+  that serves others (a file server) also sets its own address statically, so
+  it never waits on DHCP.
 - SSH by key only. No password login over the network.
+
+## Enrolment
+
+A new board is enrolled from its serial console or SSH with
+`concord-agent init --role appliance`. The board generates its own TLS key and
+certificate; the **controller** generates both API tokens and gives the board
+only their hashes, so no secret crosses the serial relay or an SSH log. The
+controller records the certificate fingerprint and the board's base MAC, which
+together are its identity (never its address). Secrets are stored in the
+owner's secret store, never in chat. The wire details are in
+[APPLIANCE-API.md](APPLIANCE-API.md#authentication). Enrolment over a serial
+link alone, when no network exists yet, is a later addition.
+
+## Backups
+
+The appliance has no `vzdump`. Its guests are backed up through PBS once PBS
+exists: a local copy plus a network copy on another host, which keeps the rule
+that backups never live only where the guest runs. Until then the recovery
+points are the dataset snapshots taken before each step of a change, and an
+off-pool copy of each guest's configuration set. A capability that needs a
+backup (the OCI restore point's "recent backup" leg) answers `not_supported`
+with that reason until then.
+
+## Emergency x86 fallback
+
+Every appliance has a one-button emergency x86 fallback: if the appliance's
+hardware fails, Concord can deploy its guests on a designated full host, as a
+container or a VM.
+
+- Each appliance has a **designated fallback host**, an x86 PVE host the
+  operator sets.
+- For each appliance guest Concord keeps an **x86 twin**: an x86_64 build of the
+  same guest (built by the same conversion tooling in reverse, or the original
+  of a guest that was migrated, which is kept for a long time) stored
+  **stopped** on the fallback host and never started while the appliance copy
+  exists.
+- Concord keeps each twin's configuration set current (service configuration
+  and databases, VPN state, hostname, MAC and address), on a schedule and after
+  every change, so the twin comes up as the same service.
+- **Deploy emergency fallback** is one confirmed, admin-only action in the
+  appliance card and in `concordctl appliance fallback --host H`. It is fenced:
+  the appliance must be fenced or confirmed off before a twin starts, because
+  two copies of one identity and address must never run. For hardware the guest
+  needs (a USB disk enclosure) it stops at the same **owner hand-off
+  checkpoint** as a migration ("move the disks to the fallback host, then
+  confirm"); then it imports the pool, re-binds, starts the twin, re-points
+  dependents and verifies. When the appliance returns, the normal migration
+  moves the guest back.
+- Placement shows an appliance guest as tied, with its emergency fallback host,
+  not as plainly tied. The node card reports the designated host and each
+  twin's presence and config-sync age (`fallback` in
+  [APPLIANCE-API.md](APPLIANCE-API.md#the-node-card-get-v1appliance-inventory-token)); the orchestration itself
+  is a later piece of work.
 
 ## Building and flashing
 
