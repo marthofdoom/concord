@@ -888,8 +888,11 @@ pub enum ImportKind {
 /// Written by a host for every pool import it performs (boot normal or forced, API import,
 /// takeover), persisted (appliances in `/state/concord/import-reports/`, PVE hosts in their
 /// agent's store) and kept until the controller acknowledges it, so a daemon restart or a
-/// controller that was down loses nothing. `seq` is monotonic per host (across pools), so a
-/// controller can tell what it has ingested; `at` is unix seconds.
+/// controller that was down loses nothing. `seq` is monotonic per host (across pools) and is for
+/// ingest and acknowledgement only, so a controller can tell what it has ingested; it is stored
+/// beside the hostid and lost only together with it, so a host never restarts at 1 under the
+/// same hostid. `at` is unix seconds on the host's own clock and is information only: a board
+/// has no reliable clock before NTP. Ownership is ordered by `txg`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
     pub guid: String,
@@ -898,13 +901,36 @@ pub struct ImportReport {
     pub kind: ImportKind,
     pub seq: u64,
     pub at: u64,
+    /// The pool's transaction group read right after the import (`zdb -u <pool>`, the "txg"
+    /// of the current uberblock; see APPLIANCE-API.md "Import reports"). Every import starts
+    /// from the newest uberblock on the disks and a suspended pool writes nothing, so the
+    /// host that imported later always reports the higher one. Absent from a host that could
+    /// not read it (an older agent): such a report never changes the owner across hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txg: Option<u64>,
+}
+
+/// What [`PoolOwnership::apply`] did with a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// The record changed (a new owner, or a newer import by the same owner).
+    Applied,
+    /// Stale, replayed or not newer; nothing changed and nothing needs attention.
+    Ignored,
+    /// A report from another host that cannot be ordered: it, or the record, has no txg. The
+    /// record is unchanged; the controller alerts, because the owner may now be wrong.
+    Unordered,
+    /// Two different hosts report the same txg: both imported the same on-disk state, which only
+    /// a pool reachable by more than one host allows. The record is unchanged and the controller
+    /// alerts (fence evidence decides which host keeps the pool).
+    SplitBrain,
 }
 
 /// Who owns a pool, as the CONTROLLER records it, keyed by pool guid in its state store. The
 /// board keeps no such marker and never serves one: "taken over elsewhere" means this record's
 /// `owner_hostid` differs from the asking host's hostid. The owner changes only through
-/// [`PoolOwnership::apply`] on an [`ImportReport`] newer than the record, never from which host
-/// lists the pool imported (in the stale-host case both do).
+/// [`PoolOwnership::apply`] on an [`ImportReport`] with a higher txg than the record, never from
+/// which host lists the pool imported (in the stale-host case both do).
 /// `previous_confirmed` is set when the previous host reports the pool not imported.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolOwnership {
@@ -912,16 +938,18 @@ pub struct PoolOwnership {
     pub owner_host: String,
     pub previous_hostid: Option<String>,
     pub previous_host: Option<String>,
-    /// Unix seconds of the import that made `owner_hostid` the owner.
+    /// Unix seconds (the owner's clock) of the import that made `owner_hostid` the owner;
+    /// information only.
     pub at: u64,
     /// The previous host reported the pool is not imported there.
     pub previous_confirmed: bool,
-    /// `seq` of that import in the owner's own sequence.
-    pub owner_seq: u64,
+    /// The pool's txg at that import; `None` when the report that created the record had none.
+    pub owner_txg: Option<u64>,
 }
 
 impl PoolOwnership {
-    /// The record for a pool with no record yet.
+    /// The record for a pool with no record yet (there is no owner to change, so a report
+    /// without a txg may start one).
     pub fn from_report(report: &ImportReport) -> Self {
         PoolOwnership {
             owner_hostid: report.hostid.clone(),
@@ -930,7 +958,7 @@ impl PoolOwnership {
             previous_host: None,
             at: report.at,
             previous_confirmed: false,
-            owner_seq: report.seq,
+            owner_txg: report.txg,
         }
     }
 
@@ -939,21 +967,39 @@ impl PoolOwnership {
         !self.previous_confirmed && self.previous_hostid.as_deref() == Some(hostid)
     }
 
-    /// Apply `report` if it is newer than this record; true when the record changed. Newer means:
-    /// from the current owner, a higher `seq`; from any other host (whose sequence is not
-    /// comparable), a later `at`. A replayed or stale report (a host that was cut off and
-    /// reports late) changes nothing, so reports can arrive in any order and more than once.
+    /// Apply `report` if its txg is higher than the record's. Every report is ordered by txg,
+    /// the same host included, never by `seq` or `at`. A replayed or stale report (a host that
+    /// was cut off and reports late) is [`ApplyOutcome::Ignored`], so reports can arrive in any
+    /// order and more than once. A report from another host without a comparable txg (its own
+    /// or the record's missing) never changes the owner ([`ApplyOutcome::Unordered`]); the same
+    /// host's report without a txg changes nothing; the same host's first txg is recorded. The
+    /// same txg from two different hosts is [`ApplyOutcome::SplitBrain`] and changes nothing.
     /// A different host becoming owner makes the old owner the previous one, unconfirmed.
-    pub fn apply(&mut self, report: &ImportReport) -> bool {
-        let newer = if report.hostid == self.owner_hostid {
-            report.seq > self.owner_seq
-        } else {
-            report.at > self.at
+    pub fn apply(&mut self, report: &ImportReport) -> ApplyOutcome {
+        let same_host = report.hostid == self.owner_hostid;
+        let (Some(new), Some(cur)) = (report.txg, self.owner_txg) else {
+            return match (same_host, report.txg) {
+                // The record had none: this host's first txg completes it.
+                (true, Some(t)) => {
+                    self.at = report.at;
+                    self.owner_txg = Some(t);
+                    ApplyOutcome::Applied
+                }
+                (true, None) => ApplyOutcome::Ignored,
+                (false, _) => ApplyOutcome::Unordered,
+            };
         };
-        if !newer {
-            return false;
+        if new == cur {
+            return if same_host {
+                ApplyOutcome::Ignored
+            } else {
+                ApplyOutcome::SplitBrain
+            };
         }
-        if report.hostid != self.owner_hostid {
+        if new < cur {
+            return ApplyOutcome::Ignored;
+        }
+        if !same_host {
             self.previous_hostid = Some(std::mem::replace(
                 &mut self.owner_hostid,
                 report.hostid.clone(),
@@ -962,8 +1008,8 @@ impl PoolOwnership {
             self.previous_confirmed = false;
         }
         self.at = report.at;
-        self.owner_seq = report.seq;
-        true
+        self.owner_txg = Some(new);
+        ApplyOutcome::Applied
     }
 }
 

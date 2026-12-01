@@ -300,23 +300,50 @@ and never imported; a pool reachable by more than one host is never forced unatt
 or normal, writes an import report (below).
 
 **Import reports.** Every pool import on any host (boot normal or forced, API import, takeover) writes a
-persisted `ImportReport` `{guid, hostid, host, kind: normal|forced, seq, at}` (`concord_core::appliance`):
+persisted `ImportReport` `{guid, hostid, host, kind: normal|forced, seq, at, txg}` (`concord_core::appliance`):
 on an appliance in `/state/concord/import-reports/`, on a PVE host in its agent's store. `seq` is monotonic
-per host across pools; `at` is unix seconds. A report is kept until the controller acknowledges it through
+per host across pools and is for ingest and acknowledgement only; it is persisted beside the hostid (in
+`/state/concord/`, and in the agent's store on a PVE host), so a host loses it only together with its hostid
+and never restarts at 1 under the same one. `at` is unix seconds on the host's own clock and is information
+only: a board has no reliable clock before NTP. A report is kept until the controller acknowledges it through
 `seq`, so a daemon restart or a controller that was down loses nothing. At most the newest report per pool
 guid is kept (an older one for the same guid is superseded, never lost to the controller's ordering), so
 the store is bounded by the number of pools. The board serves its pending reports on the node card
 (`import_reports`); the acknowledgement call, the PVE-host equivalent and their authentication are open for
-C3/C8, like the other boot queries. The controller applies a report with
-`PoolOwnership::apply(report) -> bool`, which changes the record only when the report is newer than it:
-from the current owner a higher `seq`, from any other host a later `at`. A late or replayed report from a
-host that was cut off changes nothing. The owner is never derived from which host lists the pool as
-imported: in the stale-host case both do.
+C3/C8, like the other boot queries.
+
+**Ordering by txg.** Ownership is ordered by the pool's transaction group (`txg`), read right after the
+import, never by wall-clock time and never by the order the controller receives reports. Every import starts
+from the newest uberblock on the disks and a suspended pool writes nothing, so the host that imported later
+always reports the higher txg, with no clock and no controller needed at import time. The controller applies
+a report with `PoolOwnership::apply(report) -> ApplyOutcome`, for every report, the same host's included:
+- a higher txg than the record's: `Applied` (another host becoming owner makes the old owner the previous
+  one, unconfirmed);
+- a lower txg, or the same txg from the owner itself (a replay): `Ignored`; a late report from a host that
+  was cut off therefore changes nothing;
+- the same txg from two different hosts: `SplitBrain`. Both imported the same on-disk state, which only a
+  pool reachable by more than one host allows. The record is left unchanged and the controller alerts; fence
+  evidence decides who keeps the pool;
+- a report without `txg` (a host that could not read it, such as an older agent), or a record without one,
+  from another host: `Unordered`. It never changes the owner across hosts; the controller alerts, because
+  the owner may be wrong. The same host's report without a txg changes nothing, and a record that has no
+  txg takes its owner's first txg. A pool with no record yet takes the first report as it comes.
+The owner is never derived from which host lists the pool as imported: in the stale-host case both do.
+
+*Where the txg comes from.* `zdb -u <pool>` ("Display the current uberblock", zdb(8) `-u`, OpenZFS 2.4.4
+as installed on the reference PVE host) after the import completes; the uberblock's `txg` field is the
+value. The ordering relies on the pool's txg never going backwards across imports, and on a read-write import
+advancing it [verify: not shown here]. Also not proven here [verify]: no pool is imported on the machine this contract was written on, so
+the exact output line to parse (`txg = N` in the uberblock dump) and the claim that the active uberblock
+read right after import already includes that import's own writes were not run. The alternative
+`/proc/spl/kstat/zfs/<pool>/txgs` (OpenZFS `spa_stats.c`) is also unproven here. A txg read slightly
+after the import can only be higher, which does not change who imported later; settle the source on the
+nested estate before C3 and C8 depend on it.
 
 **Stale-host guard.** The real USB hazard is disks returning to a host that still has the pool imported or
 SUSPENDED after a cable pull while another host wrote to it. Ownership is a **controller-side record**,
 `concord_core::appliance::PoolOwnership`, in the controller's state store keyed by pool guid:
-`{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed}`. The board keeps no
+`{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed, owner_txg}` (`at` is information only; `owner_txg` is the pool txg of the import that made the owner, absent when its report had none). The board keeps no
 marker and serves none. "Taken over elsewhere" means the record's `owner_hostid` differs from the asking
 host's hostid. Every import, normal or forced (on a board or on a PVE host's agent), reaches the record as an
 import report applied with `PoolOwnership::apply`, so a reverse migration (the board imports the exported pool

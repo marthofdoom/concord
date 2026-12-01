@@ -598,9 +598,15 @@ fn importable_pool_import_state_and_takeover_request() {
     )
     .unwrap();
     assert_eq!(
-        (r.kind, r.seq, r.at, r.hostid.as_str()),
-        (ImportKind::Forced, 3, 5, "a1")
+        (r.kind, r.seq, r.at, r.hostid.as_str(), r.txg),
+        (ImportKind::Forced, 3, 5, "a1", None),
+        "an older host's report has no txg"
     );
+    let r: ImportReport = serde_json::from_str(
+        r#"{"guid":"1","hostid":"a1","host":"old","kind":"normal","seq":4,"at":6,"txg":812}"#,
+    )
+    .unwrap();
+    assert_eq!(r.txg, Some(812));
     for e in [
         serde_json::json!({"kind": "owner_confirmation", "token": "t"}),
         serde_json::json!({"kind": "old_host_not_imported"}),
@@ -785,7 +791,14 @@ fn a_controller_answer_never_clears_a_local_fence() {
     assert!(!boot_fenced(false, None));
 }
 
-fn report(hostid: &str, kind: ImportKind, seq: u64, at: u64) -> ImportReport {
+fn report(hostid: &str, kind: ImportKind, seq: u64, at: u64, txg: u64) -> ImportReport {
+    ImportReport {
+        txg: Some(txg),
+        ..report_no_txg(hostid, kind, seq, at)
+    }
+}
+
+fn report_no_txg(hostid: &str, kind: ImportKind, seq: u64, at: u64) -> ImportReport {
     ImportReport {
         guid: "g1".into(),
         hostid: hostid.into(),
@@ -793,6 +806,7 @@ fn report(hostid: &str, kind: ImportKind, seq: u64, at: u64) -> ImportReport {
         kind,
         seq,
         at,
+        txg: None,
     }
 }
 
@@ -805,7 +819,7 @@ fn answer(rec: &PoolOwnership, ingested_seq: u64) -> OwnerAnswer {
 
 #[test]
 fn force_export_needs_a_controller_naming_another_owner() {
-    let rec = PoolOwnership::from_report(&report("new", ImportKind::Forced, 1, 10));
+    let rec = PoolOwnership::from_report(&report("new", ImportKind::Forced, 1, 10, 50));
     let a = answer(&rec, 4);
     assert!(should_force_export(Some(&a), "old", 4));
     assert!(
@@ -830,7 +844,7 @@ fn force_export_needs_a_controller_naming_another_owner() {
 fn force_export_waits_for_the_asking_hosts_reports_to_be_ingested() {
     // The record still names another owner, but the asking host has a newer report the
     // controller has not ingested: it may predate that host's own import.
-    let rec = PoolOwnership::from_report(&report("f", ImportKind::Forced, 1, 10));
+    let rec = PoolOwnership::from_report(&report("f", ImportKind::Forced, 1, 10, 50));
     assert!(!should_force_export(Some(&answer(&rec, 5)), "board", 6));
     assert!(should_force_export(Some(&answer(&rec, 6)), "board", 6));
     assert!(should_force_export(Some(&answer(&rec, 6)), "board", 0));
@@ -840,13 +854,13 @@ fn force_export_waits_for_the_asking_hosts_reports_to_be_ingested() {
 fn takeover_then_normal_reimport_makes_the_board_owner_and_hotplug_does_not_export() {
     // Fallback host F takes the pool over from the board; later F exports it and the board
     // imports it normally, with no -f. The board's report is what moves the owner back.
-    let forced = report("f", ImportKind::Forced, 1, 100);
+    let forced = report("f", ImportKind::Forced, 1, 100, 50);
     let mut rec = PoolOwnership::from_report(&forced);
     assert_eq!(rec.owner_hostid, "f");
-    let back = report("board", ImportKind::Normal, 7, 200);
+    let back = report("board", ImportKind::Normal, 7, 200, 60);
     // Before the controller ingests it, the board's hotplug must not export.
     assert!(!should_force_export(Some(&answer(&rec, 6)), "board", 7));
-    assert!(rec.apply(&back));
+    assert_eq!(rec.apply(&back), ApplyOutcome::Applied);
     assert_eq!(rec.owner_hostid, "board");
     assert_eq!(rec.previous_hostid.as_deref(), Some("f"));
     assert!(!rec.previous_confirmed);
@@ -857,41 +871,131 @@ fn takeover_then_normal_reimport_makes_the_board_owner_and_hotplug_does_not_expo
 
 #[test]
 fn a_stale_host_report_never_takes_the_owner_back() {
-    // Stale F (pool SUSPENDED, still listed imported) wrote seq 3 at t=100; the new host H
-    // imported at t=200. Either arrival order ends with H as owner.
-    let stale = report("f", ImportKind::Normal, 3, 100);
-    let new = report("h", ImportKind::Forced, 1, 200);
+    // Stale F (pool SUSPENDED, still listed imported) imported at txg 50; the new host H
+    // imported at txg 60. Either arrival order ends with H as owner.
+    let stale = report("f", ImportKind::Normal, 3, 100, 50);
+    let new = report("h", ImportKind::Forced, 1, 200, 60);
     let mut a = PoolOwnership::from_report(&stale);
-    assert!(a.apply(&new));
-    assert!(!a.apply(&stale), "replayed stale report");
+    assert_eq!(a.apply(&new), ApplyOutcome::Applied);
+    assert_eq!(
+        a.apply(&stale),
+        ApplyOutcome::Ignored,
+        "replayed stale report"
+    );
     assert_eq!(a.owner_hostid, "h");
     let mut b = PoolOwnership::from_report(&new);
-    assert!(!b.apply(&stale), "late stale report");
+    assert_eq!(b.apply(&stale), ApplyOutcome::Ignored, "late stale report");
     assert_eq!(b.owner_hostid, "h");
     assert_eq!(b.previous_hostid, None);
     assert!(should_force_export(Some(&answer(&b, 3)), "f", 3));
 }
 
 #[test]
-fn apply_orders_one_hosts_reports_by_seq_and_is_idempotent() {
-    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Normal, 5, 100));
-    assert!(
-        !rec.apply(&report("a", ImportKind::Normal, 5, 300)),
-        "same seq"
+fn a_stale_host_with_a_fast_clock_does_not_keep_the_pool() {
+    // Review scenario 2: F's clock runs ahead, so its import carries a later `at` than H's
+    // takeover, but H imported from F's last txg or later, so H's txg is higher.
+    let f = report("f", ImportKind::Normal, 3, 1_000, 50);
+    let h = report("h", ImportKind::Forced, 1, 900, 60);
+    for order in [[&f, &h], [&h, &f]] {
+        let mut rec = PoolOwnership::from_report(order[0]);
+        rec.apply(order[1]);
+        assert_eq!(rec.owner_hostid, "h", "{:?}", order[0].hostid);
+        assert_eq!(rec.owner_txg, Some(60));
+        // H's hotplug is not told to export; the stale F is.
+        assert!(!should_force_export(Some(&answer(&rec, 1)), "h", 1));
+        assert!(should_force_export(Some(&answer(&rec, 3)), "f", 3));
+    }
+}
+
+#[test]
+fn a_board_with_an_old_clock_reimporting_after_the_takeover_becomes_owner() {
+    // Review scenario 1: F took over at t=5_000 (txg 60); the board, whose clock has not synced
+    // yet, re-imports normally with `at` = 100 but a higher txg, so it becomes the owner and its
+    // hotplug does not force-export.
+    let f = report("f", ImportKind::Forced, 1, 5_000, 60);
+    let back = report("board", ImportKind::Normal, 7, 100, 65);
+    let mut rec = PoolOwnership::from_report(&f);
+    assert_eq!(rec.apply(&back), ApplyOutcome::Applied);
+    assert_eq!(rec.owner_hostid, "board");
+    assert_eq!(rec.previous_hostid.as_deref(), Some("f"));
+    assert!(!should_force_export(Some(&answer(&rec, 7)), "board", 7));
+    assert_eq!(rec.apply(&f), ApplyOutcome::Ignored, "F's old report");
+    assert_eq!(rec.owner_hostid, "board");
+}
+
+#[test]
+fn apply_orders_one_hosts_reports_by_txg_and_is_idempotent() {
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Normal, 5, 100, 50));
+    assert_eq!(
+        rec.apply(&report("a", ImportKind::Normal, 5, 300, 50)),
+        ApplyOutcome::Ignored,
+        "same txg, same host"
     );
-    assert!(
-        !rec.apply(&report("a", ImportKind::Normal, 4, 300)),
-        "older seq"
+    assert_eq!(
+        rec.apply(&report("a", ImportKind::Normal, 9, 300, 40)),
+        ApplyOutcome::Ignored,
+        "older txg wins over a newer seq and time"
     );
-    assert!(
-        rec.apply(&report("a", ImportKind::Forced, 6, 90)),
-        "newer seq wins over time"
+    assert_eq!(
+        rec.apply(&report("a", ImportKind::Forced, 6, 90, 51)),
+        ApplyOutcome::Applied,
+        "higher txg wins over time"
     );
-    assert_eq!((rec.owner_seq, rec.at), (6, 90));
+    assert_eq!((rec.owner_txg, rec.at), (Some(51), 90));
     assert_eq!(rec.previous_hostid, None, "same owner keeps no previous");
-    // Another host's report at an equal time is not newer.
-    assert!(!rec.apply(&report("b", ImportKind::Normal, 1, 90)));
-    assert!(rec.apply(&report("b", ImportKind::Normal, 1, 91)));
+    // Another host at a higher txg takes the pool, whatever its clock says.
+    assert_eq!(
+        rec.apply(&report("b", ImportKind::Normal, 1, 1, 52)),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(rec.owner_hostid, "b");
+}
+
+#[test]
+fn equal_txg_from_different_hosts_is_split_brain_and_changes_nothing() {
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Forced, 1, 100, 70));
+    let before = rec.clone();
+    assert_eq!(
+        rec.apply(&report("b", ImportKind::Forced, 1, 200, 70)),
+        ApplyOutcome::SplitBrain
+    );
+    assert_eq!(rec, before);
+}
+
+#[test]
+fn a_report_without_txg_never_changes_the_owner_across_hosts() {
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Normal, 1, 100, 70));
+    let before = rec.clone();
+    // Even with a later clock and a higher seq.
+    assert_eq!(
+        rec.apply(&report_no_txg("b", ImportKind::Forced, 9, 9_999)),
+        ApplyOutcome::Unordered
+    );
+    assert_eq!(rec, before);
+    assert_eq!(
+        rec.apply(&report_no_txg("a", ImportKind::Normal, 2, 200)),
+        ApplyOutcome::Ignored,
+        "the owner's own report without txg changes nothing"
+    );
+    assert_eq!(rec, before);
+    // A record started by a txg-less report cannot be taken over by another host either, but
+    // its own host's first txg completes it.
+    let mut old = PoolOwnership::from_report(&report_no_txg("a", ImportKind::Normal, 1, 100));
+    assert_eq!(old.owner_txg, None);
+    assert_eq!(
+        old.apply(&report("b", ImportKind::Forced, 1, 200, 80)),
+        ApplyOutcome::Unordered
+    );
+    assert_eq!(old.owner_hostid, "a");
+    assert_eq!(
+        old.apply(&report("a", ImportKind::Normal, 2, 300, 75)),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(old.owner_txg, Some(75));
+    assert_eq!(
+        old.apply(&report("b", ImportKind::Forced, 1, 200, 80)),
+        ApplyOutcome::Applied
+    );
 }
 
 #[test]
