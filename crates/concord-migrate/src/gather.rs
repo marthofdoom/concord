@@ -325,7 +325,7 @@ pub async fn storage_listing(api: &dyn PveApi, node: &str, storage: &str) -> Rea
 /// storage holds, volids as `storage:snippets/name` (`Plugin.pm` list_volumes).
 /// The call is allowed with Datastore.Audit or AllocateSpace, but PVE then
 /// drops every snippet unless the caller holds Datastore.Allocate on the
-/// storage (Content.pm:170-177, Storage.pm:629, 645-650): an empty answer is
+/// storage (Content.pm:170-177, Storage.pm:630, 647-653): an empty answer is
 /// not evidence that a file is absent.
 pub async fn snippet_listing(api: &dyn PveApi, node: &str, storage: &str) -> Read<Vec<Content>> {
     let path = api_path(&["nodes", node, "storage", storage, "content"]).map_err(text)?;

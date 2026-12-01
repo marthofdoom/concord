@@ -2044,7 +2044,7 @@ fn snippet_world(snippets_on_target: bool) -> (Paths, Paths, Value) {
 }
 
 /// The target's snippet listing as PVE serves it (Content.pm:170-177,
-/// Storage.pm:629, 645-650): the file is listed only to a token holding
+/// Storage.pm:630, 647-653): the file is listed only to a token holding
 /// Datastore.Allocate on the storage, and everyone else gets a 200 without it.
 /// Re-run after changing the permissions.
 fn set_snippet_listing(tgt: &mut Paths, file_on_disk: bool) {
@@ -2114,6 +2114,8 @@ async fn cicustom_needs_a_snippet_storage_and_allocate_space_on_the_target() {
         c.status == Status::Warn
             && c.reason.contains("local:snippets/u.yaml")
             && c.reason.contains("could not be checked")
+            && c.reason.contains("neither of Concord's documented roles")
+            && !c.reason.contains("could not be read")
             && fix.contains("before the guest's next start")
             && !fix.contains("Datastore.Audit"),
         "{c:?}"
@@ -2132,13 +2134,20 @@ async fn cicustom_needs_a_snippet_storage_and_allocate_space_on_the_target() {
     let (b, _) = endpoint("b", &tgt, true);
     let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
     assert_eq!(c.status, Status::Warn, "{c:?}");
-    // The listing cannot be read at all: the same warning.
+    // The listing cannot be read at all: still a warning, but it says so and
+    // carries the error instead of the filtering reason.
     let (src, mut tgt, _) = snippet_world(true);
     tgt.remove("/nodes/node1/storage/local/content");
     let (a, _) = endpoint("a", &src, true);
     let (b, _) = endpoint("b", &tgt, true);
     let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
-    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(
+        c.status == Status::Warn
+            && c.reason.contains("local:snippets/u.yaml")
+            && c.reason.contains("could not be read: local:")
+            && c.reason.contains("/nodes/node1/storage/local/content"),
+        "{c:?}"
+    );
     // Neither token can read the source's config again: a failed check, not a pass.
     let (mut src, tgt, _) = snippet_world(true);
     src.remove("/nodes/node1/qemu/101/config");

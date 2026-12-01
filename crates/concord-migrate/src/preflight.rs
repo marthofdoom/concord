@@ -388,6 +388,7 @@ async fn cicustom(
     };
     let mut problems = Vec::new();
     let mut unchecked = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
     for volid in &volids {
         let Some((sid, _)) = volid
@@ -423,13 +424,19 @@ async fn cicustom(
         }
         // PVE filters snippets out of a content listing for a token without
         // Datastore.Allocate on the storage (Content.pm:170-177 passes no type
-        // to check_volume_access, which then dies for snippets, Storage.pm:629,
-        // 645-650), and answers 200 all the same: a file that is listed is there,
+        // to check_volume_access, which then dies for snippets, Storage.pm:630,
+        // 647-653), and answers 200 all the same: a file that is listed is there,
         // a file that is not listed proves nothing. So the listing can only
         // confirm; whatever it does not show is reported as unchecked.
-        let listed = gather::snippet_listing(to.api.as_ref(), &to.node, sid)
-            .await
-            .unwrap_or_default();
+        // A listing that cannot be read (403, inactive storage, timeout) is not
+        // an empty one: it is reported with its error, not with the filtering reason.
+        let listed = match gather::snippet_listing(to.api.as_ref(), &to.node, sid).await {
+            Ok(l) => l,
+            Err(e) => {
+                unreadable.push(format!("{sid}: {e}"));
+                Vec::new()
+            }
+        };
         for v in volids
             .iter()
             .filter(|v| v.split_once(':').map(|x| x.0) == Some(sid))
@@ -442,10 +449,18 @@ async fn cicustom(
     if !problems.is_empty() {
         Check::fail("cicustom", format!("cicustom: {}; the move does not carry snippets, and the target's `config` step refuses a volume it cannot use", problems.join("; "))).with_fix(fix)
     } else if !unchecked.is_empty() {
+        let why = if unreadable.is_empty() {
+            "Proxmox lists snippets only to a token with Datastore.Allocate, which neither of Concord's documented roles holds".to_string()
+        } else {
+            format!(
+                "the snippet listing could not be read: {}; where it can be read, Proxmox lists snippets only to a token with Datastore.Allocate, which neither of Concord's documented roles holds",
+                unreadable.join("; ")
+            )
+        };
         Check::warn(
             "cicustom",
             format!(
-                "the snippet files {} are not carried by the move and could not be checked (Proxmox lists snippets only to a token with Datastore.Allocate, which the migration role does not hold): the guest's next start on the target fails if they are missing",
+                "the snippet files {} are not carried by the move and could not be checked ({why}): the guest's next start on the target fails if they are missing",
                 unchecked.join(", ")
             ),
         )
