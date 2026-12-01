@@ -30,6 +30,10 @@ const UPDATE_SECRET: &str = concat!("0d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f
 /// update needs, and for one with none of them.
 const WIDE_SECRET: &str = concat!("1d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
 const BARE_SECRET: &str = concat!("2d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+/// A token whose pool also holds a storage (PVE then reports the pool role
+/// on that storage), and one with the pool role on a guest outside its pool.
+const POOL_STORE_SECRET: &str = concat!("3d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+const STRAY_SECRET: &str = concat!("4d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
 const AGENT_TOKEN: &str = "a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8";
 /// Agent tokens the fake agent accepts after a pause: a short one, and one
 /// longer than any claim waits.
@@ -133,19 +137,51 @@ fn pve(head: &str) -> (u16, String) {
     // The scheme is spelled in two parts so no scanner takes it for a credential.
     let auth = |secret: &str| format!("{}={UPDATE_TOKEN_ID}={secret}", concat!("PVEAPI", "Token"));
     let got = header(head, "authorization").unwrap_or("");
-    if !head.starts_with("GET /api2/json/access/permissions ") {
-        return (401, "{}".into());
-    }
-    let perms = if got == auth(UPDATE_SECRET) {
-        GRANTED.to_string()
+    let pool_role = r#"{"Pool.Audit":1,"VM.Allocate":1,"VM.Audit":1,"VM.Backup":1,"VM.Config.Disk":1,
+        "VM.Config.Network":1,"VM.Config.Options":1,"VM.PowerMgmt":1}"#;
+    let with = |path: &str| {
+        GRANTED.replace(
+            r#""/": {}"#,
+            &format!(r#""/": {{}}, "{path}": {pool_role}"#),
+        )
+    };
+    let (perms, store_member) = if got == auth(UPDATE_SECRET) {
+        (GRANTED.to_string(), false)
     } else if got == auth(WIDE_SECRET) {
-        GRANTED.replace(r#""/": {}"#, r#""/": {"Sys.Modify":1}"#)
+        (
+            GRANTED.replace(r#""/": {}"#, r#""/": {"Sys.Modify":1}"#),
+            false,
+        )
     } else if got == auth(BARE_SECRET) {
-        r#"{"/": {}}"#.into()
+        (r#"{"/": {}}"#.into(), false)
+    } else if got == auth(POOL_STORE_SECRET) {
+        (with("/storage/tank"), true)
+    } else if got == auth(STRAY_SECRET) {
+        (with("/vms/130"), false)
     } else {
         return (401, "{}".into());
     };
-    (200, format!(r#"{{"data":{perms}}}"#))
+    if head.starts_with("GET /api2/json/access/permissions ") {
+        return (200, format!(r#"{{"data":{perms}}}"#));
+    }
+    // GET /pools?poolid=pool1 as API2/Pool.pm answers it: Pool.Audit needed.
+    if head.starts_with("GET /api2/json/pools?poolid=pool1 ") {
+        if got == auth(BARE_SECRET) {
+            return (403, r#"{"data":null}"#.into());
+        }
+        let store = if store_member {
+            r#",{"id":"storage/node1/tank","storage":"tank","node":"node1","type":"storage","plugintype":"dir","status":"available","shared":0,"content":"rootdir"}"#
+        } else {
+            ""
+        };
+        return (
+            200,
+            format!(
+                r#"{{"data":[{{"poolid":"pool1","members":[{{"id":"lxc/120","vmid":120,"node":"node1","type":"lxc","status":"running"}}{store}]}}]}}"#
+            ),
+        );
+    }
+    (401, "{}".into())
 }
 
 fn agent(head: &str) -> (u16, String) {
@@ -368,6 +404,7 @@ fn claim(app: &App, code: &str) -> Value {
         "scratch_vmid_last": 9183,
         "template_storage": "local",
         "backup_storage": "local",
+        "storages": ["local"],
         "platform": "linux/amd64",
         "agent_url": app.agent_url,
         "agent_fingerprint": app.agent_fp.to_string(),
@@ -516,6 +553,7 @@ async fn a_claim_is_checked_against_pve_and_the_agent_before_anything_is_kept() 
     );
     for (secret, why) in [
         (WIDE_SECRET, "token_too_wide"),
+        (STRAY_SECRET, "token_too_wide"),
         (BARE_SECRET, "token_lacks_privileges"),
     ] {
         let mut b = claim(&app, &c);
@@ -753,6 +791,55 @@ async fn a_host_the_inventory_has_no_node_for_is_not_enrolled() {
         (StatusCode::SERVICE_UNAVAILABLE, Some("node_unknown")),
         "{v}"
     );
+    assert!(app.oci.store().enrolments().expect("store").is_empty());
+}
+
+/// `deploy.sh` takes a pool that exists already, which may hold a storage:
+/// PVE then reports the pool role on that storage, which the check allows
+/// for the pool's members only (the STRAY case above is the other side).
+#[tokio::test]
+async fn a_pool_that_holds_a_storage_passes_the_privilege_check() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h1").await;
+    let mut b = claim(&app, &c);
+    b["update_secret"] = json!(POOL_STORE_SECRET);
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(app.oci.store().enrolments().expect("store").len(), 1);
+}
+
+/// The storages named must hold the storage role, and be well formed.
+#[tokio::test]
+async fn every_storage_named_is_checked() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h1").await;
+    for (storages, want) in [
+        (json!(["local", "local-lvm"]), "token_lacks_privileges"),
+        (json!([]), ""),
+        (json!(["local-lvm"]), ""),
+        (json!(["local", "../x"]), ""),
+    ] {
+        let mut b = claim(&app, &c);
+        b["storages"] = storages;
+        let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+        if want.is_empty() {
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        } else {
+            assert_eq!(
+                (s, v["code"].as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, Some(want)),
+                "{v}"
+            );
+            assert!(
+                v["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("on /storage/local-lvm")),
+                "{v}"
+            );
+        }
+    }
     assert!(app.oci.store().enrolments().expect("store").is_empty());
 }
 

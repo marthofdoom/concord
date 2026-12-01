@@ -50,6 +50,8 @@ usage() {
 		'    (OCI updates on this host, from a checked release directory; see docs/DEPLOY.md;' \
 		'    with --server, also run by that Concord server: the one-time code is read from stdin)' \
 		'deploy.sh --unenroll --updates [--force]   (undoes --enroll, and the server'"'"'s record of it)' \
+		'deploy.sh --retire-old [--for-user USER]   (retires the old tokens an --enroll --rotate kept' \
+		'    for an update that was running then, once none runs)' \
 		'deploy.sh --enroll --name NAME --api-address ADDR [--install ID] [--rotate-token] [--force]' \
 		'deploy.sh --add-host N [--replace]   (reads the record of --enroll on stdin)' \
 		'deploy.sh --remove-host N NAME' \
@@ -84,6 +86,7 @@ while (($#)); do
 	--add-host) one_mode add; vmid=$2; shift 2 ;;
 	--remove-host) one_mode remove; vmid=$2; name=$3; shift 3 ;;
 	--unenroll) one_mode unenroll; shift ;;
+	--retire-old) one_mode retire_old; shift ;;
 	--prune-tokens) one_mode prune; shift ;;
 	--name) name=$2; shift 2 ;;
 	--api-address) api_address=$2; shift 2 ;;
@@ -116,7 +119,7 @@ if [[ $mode == enroll && -z $name$api_address ]]; then mode=host_enroll; fi
 [[ $rotate_all == 0 || $mode == host_enroll ]] || die "--rotate goes with --enroll"
 [[ -z $scratch || $mode == host_enroll ]] || die "--scratch-vmids goes with --enroll"
 [[ -z $backup_storage || $mode == host_enroll ]] || die "--backup-storage goes with --enroll"
-[[ -z $for_user || $mode == host_enroll || $mode == unenroll ]] || die "--for-user goes with --enroll or --unenroll"
+[[ -z $for_user || $mode == host_enroll || $mode == unenroll || $mode == retire_old ]] || die "--for-user goes with --enroll, --unenroll or --retire-old"
 [[ -z $server_fp$agent_address || -n $server ]] || die "--server-fingerprint and --agent-address go with --server"
 [[ -z $server || $mode == host_enroll || $mode == unenroll ]] || die "--server goes with --enroll (for OCI updates) or --unenroll --updates"
 if ((updates)); then
@@ -125,7 +128,7 @@ if ((updates)); then
 	mode=host_unenroll
 fi
 
-if [[ $mode == host_enroll || $mode == host_unenroll ]]; then
+if [[ $mode == host_enroll || $mode == host_unenroll || $mode == retire_old ]]; then
 	[[ $(id -u) -eq 0 ]] || die "run as root on a Proxmox host (with sudo, so that --for-user defaults to you)"
 fi
 ((dry)) || [[ $(id -u) -eq 0 ]] || die "run as root on a Proxmox host"
@@ -133,7 +136,8 @@ case $mode in
 create | upgrade) tools="pct pvesm pvesh tar curl awk sha256sum" ;;
 add | remove) tools="pct curl awk perl timeout openssl lxc-info nsenter" ;;
 update_token | remove_update_token) tools="pveum pvesh perl od paste" ;;
-host_enroll | host_unenroll) tools="pveum pvesh perl od paste curl timeout openssl sha256sum runuser getent install cmp" ;;
+host_enroll | host_unenroll) tools="pveum pvesh perl od paste curl timeout openssl sha256sum runuser getent install cmp pgrep" ;;
+retire_old) tools="pveum pvesh perl paste runuser getent pgrep" ;;
 *) tools="pveum curl perl timeout openssl" ;;
 esac
 if [[ $mode == create && -z $config$secrets ]]; then tools+=" pveum perl timeout openssl ip lxc-info nsenter"; fi
@@ -1127,6 +1131,30 @@ running_updates() { # first last pool...; first and last may be empty
 	done
 }
 
+# Everything that shows an update in progress here, whoever runs it, one
+# reason per line: what PVE shows (above), the agent's bind snapshots and the
+# user's update journals (both exist until an update is committed or rolled
+# back), and a concordctl running on this host, which read its token when it
+# started. The Concord server's own jobs are its to check. Needs cfgdir and
+# home for the journals (empty: not looked at).
+updates_busy() { # first last pool...
+	local busy store jr f pids
+	busy=$(running_updates "$@") || return 1
+	store=$(sed -n 's/^store = "\(.*\)"$/\1/p' "$AGENT_CONF" 2>/dev/null)
+	if [[ -n $store && -d $HR$store/snapshots && -n $(ls -A "$HR$store/snapshots") ]]; then
+		busy+=${busy:+$'\n'}"the host agent holds bind snapshots in $store/snapshots (an update not yet committed or rolled back)"
+	fi
+	if [[ -n $cfgdir ]]; then
+		jr=$(as_user find "$cfgdir" -maxdepth 2 -type f -name 'update-*.json' 2>/dev/null | head -n 20 || true)
+		while IFS= read -r f; do
+			[[ -z $f ]] || busy+=${busy:+$'\n'}"update journal ~/$(printf '%q' "${f#"$home"/}") (an update not yet committed or rolled back)"
+		done <<<"$jr"
+	fi
+	pids=$(pgrep -x concordctl 2>/dev/null | head -n 5 | paste -sd, || true)
+	[[ -z $pids ]] || busy+=${busy:+$'\n'}"concordctl is running on this host (pid $pids)"
+	printf '%s' "$busy"
+}
+
 state_get() { # key -> values, one per line
 	[[ -f $ENR_STATE ]] || return 0
 	sed -n "s/^$1=//p" "$ENR_STATE"
@@ -1556,6 +1584,8 @@ if [[ $mode == host_enroll ]]; then
 		# goes on working for whatever holds it (the Concord server, an update
 		# it runs) until the new one has been handed over; only then, at the
 		# end, is the old one retired. A failed run removes the new one.
+		[[ -z $(state_get retire_token)$(state_get retire_agent) ]] ||
+			die "the last rotation's old tokens still work, kept for an update that was running then; retire them first (it checks that none runs now): sudo bash $rel/deploy.sh --retire-old"
 		retire_tok=$upd_tok
 		[[ $upd_tok == "$UPD_TOKEN" ]] && upd_tok=$UPD_TOKEN_ALT || upd_tok=$UPD_TOKEN
 		names=$(upd_token_names) || die "cannot list the update user's tokens with pveum"
@@ -1776,11 +1806,13 @@ if [[ $mode == host_enroll ]]; then
 			printf '%s\n' "$enrol_code" "$srv_secret" "$srv_agent" "$srv_key" | perl -MJSON::PP -e '
 				chomp(my @s = <STDIN>); my %a = @ARGV;
 				$a{$_} += 0 for qw(scratch_vmid_first scratch_vmid_last);
+				$a{storages} = [split /,/, $a{storages}];
 				@a{qw(code update_secret agent_token key)} = @s;
 				print JSON::PP->new->canonical->encode(\%a)' -- \
 				node "$node" api_fingerprint "$fp" token_id "$UPD_USERID!$upd_tok" pool "$pool" \
 				scratch_vmid_first "$s_first" scratch_vmid_last "$s_last" template_storage "$tmpl_storage" \
-				backup_storage "$backup_storage" platform "$platform" agent_url "$agent_url" agent_fingerprint "$agent_fp" \
+				backup_storage "$backup_storage" storages "$(IFS=,; echo "${storages[*]}")" \
+				platform "$platform" agent_url "$agent_url" agent_fingerprint "$agent_fp" \
 				>"$workdir/claim.json" || die "cannot write the request"
 			enrol_code= srv_secret= srv_agent=
 			# Counted as made from here: the server may keep the claim and the
@@ -1804,6 +1836,9 @@ if [[ $mode == host_enroll ]]; then
 	elif [[ -n $s_server ]]; then
 		new_state+=$'\n'"server=$s_server"$'\n'"server_fp=$(state_get server_fp | head -n1)"$'\n'"server_host=$(state_get server_host | head -n1)"
 	fi
+	# Old tokens a rotation kept for an update then running, until --retire-old.
+	pending=$(grep -E '^retire_(token|agent)=' "$ENR_STATE" 2>/dev/null || true)
+	[[ -z $pending ]] || new_state+=$'\n'"$pending"
 	if [[ $new_state != "$(cat "$ENR_STATE" 2>/dev/null)" ]] || ((enr_claimed)); then
 		if ((dry)); then
 			echo "DRY-RUN: record the enrolment in $ENR_STATE"
@@ -1821,8 +1856,27 @@ if [[ $mode == host_enroll ]]; then
 	enr_done=1 upd_done=1
 
 	# ---- a rotation's old credentials, retired now that everything holds the
-	# new ones (the server answered, when there is one). The run has succeeded
-	# by now, so what cannot be retired is said, not undone.
+	# new ones (the server answered, when there is one), unless an update is
+	# running here: whoever runs it (concordctl, or a server with this host in
+	# its file) read the old ones when it started, and would lose PVE and the
+	# agent mid-way, its own rollback included. Then both stay working, and
+	# --retire-old retires the old ones once it is over. The run has
+	# succeeded by now, so what cannot be retired is said, not undone.
+	if [[ -n $retire_tok || -n $enr_atok_added ]]; then
+		busy=$(updates_busy "$s_first" "$s_last" "$pool") || busy="PVE could not be asked about the pool's guests"
+		if [[ -n $busy ]]; then
+			{
+				[[ -z $retire_tok ]] || echo "retire_token=$retire_tok"
+				[[ -z $enr_atok_added ]] || echo "retire_agent=$enr_atok_added"
+			} >>"$ENR_STATE" || echo "warning: could not record the old tokens for --retire-old in $ENR_STATE" >&2
+			echo "kept the old tokens working, as an update may be using them:" >&2
+			printf '%s\n' "$busy" | sed 's/^/  /' >&2
+			what=${retire_tok:+the old update token $UPD_USERID!$retire_tok}
+			[[ -z $enr_atok_added ]] || what+=${what:+ and }"the agent's old token"
+			changes+=("kept $what working until the update is over; then retire them (it checks again that none runs): sudo bash $rel/deploy.sh --retire-old")
+			retire_tok= enr_atok_added=
+		fi
+	fi
 	if [[ -n $retire_tok ]]; then
 		if pveum user token delete "$UPD_USERID" "$retire_tok" </dev/null >/dev/null; then
 			changes+=("retired the old update token $UPD_USERID!$retire_tok")
@@ -1875,6 +1929,65 @@ NEXT
 	exit 0
 fi
 
+if [[ $mode == retire_old ]]; then
+	# The old tokens a rotation kept working because an update was running
+	# (see the end of --enroll): retired once nothing here runs one, by the
+	# same checks. Nothing to type by hand, and nothing retired on a guess.
+	lock_pve
+	trap 'rc=$?; rm -rf -- "$workdir"; exit $rc' EXIT
+	r_tok=$(state_get retire_token | head -n1) r_agent=$(state_get retire_agent | head -n1)
+	if [[ -z $r_tok$r_agent ]]; then echo "nothing to retire: no rotation kept old tokens here"; exit 0; fi
+	[[ -z $r_tok || $r_tok == "$UPD_TOKEN" || $r_tok == "$UPD_TOKEN_ALT" ]] || die "$ENR_STATE names a token --enroll does not make ($r_tok)"
+	[[ -z $r_agent || $r_agent =~ ^[0-9a-f]{64}$ ]] || die "$ENR_STATE does not hold an agent token hash"
+	s_user=$(state_get user | head -n1) s_cfg=$(state_get config | head -n1) s_pool=$(state_get pool | head -n1)
+	[[ $s_pool =~ ^$NAME_RE$ ]] || die "$ENR_STATE names no pool"
+	for_user=${for_user:-$s_user} cfgdir= home=
+	if [[ -n $for_user ]]; then
+		resolve_user
+		# The token the client config uses is never the one retired.
+		if [[ -n $r_tok && $s_cfg == "$cfgdir"/*.toml ]] && user_has "$s_cfg"; then
+			t=$(as_user cat -- "$s_cfg") || die "cannot read $s_cfg"
+			[[ $(conf_get token_id "$t") != "$UPD_USERID!$r_tok" ]] || die "$s_cfg uses $UPD_USERID!$r_tok; not retiring it"
+			t=
+		fi
+	else
+		say "no user named for the client config (--for-user USER); its update journals are not looked at"
+	fi
+	s_scratch=$(state_get scratch | head -n1) s_first= s_last=
+	if [[ $s_scratch =~ $SCRATCH_RE ]]; then s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}; fi
+	busy=$(updates_busy "$s_first" "$s_last" "$s_pool") || die "cannot read the pool's guests from PVE; nothing retired"
+	if [[ -n $busy ]]; then
+		printf '%s\n' "$busy" | sed 's/^/  /' >&2
+		die "an update is in progress or awaiting commit, and may hold the old tokens; nothing retired. Run this again once it is committed or rolled back"
+	fi
+	if [[ -n $r_tok ]]; then
+		names=$(upd_token_names) || die "cannot list the update user's tokens with pveum"
+		if [[ $'\n'$names$'\n' == *$'\n'$r_tok$'\n'* ]]; then
+			if ((dry)); then
+				echo "DRY-RUN: pveum user token delete $UPD_USERID $r_tok"
+			else
+				pveum user token delete "$UPD_USERID" "$r_tok" </dev/null >/dev/null || die "could not remove the old update token $UPD_USERID!$r_tok"
+				say "retired the old update token $UPD_USERID!$r_tok"
+			fi
+		else
+			say "the old update token $UPD_USERID!$r_tok is gone already"
+		fi
+	fi
+	if [[ -n $r_agent && -f $AGENT_BIN && -f $AGENT_CONF ]]; then
+		if ((dry)); then
+			echo "DRY-RUN: $AGENT_BIN init --keep-token $r_agent"
+		else
+			"$AGENT_BIN" --config "$AGENT_CONF" init --keep-token "$r_agent" >/dev/null 8>&- 9>&- ||
+				die "could not retire the agent's old token (does it still have the new one? $AGENT_BIN init --keep-token $r_agent)"
+			say "retired the agent's old token"
+		fi
+	fi
+	if ((dry)); then echo "DRY-RUN: forget the retired tokens in $ENR_STATE"; exit 0; fi
+	grep -Ev '^retire_(token|agent)=' "$ENR_STATE" >"$ENR_STATE.new" && mv -f -- "$ENR_STATE.new" "$ENR_STATE" ||
+		die "could not update $ENR_STATE (the tokens are retired; a rerun says so)"
+	exit 0
+fi
+
 if [[ $mode == host_unenroll ]]; then
 	lock_pve
 	trap 'rc=$?; rm -rf -- "$workdir"; exit $rc' EXIT
@@ -1919,13 +2032,7 @@ if [[ $mode == host_unenroll ]]; then
 		s_scratch=$(state_get scratch | head -n1) s_first= s_last=
 		if [[ $s_scratch =~ $SCRATCH_RE ]]; then s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}; fi
 		# shellcheck disable=SC2086 # pool names match NAME_RE
-		busy=$(running_updates "$s_first" "$s_last" $pools) || die "cannot read the pools' guests from PVE"
-		if [[ -n $cfgdir ]]; then
-			jr=$(as_user find "$cfgdir" -maxdepth 2 -type f -name 'update-*.json' 2>/dev/null | head -n 20 || true)
-			while IFS= read -r f; do
-				[[ -z $f ]] || busy+=${busy:+$'\n'}"update journal ~/$(printf '%q' "${f#"$home"/}") (an update not yet committed or rolled back)"
-			done <<<"$jr"
-		fi
+		busy=$(updates_busy "$s_first" "$s_last" $pools) || die "cannot read the pools' guests from PVE"
 		if [[ -n $busy ]]; then
 			printf '%s\n' "$busy" | sed 's/^/  /' >&2
 			die "an update is in progress or awaiting commit; finish it (concordctl oci recover, commit or rollback), or pass --force"

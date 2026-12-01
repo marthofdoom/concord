@@ -802,7 +802,8 @@ makes, with exactly the update roles' privileges) and reaches the host agent
 from its own network before it keeps them, keeps them in the store, and
 switches the host's updates on while it runs, with new jobs on the host held
 off until the switch is made; a rotation hands the new tokens over before the
-old ones are retired, so the server never holds dead credentials; the configuration file wins over an
+old ones are retired, so the server never holds dead credentials, and the old ones stay until no update
+runs on the host, whoever runs it (`deploy.sh --retire-old` retires them then); the configuration file wins over an
 enrolment. The agent then listens on the host's address on its route to the
 server and accepts connections from the server and the host only. Schema changes are numbered migrations,
 each applied in one transaction with the version it reaches; a store newer

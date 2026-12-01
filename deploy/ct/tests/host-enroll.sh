@@ -611,4 +611,60 @@ no_secret_shown
 ok "--server: a claim whose answer is lost is taken back by its key; when that fails too, it is said, and a rotation keeps both tokens working"
 ok "--server: a failure undoes the run, the server's record included"
 
+# A rotation while an update runs here, whoever runs it (a local concordctl,
+# or a server with this host in its file, which the claim's 200 says nothing
+# about): the old tokens stay working, and --retire-old retires them once the
+# update is over. The same with and without --server.
+for how in local server; do
+	reset
+	args=(); [[ $how == local ]] || args=("${SV[@]}")
+	D --enroll "${args[@]}" --add-guest 120 <<<"$CODE" || fail "$how: enroll: $(cat "$T/err")"
+	old_sec=$(cat "$T/db/secret.update") old_tok=$(cat "$T/agenttok")
+	echo backup >"$T/db/lock-120"
+	D --enroll "${args[@]}" --rotate <<<"$CODE" || fail "$how: rotate during an update: $(cat "$T/err")"
+	new_tok=$(cat "$T/agenttok")
+	[[ $(cat "$T/db/secret.update") == "$old_sec" && -e $T/db/secret.update2 ]] || fail "$how: both update tokens must be kept: $(ls "$T/db")"
+	grep -qxF "$old_tok" "$T/agenttoks" && grep -qxF "$new_tok" "$T/agenttoks" && [[ $(wc -l <"$T/agenttoks") == 2 ]] ||
+		fail "$how: the agent must accept both tokens"
+	[[ $(cat "$C/node1.update.secret") == "$(cat "$T/db/secret.update2")" && $(cat "$C/node1.agent.token") == "$new_tok" ]] || fail "$how: client files not on the new tokens"
+	grep -q 'guest 120 of pool concord-update is locked (backup)' "$T/err" || fail "$how: the running update is not named: $(cat "$T/err")"
+	grep -q 'deploy.sh --retire-old' "$T/out" || fail "$how: no --retire-old step shown: $(cat "$T/out")"
+	! grep -q 'token delete' "$T/log" && ! grep -q -- '--keep-token' "$T/log" || fail "$how: retired something while an update ran"
+	grep -qx 'retire_token=update' "$R/var/lib/concord-enroll/state" &&
+		grep -qx "retire_agent=$(printf '%s' "$new_tok" | sha256sum | cut -d' ' -f1)" "$R/var/lib/concord-enroll/state" || fail "$how: the pending retirement is not recorded"
+	no_secret_shown
+	# A rerun keeps the record; another rotation waits for the retirement.
+	D --enroll </dev/null && grep -q '^already enrolled; nothing changed$' "$T/out" || fail "$how: rerun: $(cat "$T/out" "$T/err")"
+	grep -qx 'retire_token=update' "$R/var/lib/concord-enroll/state" || fail "$how: a rerun dropped the pending retirement"
+	D --enroll "${args[@]}" --rotate <<<"$CODE" && fail "$how: rotated again before retiring"
+	grep -q 'retire them first .*--retire-old' "$T/err" || fail "$how: second rotate refusal: $(cat "$T/err")"
+	[[ -e $T/db/secret.update && -e $T/db/secret.update2 ]] || fail "$how: the refused rotation changed the tokens"
+	# --retire-old refuses while the update runs or awaits commit.
+	D --retire-old && fail "$how: retired while the update runs"
+	grep -q 'nothing retired' "$T/err" || fail "$how: retire refusal: $(cat "$T/err")"
+	rm "$T/db/lock-120"; echo '{}' >"$C/node1.journal/update-120.json"
+	D --retire-old && fail "$how: retired while an update awaits commit"
+	grep -q 'update journal' "$T/err" || fail "$how: the journal is not named: $(cat "$T/err")"
+	rm "$C/node1.journal/update-120.json"
+	D --retire-old --dry-run || fail "$how: dry retire: $(cat "$T/err")"
+	grep -q 'DRY-RUN: pveum user token delete' "$T/out" && [[ -e $T/db/secret.update ]] || fail "$how: dry retire: $(cat "$T/out")"
+	D --retire-old || fail "$how: retire once idle: $(cat "$T/err")"
+	[[ ! -e $T/db/secret.update && -e $T/db/secret.update2 ]] || fail "$how: the old update token was not retired, or the new one was: $(ls "$T/db")"
+	[[ $(cat "$T/agenttoks") == "$new_tok" ]] || fail "$how: the agent does not accept exactly its new token"
+	! grep -q '^retire_' "$R/var/lib/concord-enroll/state" || fail "$how: the retirement is still recorded"
+	[[ $how == local ]] || grep -qx "server=$S" "$R/var/lib/concord-enroll/state" || fail "$how: retiring dropped the server's record"
+	D --retire-old && grep -q 'nothing to retire' "$T/out" || fail "$how: a second --retire-old: $(cat "$T/out" "$T/err")"
+	D --enroll "${args[@]}" --rotate <<<"$CODE" || fail "$how: rotate after the retirement: $(cat "$T/err")"
+	[[ -e $T/db/secret.update && ! -e $T/db/secret.update2 ]] || fail "$how: an idle rotation did not retire at once"
+	no_secret_shown
+done
+ok "--rotate during an update keeps the old tokens working, with or without --server; --retire-old retires them only once no update runs"
+
+# The pool's storages are sent too: the server allows the storage role there only.
+reset
+D --enroll "${SV[@]}" <<<"$CODE" || fail "enroll: $(cat "$T/err")"
+[[ $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print join ",", @{decode_json(<$f>)->{storages}}' "$T/srv-claim.json") == local-lvm,local ]] ||
+	fail "storages not sent as a list: $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print encode_json(decode_json(<$f>)->{storages})' "$T/srv-claim.json")"
+ok "--server: every storage the token is granted on is sent, as a list"
+
 echo "all host-enroll tests passed"

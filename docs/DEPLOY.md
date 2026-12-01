@@ -288,6 +288,23 @@ The same holds for a host agent that is installed while no config written by
 `--enroll` holds its token: the agent keeps only a hash, so the run stops and
 names `--rotate`. It never replaces a secret without `--rotate`.
 
+**Rotating.** `--rotate` never breaks what works. The new update token is made
+beside the old one (under the other of the names `update` and `update2`) and
+the agent is given a second token beside its first; the client config (and
+the Concord server, with `--server`) gets the new ones, and only then are the
+old ones retired, and only if no update is running on the host, whoever runs
+it: a `concordctl` started before the rotation, or a server that has this host
+in its own file, read the old ones when it started and would lose PVE and the
+agent mid-way, its rollback included. "Running" is what `--unenroll` checks
+too: a guest of the pool locked or in the scratch range, Concord's scratch
+container, bind snapshots held by the agent, an update journal in the user's
+`~/.config/concord` (an update not yet committed or rolled back), or a
+`concordctl` process. If any is there, both tokens are kept working, the run
+names what it found, and once the update is committed or rolled back,
+`sudo bash ./deploy.sh --retire-old` retires the old ones; it checks the same
+things again and retires nothing while any is there. A further `--rotate`
+waits for that.
+
 A token made before the update role carried `Pool.Audit` (by `--update-token`
 of 0.2.x, or by hand) cannot read its pool's members, and `concordctl oci
 adopt` then refuses and prints `sudo bash ./deploy.sh --enroll`. A rerun adds
@@ -381,10 +398,16 @@ not read yet is refused, 503 `node_unknown`: try again once it has), then,
 from its own network, that the token is the update token `--enroll` makes
 (user `concord-update` in realm `pve`, token `update`, or `update2` after a
 rotation), that PVE accepts
-it, that it holds exactly the update roles' privileges (read with `GET
-/access/permissions`: all of them on the pool, storages and node, and nothing
-anywhere else, so a token with too little or too much is refused), and that
-the agent answers with its token. It keeps nothing unless all of that holds; a
+it, that it holds exactly the update roles' privileges, and that the agent
+answers with its token. The privileges are read with the token itself, from
+`GET /access/permissions` and its pool's members (`GET /pools?poolid=P`), and
+compared path by path: the pool role on the pool, the storage role on each
+storage the host names, the template role on the template storage and the
+node role on the node are all required; the pool role is also allowed on the
+pool's own members (PVE reports a pool grant on each guest and storage in the
+pool, so a pool that holds a storage is fine); nothing else is allowed
+anywhere, so a token with too little, or with any grant made by hand, through
+a group or through another pool, is refused. It keeps nothing unless all of that holds; a
 refusal leaves the code usable for a corrected run, and the host's run undoes
 what it made. While a host's enrolment changes, no job starts on it (409
 `busy`), and a change is refused while one runs or an update awaits commit. It keeps the secrets in
@@ -393,12 +416,11 @@ the host's updates on at once: the Updates page and `GET /api/v1/oci` show the
 host enabled, `source: "enrolled"`. A rerun of `--enroll` without `--server`
 (to add a guest, or upgrade) keeps the server's record; `--rotate` needs
 `--server` and a new code, so the server gets the new tokens. A rotation never
-breaks what works: the new update token is made beside the old one (under the
-other of the names `update` and `update2`) and the agent is given a second
-token beside its first; both are sent, and only after the server has taken
-them are the old ones retired. If the server refuses, the new ones are removed
-and the old ones go on working, for the server and for an update it is
-running. If its answer is lost, the run asks the server, by the key it sent,
+breaks what works (see **Rotating** above): the new tokens are sent, and the
+old ones are retired only after the server has taken them, and only if no
+update runs on the host; otherwise `--retire-old` does it later. If the server
+refuses, the new ones are removed and the old ones go on working, for the
+server and for an update it is running. If its answer is lost, the run asks the server, by the key it sent,
 to remove what it may have kept, and says so plainly when it cannot. A host is
 enrolled with one server; moving it takes `--unenroll --updates` first.
 
@@ -889,7 +911,9 @@ configuration binds plus 1 GiB), makes the certificate and token, and starts the
 service. It prints the certificate fingerprint every run, and the token **once**:
 store it in a 0600 file for `concordctl --agent-token-file`; it is kept on the
 host only as a hash. A rerun changes only what changed; `--rotate-token` makes a
-new token. `--remove` uninstalls it (below).
+new token and replaces every old one, and is also the repair for a token hash
+file the agent cannot read (it then refuses every token): it is the one
+operation that does not read that file. `--remove` uninstalls it (below).
 
 To upgrade the agent, rerun the new release's installer the same way (or
 `deploy.sh --enroll` from the new release). It replaces the binary and restarts the service, and

@@ -80,6 +80,8 @@ const NODE_PRIVS: &[&str] = &["Sys.AccessNetwork"];
 /// What stands in the guest's place in the running map while its host's
 /// enrolment changes: no job or claim starts then.
 pub(crate) const ENROLLING: &str = "enrolment";
+/// More storages than any host's updates use.
+const MAX_STORAGES: usize = 16;
 /// The widest scratch range `deploy.sh` makes.
 const MAX_SCRATCH: u32 = 100;
 
@@ -641,6 +643,10 @@ struct ClaimBody {
     scratch_vmid_last: u32,
     template_storage: String,
     backup_storage: String,
+    /// Every storage the update role for storages is granted on (the root
+    /// volumes' and the backups'), as `deploy.sh` granted it: the privilege
+    /// check allows those privileges there and nowhere else.
+    storages: Vec<String>,
     platform: String,
     agent_url: String,
     agent_fingerprint: String,
@@ -685,6 +691,15 @@ fn check_form(c: &ClaimBody) -> Result<(), Rej> {
         if !name_ok(v) {
             return Err(Box::new(bad(format!("`{what}` is not a PVE name"))));
         }
+    }
+    if c.storages.is_empty()
+        || c.storages.len() > MAX_STORAGES
+        || !c.storages.iter().all(|s| name_ok(s))
+        || !c.storages.contains(&c.backup_storage)
+    {
+        return Err(Box::new(bad(format!(
+            "`storages` must name 1 to {MAX_STORAGES} PVE storages, the backup storage among them"
+        ))));
     }
     if ApiToken::parse_full_id(&c.token_id).is_err() {
         return Err(Box::new(bad("`token_id` is not USER@REALM!TOKENID")));
@@ -843,6 +858,7 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
     let _held = oci
         .hold(host, &c.node, before.is_some())
         .map_err(|why| Box::new(coded(StatusCode::CONFLICT, "update_in_progress", why)))?;
+    let storages = c.storages;
     let e = Enrolment {
         host: host.to_string(),
         node: c.node,
@@ -868,7 +884,7 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
             .updater_for(&e)
             .await
             .map_err(|why| Box::new(refused("refused", why)))?;
-        verify(h, &e).await?;
+        verify(h, &e, &storages).await?;
         Ok::<_, Rej>(updater)
     };
     let updater = tokio::time::timeout(VERIFY_BUDGET, checked)
@@ -898,7 +914,7 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
 /// Both credentials work from where the server runs: the update token at
 /// the address and pin the server has for the host, and the agent at the URL
 /// the host gave.
-async fn verify(h: &HostConfig, e: &Enrolment) -> Result<(), Rej> {
+async fn verify(h: &HostConfig, e: &Enrolment, storages: &[String]) -> Result<(), Rej> {
     let refused = |code: &str, why: String| coded(StatusCode::UNPROCESSABLE_ENTITY, code, why);
     let pve = HttpPveClient::new(
         h.api_url.clone(),
@@ -916,7 +932,37 @@ async fn verify(h: &HostConfig, e: &Enrolment) -> Result<(), Rej> {
             ),
         )
     })?;
-    check_privileges(&perms, e).map_err(|(code, why)| refused(code, why))?;
+    // Which guests and storages hold the pool's grant, as PVE counts them:
+    // read with the token itself, which has Pool.Audit on its pool.
+    let members = match pve
+        .request(
+            concord_pve::Method::Get,
+            "/pools",
+            &[("poolid", e.pool.clone())],
+        )
+        .await
+    {
+        Ok(v) => pool_members(&v, &e.pool),
+        Err(concord_pve::PveError::Http { status: 403, .. }) => {
+            return Err(Box::new(refused(
+                "token_lacks_privileges",
+                format!(
+                    "the update token cannot read the members of pool {} (Pool.Audit on /pool/{}); rerun deploy.sh --enroll on the host",
+                    e.pool, e.pool
+                ),
+            )))
+        }
+        Err(w) => {
+            return Err(Box::new(refused(
+                "token_refused",
+                format!(
+                    "the server could not read pool {} with the update token at {}: {w}",
+                    e.pool, h.api_url
+                ),
+            )))
+        }
+    };
+    check_privileges(&perms, e, storages, &members).map_err(|(code, why)| refused(code, why))?;
     let fp: Fingerprint = e
         .agent_fingerprint
         .parse()
@@ -947,20 +993,70 @@ fn token_is_concords(token_id: &str) -> Result<(), String> {
     }
 }
 
+/// What a pool holds, as `GET /pools?poolid=P` lists it (API2/Pool.pm
+/// index): guests by `vmid`, storages as `type: "storage"` by `storage`.
+#[derive(Debug, Default)]
+struct PoolMembers {
+    vms: HashSet<u64>,
+    storages: HashSet<String>,
+}
+
+fn pool_members(v: &serde_json::Value, pool: &str) -> PoolMembers {
+    let mut m = PoolMembers::default();
+    for x in v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("poolid").and_then(|i| i.as_str()) == Some(pool))
+        .filter_map(|p| p.get("members").and_then(|m| m.as_array()))
+        .flatten()
+    {
+        if x.get("type").and_then(|t| t.as_str()) == Some("storage") {
+            if let Some(s) = x.get("storage").and_then(|s| s.as_str()) {
+                m.storages.insert(s.to_string());
+            }
+        } else if let Some(n) = x.get("vmid").and_then(|n| n.as_u64()) {
+            m.vms.insert(n);
+        }
+    }
+    m
+}
+
 /// The token's privileges, as PVE reports them for it, against what
-/// `deploy.sh` grants: all of those on the enrolment's pool, storages and
-/// node, and nothing else anywhere. Too few would fail in the middle of a
-/// first update; more would be used for writes without anyone noticing.
-fn check_privileges(p: &Permissions, e: &Enrolment) -> Result<(), (&'static str, String)> {
+/// `deploy.sh` grants, path by path. Required: the pool role on the pool,
+/// the storage role on every storage the host names, the template role on
+/// the template storage, the node role on the node. Allowed, and nothing
+/// else anywhere: those, plus the pool role on the pool's own members,
+/// guests and storages, which is how PVE passes a pool grant on
+/// (RPCEnvironment.pm `compile_acl_path`; `get_effective_permissions` lists
+/// each member's path). Too few would fail in the middle of a first update;
+/// more would be used for writes without anyone noticing.
+///
+/// The pool role reported on a member storage grants nothing there (PVE
+/// checks `VM.*` on `/vms/N` and `Pool.Audit` on `/pool/P`); refusing it
+/// would refuse every token whose pool holds a storage. A member PVE no
+/// longer lists (a guest or storage gone, still named in the pool) reads as
+/// a grant outside the pool, and is refused.
+fn check_privileges(
+    p: &Permissions,
+    e: &Enrolment,
+    storages: &[String],
+    members: &PoolMembers,
+) -> Result<(), (&'static str, String)> {
     let pool = format!("/pool/{}", e.pool);
     let node = format!("/nodes/{}", e.node);
     let mut missing = Vec::new();
-    for (path, privs) in [
+    let mut need = vec![
         (pool.clone(), POOL_PRIVS),
         (format!("/storage/{}", e.template_storage), TMPL_PRIVS),
-        (format!("/storage/{}", e.backup_storage), STORE_PRIVS),
         (node.clone(), NODE_PRIVS),
-    ] {
+    ];
+    need.extend(
+        storages
+            .iter()
+            .map(|s| (format!("/storage/{s}"), STORE_PRIVS)),
+    );
+    for (path, privs) in need {
         missing.extend(
             privs
                 .iter()
@@ -970,24 +1066,28 @@ fn check_privileges(p: &Permissions, e: &Enrolment) -> Result<(), (&'static str,
     }
     let mut extra = Vec::new();
     for (path, privs) in &p.0 {
-        let allowed: &[&[&str]] = if *path == pool {
-            &[POOL_PRIVS]
-        } else if path
-            .strip_prefix("/vms/")
-            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        {
-            // The pool's guests, as PVE lists them for a pool grant.
-            &[POOL_PRIVS]
-        } else if path
-            .strip_prefix("/storage/")
-            .is_some_and(|s| !s.is_empty() && !s.contains('/'))
-        {
-            &[STORE_PRIVS, TMPL_PRIVS]
+        let mut allowed: Vec<&[&str]> = Vec::new();
+        if *path == pool {
+            allowed.push(POOL_PRIVS);
         } else if *path == node {
-            &[NODE_PRIVS]
-        } else {
-            &[]
-        };
+            allowed.push(NODE_PRIVS);
+        } else if let Some(v) = path.strip_prefix("/vms/") {
+            if v.parse::<u64>()
+                .is_ok_and(|n| n.to_string() == v && members.vms.contains(&n))
+            {
+                allowed.push(POOL_PRIVS);
+            }
+        } else if let Some(s) = path.strip_prefix("/storage/") {
+            if storages.iter().any(|x| x == s) {
+                allowed.push(STORE_PRIVS);
+            }
+            if s == e.template_storage {
+                allowed.push(TMPL_PRIVS);
+            }
+            if members.storages.contains(s) {
+                allowed.push(POOL_PRIVS);
+            }
+        }
         extra.extend(
             privs
                 .keys()
@@ -1010,7 +1110,7 @@ fn check_privileges(p: &Permissions, e: &Enrolment) -> Result<(), (&'static str,
         return Err((
             "token_too_wide",
             format!(
-                "the update token holds more than updates need ({}); enrol with the token deploy.sh --enroll makes, and remove grants made by hand",
+                "the update token holds more than updates need ({}); deploy.sh --enroll grants none of that, so it comes from an ACL for {UPDATE_USER} or a group it is in, besides the ones on its pool, storages and node: remove it, then enrol again",
                 list(extra)
             ),
         ));
@@ -1187,6 +1287,23 @@ mod tests {
         })
     }
 
+    /// The root volumes' storage and the backups', as `deploy.sh` grants them.
+    fn storages() -> Vec<String> {
+        vec!["local-lvm".into(), "local".into()]
+    }
+
+    /// Guest 120 in the pool, and the given storages.
+    fn members(stores: &[&str]) -> PoolMembers {
+        PoolMembers {
+            vms: [120].into(),
+            storages: stores.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn chk(g: serde_json::Value, e: &Enrolment) -> Result<(), (&'static str, String)> {
+        check_privileges(&perms(g), e, &storages(), &members(&[]))
+    }
+
     #[test]
     fn the_token_must_be_concords_with_exactly_the_update_grants() {
         let id = |u: &str, realm: &str, t: &str| format!("{u}@{realm}!{t}");
@@ -1201,52 +1318,122 @@ mod tests {
             assert!(token_is_concords(&t).is_err(), "{t}");
         }
         let e = enrolment();
-        assert_eq!(check_privileges(&perms(granted()), &e), Ok(()));
+        assert_eq!(chk(granted(), &e), Ok(()));
 
         let mut g = granted();
         g["/"] = json!({ "Sys.Modify": 1 });
-        let (code, why) = check_privileges(&perms(g), &e).unwrap_err();
+        let (code, why) = chk(g, &e).unwrap_err();
         assert_eq!(code, "token_too_wide");
         assert!(why.contains("Sys.Modify on /"), "{why}");
         let mut g = granted();
         g["/pool/other"] = json!({ "VM.Allocate": 1 });
-        assert_eq!(
-            check_privileges(&perms(g), &e).unwrap_err().0,
-            "token_too_wide"
-        );
+        assert_eq!(chk(g, &e).unwrap_err().0, "token_too_wide");
         let mut g = granted();
         g["/vms/120"]["Sys.Console"] = json!(1);
-        assert_eq!(
-            check_privileges(&perms(g), &e).unwrap_err().0,
-            "token_too_wide"
-        );
+        assert_eq!(chk(g, &e).unwrap_err().0, "token_too_wide");
         let mut g = granted();
         g["/vms"] = json!({ "VM.Audit": 1 });
-        assert_eq!(
-            check_privileges(&perms(g), &e).unwrap_err().0,
-            "token_too_wide"
-        );
+        assert_eq!(chk(g, &e).unwrap_err().0, "token_too_wide");
 
         let mut g = granted();
         g["/pool/pool1"]
             .as_object_mut()
             .unwrap()
             .remove("Pool.Audit");
-        let (code, why) = check_privileges(&perms(g), &e).unwrap_err();
+        let (code, why) = chk(g, &e).unwrap_err();
         assert_eq!(code, "token_lacks_privileges");
         assert!(why.contains("Pool.Audit on /pool/pool1"), "{why}");
         let mut g = granted();
         g.as_object_mut().unwrap().remove("/nodes/node1");
-        assert_eq!(
-            check_privileges(&perms(g), &e).unwrap_err().0,
-            "token_lacks_privileges"
-        );
+        assert_eq!(chk(g, &e).unwrap_err().0, "token_lacks_privileges");
         // A read-only token: authenticates, holds nothing an update needs.
         assert_eq!(
-            check_privileges(&perms(json!({ "/": {} })), &e)
-                .unwrap_err()
-                .0,
+            chk(json!({ "/": {} }), &e).unwrap_err().0,
             "token_lacks_privileges"
         );
+    }
+
+    #[test]
+    fn the_pool_role_is_allowed_on_the_pools_members_only() {
+        let e = enrolment();
+        let pool_role = || granted()["/pool/pool1"].clone();
+        let check = |g: serde_json::Value, stores: &[&str]| {
+            check_privileges(&perms(g), &e, &storages(), &members(stores))
+        };
+
+        // A storage in the pool: PVE reports the pool role on it too, with
+        // or without the storage role besides.
+        let mut g = granted();
+        g["/storage/tank"] = pool_role();
+        assert_eq!(check(g.clone(), &["tank"]), Ok(()));
+        let (code, why) = check(g, &[]).unwrap_err();
+        assert_eq!(code, "token_too_wide");
+        assert!(why.contains("VM.Allocate on /storage/tank"), "{why}");
+        let mut g = granted();
+        for (k, v) in pool_role().as_object().unwrap() {
+            g["/storage/local-lvm"][k] = v.clone();
+        }
+        assert_eq!(check(g.clone(), &["local-lvm"]), Ok(()));
+        assert_eq!(check(g, &[]).unwrap_err().0, "token_too_wide");
+
+        // A guest outside the pool with the pool role (an ACL by hand, or
+        // another pool's grant): refused, though the privileges are the
+        // pool role's.
+        let mut g = granted();
+        g["/vms/130"] = pool_role();
+        let (code, why) = check(g, &[]).unwrap_err();
+        assert_eq!(code, "token_too_wide");
+        assert!(why.contains("on /vms/130"), "{why}");
+        // Not a VMID as PVE writes one.
+        let mut g = granted();
+        g["/vms/0120"] = pool_role();
+        assert_eq!(check(g, &[]).unwrap_err().0, "token_too_wide");
+
+        // Storage privileges only on the storages the host names, the
+        // template role only on the template storage.
+        let mut g = granted();
+        g["/storage/other"] = json!({ "Datastore.AllocateSpace": 1 });
+        let (code, why) = check(g, &[]).unwrap_err();
+        assert_eq!(code, "token_too_wide");
+        assert!(
+            why.contains("Datastore.AllocateSpace on /storage/other"),
+            "{why}"
+        );
+        let mut g = granted();
+        g["/storage/local-lvm"]["Datastore.AllocateTemplate"] = json!(1);
+        assert_eq!(check(g, &[]).unwrap_err().0, "token_too_wide");
+        // A member storage carries the pool role, never the storage role.
+        let mut g = granted();
+        g["/storage/tank"] = json!({ "Datastore.AllocateSpace": 1 });
+        assert_eq!(check(g, &["tank"]).unwrap_err().0, "token_too_wide");
+
+        // Every storage named needs the storage role.
+        let mut g = granted();
+        g.as_object_mut().unwrap().remove("/storage/local-lvm");
+        let (code, why) = check(g, &[]).unwrap_err();
+        assert_eq!(code, "token_lacks_privileges");
+        assert!(why.contains("on /storage/local-lvm"), "{why}");
+    }
+
+    #[test]
+    fn pool_members_are_read_as_pve_lists_them() {
+        // GET /pools?poolid=P with a guest and a storage member, shaped as
+        // API2/Pool.pm and API2Tools.pm make them.
+        let v = json!([{
+            "poolid": "pool1",
+            "members": [
+                {"id": "lxc/120", "vmid": 120, "node": "node1", "type": "lxc", "status": "running"},
+                {"id": "storage/node1/tank", "storage": "tank", "node": "node1", "type": "storage",
+                 "plugintype": "dir", "status": "available", "shared": 0, "content": "rootdir"}
+            ]
+        }, {
+            "poolid": "other",
+            "members": [{"id": "qemu/130", "vmid": 130, "type": "qemu"}]
+        }]);
+        let m = pool_members(&v, "pool1");
+        assert_eq!(m.vms, [120].into());
+        assert_eq!(m.storages, ["tank".to_string()].into());
+        let m = pool_members(&json!([]), "pool1");
+        assert!(m.vms.is_empty() && m.storages.is_empty());
     }
 }
