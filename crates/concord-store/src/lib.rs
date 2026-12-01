@@ -16,6 +16,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod samples;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -23,6 +25,8 @@ use concord_oci::{DeployedImage, Digest, ImageRecords, RecordError};
 use concord_placement::{Rule, RuleKind, Source};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+
+pub use samples::{Pruned, Rollup, EVENT_KEEP_SECS, RAW_SECS, ROLLUP_KEEP_SECS};
 
 /// Each entry moves the schema one version on, in order, and is never
 /// changed once released: a database records how far it got.
@@ -127,6 +131,8 @@ const MIGRATIONS: &[&str] = &[
         rules_version INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (host, vmid)
     );",
+    // 3: pressure history (CON-15, CON-35).
+    samples::MIGRATION,
 ];
 
 /// A job's progress stops being recorded past this many lines; the last one

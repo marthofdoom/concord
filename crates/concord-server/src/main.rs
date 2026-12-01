@@ -13,6 +13,7 @@ use concord_inventory::{InventoryConfig, Poller};
 use concord_server::cli::{self, Cli};
 use concord_server::oci::{self, Oci, OciHost, Settings};
 use concord_server::placement;
+use concord_server::pressure;
 use concord_server::serve::{self, Limits};
 use concord_server::{guard_host, router_with, tls, AppState, Auth, AuthConfig};
 
@@ -53,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
     for (host, why) in oci::updates_off(&config, &oci_hosts) {
         tracing::warn!(%host, reason = %why, "OCI updates are off on this host");
     }
+    let sampler_hosts = pressure::hosts(&config, &secrets, &hosts);
     drop(secrets);
 
     let addr = config.listen;
@@ -94,13 +96,27 @@ async fn main() -> anyhow::Result<()> {
         inventory: inventory.clone(),
     };
     let _pin_sync = placement::spawn_sync(store.clone(), inventory.clone());
+    let _sampler = pressure::Sampler::new(
+        sampler_hosts,
+        inventory.clone(),
+        store.clone(),
+        Duration::from_secs(config.sampler_interval_secs),
+    )
+    .spawn();
+    let pressure_routes = pressure::routes(
+        store.clone(),
+        inventory.clone(),
+        config.sampler_interval_secs,
+    );
     let oci = Oci::new(store, inventory.clone(), resolver, oci_hosts, settings)?;
     let _checks = oci.spawn_checks();
     let app = guard_host(
         router_with(
             AppState { inventory },
             auth,
-            oci::routes(oci).merge(placement::routes(pins)),
+            oci::routes(oci)
+                .merge(placement::routes(pins))
+                .merge(pressure_routes),
         ),
         addr,
     );

@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+concord-core = { path = "../concord-core" }
 concord-oci = { path = "../concord-oci" }
 concord-placement = { path = "../concord-placement" }
 # SQLite is compiled in: a static binary with no system library to match.

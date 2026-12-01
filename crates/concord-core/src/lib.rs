@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod addr;
 pub mod agent;
+pub mod pressure;
 
 /// Semantic version of the whole workspace, stamped from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

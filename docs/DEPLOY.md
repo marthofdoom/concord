@@ -397,6 +397,10 @@ rest of Concord runs as before. `oci_check_interval_secs` (top level, default
 21600, 300 to 604800) is how often every adopted guest's reference is resolved
 again.
 
+`sampler_interval_secs` (top level, default 15, 5 to 300) is how often the
+server samples every host's pressure; the host agent, where one is configured
+under `[hosts.updates]`, is asked for the host's PSI, ARC and boot id each time.
+
 The server keeps its state in `state_dir`: `concord.db` (SQLite, 0600: image
 records, bind classes, the last registry check, every guest's update history,
 and jobs with their progress) and `oci-journal/` (0700: the update journals,

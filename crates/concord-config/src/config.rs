@@ -19,6 +19,8 @@ const DEFAULT_POLL_SECS: u64 = 10;
 /// How often adopted guests' references are resolved again.
 const DEFAULT_OCI_CHECK_SECS: u64 = 6 * 3600;
 const OCI_CHECK_SECS: std::ops::RangeInclusive<u64> = 300..=7 * 86400;
+const DEFAULT_SAMPLER_SECS: u64 = 15;
+const SAMPLER_SECS: std::ops::RangeInclusive<u64> = 5..=300;
 /// The platforms PVE nodes run on that Concord maps; skopeo pulls the node's own.
 const NODE_PLATFORMS: [&str; 2] = ["linux/amd64", "linux/arm64"];
 /// Far past any sensible setting; keeps arithmetic on the durations, such as
@@ -53,6 +55,8 @@ pub struct Config {
     pub budget: Budget,
     /// Seconds between registry checks of every adopted guest.
     pub oci_check_interval_secs: u64,
+    /// Seconds between pressure samples of every host (CON-35).
+    pub sampler_interval_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -127,6 +131,7 @@ struct RawConfig {
     hosts: Vec<toml::Value>,
     budget: Option<toml::Value>,
     oci_check_interval_secs: Option<u64>,
+    sampler_interval_secs: Option<u64>,
 }
 
 // Optional so that a missing field is reported by its own path.
@@ -243,6 +248,13 @@ impl Config {
             (None, Some(_)) => return Err(invalid("tls_cert", "required with tls_key")),
             _ => {}
         }
+        let sampler_interval_secs = raw.sampler_interval_secs.unwrap_or(DEFAULT_SAMPLER_SECS);
+        if !SAMPLER_SECS.contains(&sampler_interval_secs) {
+            return Err(invalid(
+                "sampler_interval_secs",
+                format!("must be {} to {}", SAMPLER_SECS.start(), SAMPLER_SECS.end()),
+            ));
+        }
         Ok(Config {
             listen: raw.listen.unwrap_or(DEFAULT_LISTEN),
             poll_interval_secs,
@@ -256,6 +268,7 @@ impl Config {
             hosts,
             budget,
             oci_check_interval_secs,
+            sampler_interval_secs,
         })
     }
 

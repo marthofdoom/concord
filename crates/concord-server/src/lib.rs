@@ -12,6 +12,7 @@ pub mod cli;
 mod host_guard;
 pub mod oci;
 pub mod placement;
+pub mod pressure;
 pub mod serve;
 pub mod tls;
 mod ui;

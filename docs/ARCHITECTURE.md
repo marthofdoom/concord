@@ -605,6 +605,54 @@ admin and are audited, and recorded on the guest's history),
 `concordctl pin` (`show`, `prefer`, `hard`, `anti`, `clear`, `orphans`,
 `discard`), and the placement panel on the guest page.
 
+### 5a. Pressure history (CON-35, with CON-15's persistence)
+
+Placement (§5) needs to tell a spike from sustained pressure, so Concord keeps
+what it saw. A sampler task in the server reads every host every 15 seconds
+(`sampler_interval_secs`, 5 to 300) and writes to the state store:
+
+- `host_sample`: the host's PSI (`some`/`full`, `avg10` and `avg60`, for CPU,
+  memory and I/O), memory total and available, KSM, ZFS ARC size and ceiling,
+  thread count, uptime and boot id. PVE's node status has no PSI, so these come
+  from the host agent's `/v1/host/report`; PVE's node status fills in memory,
+  KSM and uptime when the agent cannot be asked. A host with no agent has no host
+  PSI, and the reason is recorded once as an event.
+- `guest_sample`: each running guest's CPU, memory, PSI and disk read and write
+  byte deltas, from PVE's own guest lists (two calls per host per tick). The
+  inventory poller does not keep these fields, and the sampler stays out of its
+  all-or-nothing cycle.
+- `host_event`: a `reboot` (the boot id changed, or uptime went backwards by
+  more than elapsed time allows, which is also seen across a restart of
+  Concord), `agent_down` and `agent_up` on the edges only, and `no_agent`.
+
+Raw samples are kept 7 days. Older ones are folded into 5-minute rollups
+(p50, p90 and max per metric) kept 30 days; events are kept 90 days. Retention
+runs hourly, rolls up before it deletes and does so in one transaction per
+six-hour slice, so a crash loses nothing and a rerun is a no-op. The history is
+for trends and capacity; the API serves raw samples (up to 24 h).
+
+**What counts as pressure.** The rules live in `concord_core::pressure` as pure
+functions. Windows are fixed: 5 minutes (quick, reversible reactions) and 30
+minutes (anything that moves a guest). The statistic is the p90 of PSI `some`
+per resource, by nearest rank (no interpolation), so a burst shorter than a tenth
+of a window cannot move it. Pressure is **sustained** only when the p90 over the
+whole 30-minute window is above 25%, and stays sustained until that p90 is at or
+under 10%; a window the sampler did not observe end to end (less than 90% of its
+span, or under half the expected samples) can never be sustained. A p90 over 25%
+in the short window alone is a **spike**, which changes nothing. Because
+"sustained" has memory, the verdict is replayed over the last six hours of
+history, minute by minute, rather than guessed from the latest window.
+
+Commitment is the sum of running guests' `maxmem` over usable RAM (RAM less the
+ARC ceiling) and the sum of their vCPUs over host threads, computed from the
+inventory and the latest sample when asked.
+
+Surfaces: `GET /api/v1/hosts/{host}/pressure?window=5m|30m|24h` and
+`GET /api/v1/guests/{host}/{vmid}/pressure` (series, figures for the window,
+verdicts, commitment, events, and notes saying why anything is missing),
+`concordctl pressure host|guest`, and a pressure section on the console's host
+page. All are read-only and open to read-only users.
+
 ### 6. Backups
 
 Concord owns every guest's backup schedule, driving PVE backup jobs into PBS,

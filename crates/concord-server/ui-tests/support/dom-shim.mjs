@@ -78,6 +78,8 @@ export function installDom({ hash = "#/", fetchImpl, timers }) {
     hidden: false, title: "", listeners: {},
     createElement: (t) => new Element(t),
     createTextNode: (t) => new Text(t),
+    // SVG elements are plain elements to the shim; the namespace is not modelled.
+    createElementNS: (_ns, t) => new Element(t),
     getElementById: (id) => (id === "app" ? root : null),
     addEventListener(t, f) { (this.listeners[t] ||= []).push(f); },
   };

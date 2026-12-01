@@ -21,6 +21,20 @@ OCI updates run from the Concord server, through its API, so the web UI and
   prefer|hard|anti|clear|show|orphans|discard`, and a placement panel on the guest page.
   The inventory now also records `ha`, `replicated` and the names of a
   container's raw `lxc.*` settings.
+- Pressure history (CON-35, with CON-15's persistence): a sampler reads each
+  host every 15 seconds (`sampler_interval_secs`, 5 to 300) and keeps host and
+  guest samples, with reboot and agent-outage events, in the state store. Raw
+  samples are kept 7 days, then 5-minute rollups (p50, p90, max) for 30 days.
+  Host PSI, ARC and boot id come from the host agent, guest figures from PVE; a
+  host without an agent has no host PSI and says why. Pressure is called
+  sustained only when the p90 of PSI `some` over the whole 30-minute window is
+  over 25% (until it is back under 10%); a short burst is a spike and counts
+  for nothing. `GET /api/v1/hosts/{host}/pressure` and
+  `GET /api/v1/guests/{host}/{vmid}/pressure` (`?window=5m|30m|24h`),
+  `concordctl pressure host|guest`, and a pressure section on the console's host
+  page, all read-only. The store's schema gains tables `host_sample`,
+  `guest_sample`, `host_event` and `sample_rollup` (a migration; older Concord
+  refuses the newer store).
 - State store: `concord.db` (SQLite, compiled in) in the server's state
   directory holds image records, bind classes, the last registry check, every
   guest's update history, and jobs with their progress. Schema migrations are

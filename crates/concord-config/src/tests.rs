@@ -524,3 +524,15 @@ fn update_and_agent_secrets_are_optional_keyed_and_overridable() {
     assert_eq!(update_env_var("pve-2"), "CONCORD_UPDATE_TOKEN_PVE_2");
     assert_eq!(agent_env_var("pve-2"), "CONCORD_AGENT_TOKEN_PVE_2");
 }
+
+#[test]
+fn the_sampler_interval_defaults_and_is_bounded() {
+    let c = Config::parse(EXAMPLE).unwrap();
+    assert_eq!(c.sampler_interval_secs, 15);
+    let c = Config::parse(&format!("sampler_interval_secs = 30\n{EXAMPLE}")).unwrap();
+    assert_eq!(c.sampler_interval_secs, 30);
+    for bad in [0, 4, 301] {
+        let e = err(&format!("sampler_interval_secs = {bad}\n{EXAMPLE}"));
+        assert!(e.starts_with("sampler_interval_secs"), "{bad}: {e}");
+    }
+}
