@@ -149,8 +149,10 @@ pub struct BlockFacts {
     pub name: String,
     /// The active scheduler, e.g. `none` or `mq-deadline`.
     pub scheduler: Option<String>,
-    /// Whether the kernel offers `io.cost` (the root cgroup has `io.cost.qos`).
-    pub io_cost_available: bool,
+    /// Whether `io.cost` is switched on for this device (`enable=1` in the
+    /// root cgroup's `io.cost.qos`); `None` when the file or the device's
+    /// `MAJ:MIN` cannot be read.
+    pub io_cost_enabled: Option<bool>,
 }
 
 /// A physical network interface.
@@ -173,6 +175,9 @@ pub struct HostFacts {
     /// `None` when the host has no ZFS.
     pub zfs_arc: Option<ZfsArc>,
     pub cpu: CpuFacts,
+    /// The kernel offers `io.cost` (the root cgroup has `io.cost.qos`); whether
+    /// it is enabled is per device, in `block_devices`.
+    pub io_cost_supported: bool,
     pub block_devices: Vec<BlockFacts>,
     pub nics: Vec<NicFacts>,
     pub uptime_secs: Option<f64>,

@@ -51,6 +51,16 @@ pub fn parse_psi(text: &str) -> Option<Psi> {
     Some(Psi { some: some?, full })
 }
 
+/// Whether `io.cost.qos` (`259:0 enable=1 ctrl=auto ...`, one line per device
+/// that has ever been configured) enables `io.cost` for `majmin`. A device
+/// with no line is off, so an empty file means off everywhere.
+pub fn parse_io_cost_enabled(text: &str, majmin: &str) -> bool {
+    text.lines().any(|l| {
+        let mut it = l.split_whitespace();
+        it.next() == Some(majmin) && it.any(|kv| kv == "enable=1")
+    })
+}
+
 /// A `Key:   123 kB` line of `/proc/meminfo`, in bytes.
 pub fn meminfo_bytes(text: &str, key: &str) -> Option<u64> {
     let rest = text
@@ -195,7 +205,7 @@ impl HostFactsSource {
         };
         let meminfo = self.proc("meminfo");
         let mem = |k: &str| meminfo.as_deref().and_then(|t| meminfo_bytes(t, k));
-        let io_cost = self.sys_dir.join("fs/cgroup/io.cost.qos").exists();
+        let io_cost_qos = self.sys("fs/cgroup/io.cost.qos");
         let modules = self.proc("modules").unwrap_or_default();
         let missing = missing_modules(&modules, &self.required_modules);
         HostFacts {
@@ -213,6 +223,7 @@ impl HostFactsSource {
                 .proc("spl/kstat/zfs/arcstats")
                 .and_then(|t| parse_arc(&t)),
             cpu: parse_cpuinfo(&self.proc("cpuinfo").unwrap_or_default()),
+            io_cost_supported: io_cost_qos.is_some(),
             block_devices: self
                 .physical("block")
                 .into_iter()
@@ -220,8 +231,11 @@ impl HostFactsSource {
                     scheduler: self
                         .sys(&format!("block/{name}/queue/scheduler"))
                         .and_then(|t| parse_scheduler(&t)),
+                    io_cost_enabled: io_cost_qos.as_deref().and_then(|q| {
+                        let dev = self.sys(&format!("block/{name}/dev"))?;
+                        Some(parse_io_cost_enabled(q, dev.trim()))
+                    }),
                     name,
-                    io_cost_available: io_cost,
                 })
                 .collect(),
             nics: self
@@ -334,6 +348,16 @@ mod tests {
     }
 
     #[test]
+    fn io_cost_state_is_per_device() {
+        let q = "259:0 enable=1 ctrl=user rpct=0.00\n8:0 enable=0 ctrl=auto rpct=0.00\n";
+        assert!(parse_io_cost_enabled(q, "259:0"));
+        assert!(!parse_io_cost_enabled(q, "8:0"));
+        assert!(!parse_io_cost_enabled(q, "259:1"));
+        // An empty file (supported, enabled nowhere) is off for every device.
+        assert!(!parse_io_cost_enabled("", "259:0"));
+    }
+
+    #[test]
     fn required_modules() {
         assert!(loaded_modules(MODULES).contains("bcachefs"));
         assert!(missing_modules(MODULES, &[]).is_empty());
@@ -363,8 +387,13 @@ mod tests {
         w(&p, "uptime", "613790.24 3512224.85\n");
         w(&p, "sys/kernel/random/boot_id", "example-boot-id\n");
         w(&s, "kernel/mm/ksm/pages_shared", "0\n");
-        w(&s, "fs/cgroup/io.cost.qos", "");
+        w(
+            &s,
+            "fs/cgroup/io.cost.qos",
+            "259:0 enable=1 ctrl=user rpct=0.00\n8:0 enable=0 ctrl=auto\n",
+        );
         w(&s, "block/nvme0n1/device/x", "");
+        w(&s, "block/nvme0n1/dev", "259:0\n");
         w(&s, "block/nvme0n1/queue/scheduler", "[none] mq-deadline\n");
         w(&s, "block/loop0/queue/scheduler", "none\n");
         w(&s, "class/net/nic0/device/x", "");
@@ -384,7 +413,8 @@ mod tests {
         assert!(r.zfs_arc.is_none());
         assert_eq!(r.block_devices.len(), 1);
         assert_eq!(r.block_devices[0].scheduler.as_deref(), Some("none"));
-        assert!(r.block_devices[0].io_cost_available);
+        assert!(r.io_cost_supported);
+        assert_eq!(r.block_devices[0].io_cost_enabled, Some(true));
         assert_eq!(r.nics.len(), 1);
         assert_eq!(r.nics[0].speed_mbps, Some(1000));
         assert_eq!(r.nics[0].operstate.as_deref(), Some("up"));
@@ -400,6 +430,7 @@ mod tests {
         let r = empty.report();
         assert!(r.mem_total_bytes.is_none() && r.nics.is_empty() && r.boot_id.is_none());
         assert!(!r.storage_module_ok);
+        assert!(!r.io_cost_supported);
         assert_eq!(r.missing_modules, ["bcachefs"]);
     }
 }

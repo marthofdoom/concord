@@ -467,6 +467,24 @@ impl Store {
         let meta = match fs::symlink_metadata(p) {
             Ok(m) => m,
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                // symlink_metadata follows the parents, so a missing leaf under
+                // a symlinked directory must be refused here too; otherwise the
+                // answer flips to 422 the moment the leaf is created.
+                if let Some(anc) = p
+                    .ancestors()
+                    .skip(1)
+                    .find(|a| fs::symlink_metadata(a).is_ok())
+                {
+                    let canon =
+                        fs::canonicalize(anc).map_err(|e| Internal(format!("{src}: {e}")))?;
+                    if canon.as_os_str() != anc.as_os_str() {
+                        return Err(Refused(format!(
+                            "{src}: reached through a symlink ({} resolves to {})",
+                            anc.display(),
+                            canon.display()
+                        )));
+                    }
+                }
                 return Ok(PathCheck {
                     exists: false,
                     path: src.to_string(),

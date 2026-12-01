@@ -1859,11 +1859,13 @@ fn path_check_reports_the_configs_own_source() {
         182,
         &format!(
             "mp0: {}/,mp=/a\nmp1: {},mp=/b\nmp2: {},mp=/c\nmp3: {}/file,mp=/d\n\
-             mp4: /etc,mp=/e\nmp5: local:100/vm-1.raw,mp=/f\n",
+             mp4: /etc,mp=/e\nmp5: local:100/vm-1.raw,mp=/f\n\
+             mp6: {}/new,mp=/g\n",
             bind.display(),
             gone.display(),
             link.display(),
-            base.join("binds").display()
+            base.join("binds").display(),
+            link.display()
         ),
         "stopped",
     );
@@ -1879,6 +1881,8 @@ fn path_check_reports_the_configs_own_source() {
     let file = s.path_check(182, 3).unwrap();
     assert!(file.exists && !file.is_dir);
     assert!(matches!(s.path_check(182, 4), Err(AgentError::Refused(_))));
+    // A missing leaf under a symlinked parent is refused like a symlinked source.
+    assert!(matches!(s.path_check(182, 6), Err(AgentError::Refused(_))));
     // A volume mount is not a bind, so it has no host path to check.
     assert!(matches!(s.path_check(182, 5), Err(AgentError::NotFound(_))));
     assert!(matches!(s.path_check(182, 9), Err(AgentError::NotFound(_))));
