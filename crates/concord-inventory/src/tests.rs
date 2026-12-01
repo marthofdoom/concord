@@ -610,6 +610,38 @@ async fn config_facts_survive_a_failed_config_call() {
 }
 
 #[tokio::test]
+async fn ha_survives_a_failed_status_call() {
+    let m = base(nodes_json(&[("n1", "online")]))
+        .on(
+            Method::Get,
+            "/nodes/n1/qemu",
+            json!([{"vmid":5,"status":"running"}]),
+        )
+        .on(Method::Get, "/nodes/n1/lxc", json!([]))
+        .on(Method::Get, "/nodes/n1/qemu/5/config", json!({"cores": 1}))
+        .on(
+            Method::Get,
+            "/nodes/n1/qemu/5/status/current",
+            json!({"status":"running","ha":{"managed":1}}),
+        )
+        .on_err(
+            Method::Get,
+            "/nodes/n1/qemu/5/status/current",
+            PveError::Timeout,
+        );
+    let (mut p, h) = Poller::new(vec![("a".into(), arc(m))], cfg());
+    p.run_cycle().await;
+    assert!(snap(&h).hosts[0].guests[0].ha);
+    p.run_cycle().await;
+    let g = &snap(&h).hosts[0].guests[0];
+    assert!(g
+        .detail_error
+        .as_deref()
+        .is_some_and(|e| e.contains("status")));
+    assert!(g.ha, "a failed status call must not clear HA");
+}
+
+#[tokio::test]
 async fn replication_jobs_mark_their_guests_and_an_unreadable_list_changes_nothing() {
     let m = simple(&[1, 2])
         .on(

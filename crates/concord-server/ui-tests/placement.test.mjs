@@ -6,7 +6,7 @@ import * as P from "../assets/placement.js";
 const view = (over = {}) => ({
   host: "h1", vmid: 100, kind: "qemu", config_known: true,
   profile: { kind: "floating" },
-  rules: [],
+  rules: [], rules_version: 3,
   verdicts: [{ host: "h1", verdict: "allow" }, { host: "h2", verdict: "allow" }],
   recovery: { action: "restart_elsewhere", prefer_first: [] },
   ...over,
@@ -78,6 +78,16 @@ test("recovery says what happens to the guest", () => {
   assert.match(w.text, /Waits for h1.*hostpci0/);
   assert.match(P.recoveryView(view({ recovery: { action: "blocked", host: "h1", reason: "nas" } })).text, /Held by its pin \(nas\)/);
   assert.equal(P.recoveryView(view({ recovery: {} })).text, "Unknown.");
+  const b = P.recoveryView(view({ recovery: { action: "decide_from_backup", host: "h1", reasons: ["args"] } }));
+  assert.equal(b.cls, "warn");
+  assert.match(b.text, /Check the backup's configuration before restoring.*args/);
+});
+
+test("an unknown profile is shown as such, with its reasons", () => {
+  const p = P.profileView(view({ profile: { kind: "unknown", reasons: [{ key: "config", reason: "PVE shows no config" }] } }));
+  assert.deepEqual([p.cls, p.text], ["warn", "Unknown"]);
+  assert.deepEqual(p.reasons, [{ key: "config", reason: "PVE shows no config" }]);
+  assert.match(p.note, /not moved automatically/);
 });
 
 test("only the operator's rules are sent back, without the detectors'", () => {
@@ -183,7 +193,8 @@ test("an admin's form sends the whole set of the operator's rules", async () => 
   input.props.oninput({ target: { value: "h2" } });
   await form.props.onsubmit({ preventDefault() {} });
   assert.equal(calls[1].method, "PUT");
-  assert.deepEqual(JSON.parse(calls[1].body), { rules: [{ kind: "prefer", hosts: ["h2"], reason: "" }] });
+  // It quotes the version it was shown.
+  assert.deepEqual(JSON.parse(calls[1].body), { version: 3, rules: [{ kind: "prefer", hosts: ["h2"], reason: "" }] });
   const t = texts(panel.el);
   assert.match(t, /Saved\./);
   // The saved rule can be removed again.
@@ -213,4 +224,67 @@ test("a failed load says so and shows no stale picture", async () => {
   await panel.update();
   assert.match(texts(panel.el), /could not be loaded: boom/);
   assert.doesNotMatch(texts(panel.el), /Floating/);
+});
+
+test("a conflict is told apart from another refusal", () => {
+  assert.deepEqual(P.saveResult(409, { error: "x" }), { data: null, conflict: true, error: "changed by someone else — reload" });
+  assert.equal(P.saveResult(400, { error: "bad" }).conflict, false);
+  assert.equal(P.saveResult(400, { error: "bad" }).error, "bad");
+  assert.equal(P.saveResult(200, view()).data.host, "h1");
+});
+
+test("a save that lost to another admin says so and shows what is there now", async () => {
+  globalThis.document = { activeElement: null };
+  const theirs = view({ rules_version: 4, rules: [{ kind: "hard", hosts: ["h1"], source: "user", reason: "nas" }] });
+  const { deps, calls } = fakeDeps("admin", [[200, view()], [409, { error: "changed", code: "conflict" }], [200, theirs]]);
+  const panel = P.createPlacementPanel(deps);
+  await panel.update();
+  let form, input;
+  walk(panel.el, (x) => { if (x.tag === "form") form = x; });
+  walk(form, (x) => { if (x.tag === "input" && x.props.oninput && !x.props.maxLength) input = x; });
+  input.props.oninput({ target: { value: "h2" } });
+  await form.props.onsubmit({ preventDefault() {} });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].method, "GET");
+  const t = texts(panel.el);
+  assert.match(t, /Not saved: changed by someone else — reload/);
+  // The other admin's pin is now on screen.
+  assert.match(t, /nas/);
+});
+
+test("orphaned rules are listed with a discard for admins only", async () => {
+  const o = { host: "h1", vmid: 101, orphaned_at: 50, rules: [{ kind: "hard", hosts: ["h1"], recovery_override: true }, { kind: "anti", group: "dns" }] };
+  assert.deepEqual(P.orphanRow(o), { guest: "h1/101", rules: "hard h1 (restore elsewhere allowed); anti dns", since: 50 });
+  assert.equal(P.orphanPath(o), "/api/v1/placement/orphans/h1/101/50");
+  assert.equal(P.orphanPath({ host: "a/b", vmid: 1, orphaned_at: 2 }), "/api/v1/placement/orphans/a%2Fb/1/2");
+  for (const [role, buttonsWanted] of [["admin", 1], ["readonly", 0]]) {
+    const f = fakeDeps(role, [[200, { orphans: [o] }]]);
+    const panel = P.createOrphanPanel({ ...f.deps, fmtAgo: (t) => "at " + t });
+    await panel.update();
+    const t = texts(panel.el);
+    assert.match(t, /h1\/101/);
+    assert.match(t, /anti dns/);
+    assert.equal(buttons(panel.el).length, buttonsWanted);
+  }
+  // Nothing orphaned: nothing shown.
+  const f = fakeDeps("admin", [[200, { orphans: [] }]]);
+  const panel = P.createOrphanPanel({ ...f.deps, fmtAgo: String });
+  await panel.update();
+  assert.equal(texts(panel.el), "");
+  // A failure is said, not hidden.
+  const g = fakeDeps("admin", [[500, { error: "boom" }]]);
+  const p2 = P.createOrphanPanel({ ...g.deps, fmtAgo: String });
+  await p2.update();
+  assert.match(texts(p2.el), /could not be loaded: boom/);
+});
+
+test("discarding an orphaned set sends a DELETE and reloads the list", async () => {
+  const o = { host: "h1", vmid: 101, orphaned_at: 50, rules: [{ kind: "anti", group: "dns" }] };
+  const f = fakeDeps("admin", [[200, { orphans: [o] }], [200, { discarded: true }], [200, { orphans: [] }]]);
+  const panel = P.createOrphanPanel({ ...f.deps, fmtAgo: String });
+  await panel.update();
+  await buttons(panel.el)[0].props.onclick();
+  assert.deepEqual(f.calls.map((c) => c.method + " " + c.path), [
+    "GET /api/v1/placement/orphans", "DELETE /api/v1/placement/orphans/h1/101/50", "GET /api/v1/placement/orphans"]);
+  assert.match(texts(panel.el), /Discarded/);
 });

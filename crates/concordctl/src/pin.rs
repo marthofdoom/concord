@@ -4,9 +4,10 @@
 //! sends the operator's side of them back.
 //!
 //! The API replaces a guest's whole set of operator rules, so a change reads
-//! the set, alters one rule in it and writes it back. Two operators editing
-//! the same guest in the same instant can overwrite each other; the result
-//! shows what the guest now has.
+//! the set, alters one rule in it and writes it back, quoting the version it
+//! read. If someone else changed the rules in between the server answers 409;
+//! the change is one rule, so it is read and applied once more on the fresh
+//! set before giving up. The result shows what the guest now has.
 
 use clap::Subcommand;
 use reqwest::Method;
@@ -49,6 +50,16 @@ pub enum PinCommand {
         group: String,
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Operator rules whose guest is gone, or was replaced by another guest
+    /// with the same host and VMID. They apply to nobody.
+    Orphans,
+    /// Deletes one orphaned set (the time is the ORPHANED column of
+    /// `pin orphans`).
+    Discard {
+        host: String,
+        vmid: u32,
+        orphaned_at: u64,
     },
     /// Removes your rules from the guest: all of them, or one kind. The rules
     /// Concord derives from the guest's hardware cannot be removed; they go
@@ -114,8 +125,54 @@ fn without(mut rules: Vec<Value>, kind: Option<&str>, group: Option<&str>) -> Ve
     rules
 }
 
+/// Runs `attempt` and, if the server says the rules changed under it (409),
+/// once more: it reads the set afresh each time.
+async fn retried<F, Fut>(mut attempt: F) -> Result<Value, CtlError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, CtlError>>,
+{
+    match attempt().await {
+        Err(CtlError::Server { status: 409, .. }) => attempt().await.map_err(|e| match e {
+            CtlError::Server { status: 409, .. } => CtlError::Server {
+                status: 409,
+                message: "the rules were changed by someone else twice in a row; run it again"
+                    .into(),
+            },
+            e => e,
+        }),
+        r => r,
+    }
+}
+
 pub(super) async fn pin(cli: &Cli, cmd: &PinCommand) -> Result<String, CtlError> {
+    match cmd {
+        PinCommand::Orphans => {
+            let v = request(cli, Method::GET, "/api/v1/placement/orphans", &[], None).await?;
+            return render_orphans(cli, &v);
+        }
+        PinCommand::Discard {
+            host,
+            vmid,
+            orphaned_at,
+        } => {
+            let path = format!(
+                "/api/v1/placement/orphans/{}/{vmid}/{orphaned_at}",
+                encode_segment(host)
+            );
+            let v = request(cli, Method::DELETE, &path, &[], None).await?;
+            return if cli.json {
+                pretty(&v)
+            } else {
+                Ok(format!("discarded the rules of {}/{vmid}", sanitize(host)))
+            };
+        }
+        _ => {}
+    }
     let (host, vmid) = match cmd {
+        PinCommand::Orphans | PinCommand::Discard { .. } => {
+            return Err(CtlError::Decode("no guest".into()))
+        }
         PinCommand::Show { host, vmid }
         | PinCommand::Prefer { host, vmid, .. }
         | PinCommand::Hard { host, vmid, .. }
@@ -123,10 +180,19 @@ pub(super) async fn pin(cli: &Cli, cmd: &PinCommand) -> Result<String, CtlError>
         | PinCommand::Clear { host, vmid, .. } => (host, *vmid),
     };
     let path = path(host, vmid);
-    let current = request(cli, Method::GET, &path, &[], None).await?;
+    if let PinCommand::Show { .. } = cmd {
+        let current = request(cli, Method::GET, &path, &[], None).await?;
+        return render(cli, &current);
+    }
+    let now = retried(|| change(cli, cmd, &path)).await?;
+    render(cli, &now)
+}
+
+/// One read-modify-write of the guest's operator rules.
+async fn change(cli: &Cli, cmd: &PinCommand, path: &str) -> Result<Value, CtlError> {
+    let current = request(cli, Method::GET, path, &[], None).await?;
     let reason = |r: &Option<String>| json!(r.clone().unwrap_or_default());
     let rules = match cmd {
-        PinCommand::Show { .. } => return render(cli, &current),
         PinCommand::Prefer {
             hosts, reason: r, ..
         } => put_rule(
@@ -152,16 +218,66 @@ pub(super) async fn pin(cli: &Cli, cmd: &PinCommand) -> Result<String, CtlError>
         PinCommand::Clear { kind, group, .. } => {
             without(user_rules(&current), kind.as_deref(), group.as_deref())
         }
+        _ => return Err(CtlError::Decode("not a change".into())),
     };
-    let now = request(
+    request(
         cli,
         Method::PUT,
-        &path,
+        path,
         &[],
-        Some(&json!({ "rules": rules })),
+        Some(&json!({ "version": current["rules_version"], "rules": rules })),
     )
-    .await?;
-    render(cli, &now)
+    .await
+}
+
+fn render_orphans(cli: &Cli, v: &Value) -> Result<String, CtlError> {
+    if cli.json {
+        return pretty(v);
+    }
+    let rows: Vec<Vec<String>> = v["orphans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|o| {
+            let (host, vmid, at) = (
+                str_of(o, "host"),
+                o["vmid"].to_string(),
+                o["orphaned_at"].to_string(),
+            );
+            o["rules"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    let what = match r["group"].as_str() {
+                        Some(g) => format!("group {g}"),
+                        None => r["hosts"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" > "),
+                    };
+                    vec![
+                        sanitize(&host),
+                        vmid.clone(),
+                        at.clone(),
+                        sanitize(&str_of(r, "kind")),
+                        sanitize(&what),
+                        sanitize(&str_of(r, "reason")),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok("no orphaned rules".into());
+    }
+    Ok(table(
+        &["HOST", "VMID", "ORPHANED", "KIND", "WHAT", "WHY"],
+        rows,
+    ))
 }
 
 fn render(cli: &Cli, v: &Value) -> Result<String, CtlError> {
@@ -184,6 +300,18 @@ fn render(cli: &Cli, v: &Value) -> Result<String, CtlError> {
                 sanitize(&str_of(t, "reason"))
             ));
         }
+    } else if p["kind"] == "unknown" {
+        out.push(
+            "profile   unknown: it is not moved automatically, and an operator's preflight must read its config first"
+                .into(),
+        );
+        for t in p["reasons"].as_array().into_iter().flatten() {
+            out.push(format!(
+                "  {:<14}{}",
+                sanitize(&str_of(t, "key")),
+                sanitize(&str_of(t, "reason"))
+            ));
+        }
     } else {
         out.push("profile   floating: nothing ties it to a host".into());
     }
@@ -196,6 +324,8 @@ fn render(cli: &Cli, v: &Value) -> Result<String, CtlError> {
         match r["action"].as_str() {
             Some("restart_elsewhere") => "restart elsewhere at once".to_string(),
             Some("wait_for_host") => "wait for the host to return".to_string(),
+            Some("decide_from_backup") =>
+                "check the backup's config before restoring (what ties it is not known)".to_string(),
             Some("blocked") => format!(
                 "blocked by its pin ({}); `pin hard ... --recovery-override` accepts a restore elsewhere",
                 sanitize(&str_of(r, "reason"))
@@ -269,6 +399,55 @@ mod tests {
             json!({"kind": "anti", "group": "g1", "reason": ""}),
             json!({"kind": "anti", "group": "g2", "reason": ""}),
         ]
+    }
+
+    #[tokio::test]
+    async fn a_conflict_is_retried_once_and_then_reported() {
+        let conflict = || CtlError::Server {
+            status: 409,
+            message: "x".into(),
+        };
+        let calls = std::cell::Cell::new(0);
+        let r = retried(|| {
+            calls.set(calls.get() + 1);
+            let first = calls.get() == 1;
+            async move {
+                if first {
+                    Err(conflict())
+                } else {
+                    Ok(json!("done"))
+                }
+            }
+        })
+        .await;
+        assert_eq!(r.unwrap(), json!("done"));
+        assert_eq!(calls.get(), 2);
+
+        calls.set(0);
+        let r = retried(|| {
+            calls.set(calls.get() + 1);
+            async { Err(conflict()) }
+        })
+        .await;
+        assert!(
+            matches!(r, Err(CtlError::Server { status: 409, ref message }) if message.contains("twice"))
+        );
+        assert_eq!(calls.get(), 2);
+
+        // Other errors are not retried.
+        calls.set(0);
+        let r = retried(|| {
+            calls.set(calls.get() + 1);
+            async {
+                Err(CtlError::Server {
+                    status: 403,
+                    message: "no".into(),
+                })
+            }
+        })
+        .await;
+        assert!(matches!(r, Err(CtlError::Server { status: 403, .. })));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

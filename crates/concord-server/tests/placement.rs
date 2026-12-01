@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use concord_inventory::{InventoryConfig, InventoryHandle, Poller};
-use concord_pve::{Method, MockPve, PveApi};
+use concord_pve::{Method, MockPve, PveApi, PveError};
 use concord_server::placement::{self, PlacementState};
 use concord_server::users::{Role, Users};
 use concord_server::{router_with, AppState, Auth, AuthConfig};
@@ -18,6 +18,7 @@ use tower::ServiceExt;
 struct App {
     router: axum::Router,
     admin: String,
+    admin2: String,
     reader: String,
     store: Arc<Store>,
     inventory: InventoryHandle,
@@ -62,12 +63,14 @@ async fn app(cycles: usize) -> App {
     let dir = tempfile::tempdir().expect("tmp");
     let users = dir.path().join("users.toml");
     let admin = Users::add_token(&users, "admin1", Role::Admin).expect("token");
+    let admin2 = Users::add_token(&users, "admin2", Role::Admin).expect("token");
     let reader = Users::add_token(&users, "reader1", Role::ReadOnly).expect("token");
     let auth = Auth::new(AuthConfig::new(users, false)).expect("auth");
     let h1 = host(
         "n1",
         json!([{"vmid": 100, "status": "running"}, {"vmid": 101, "status": "running"}]),
-        json!([{"vmid": 102, "status": "running"}, {"vmid": 104, "status": "running"}]),
+        json!([{"vmid": 102, "status": "running"}, {"vmid": 104, "status": "running"},
+               {"vmid": 105, "status": "running"}, {"vmid": 106, "status": "running"}]),
         &[
             (
                 "qemu",
@@ -94,13 +97,28 @@ async fn app(cycles: usize) -> App {
                 json!({"hostname": "d", "rootfs": "local:104/vm-104-disk-0.raw,size=1G"}),
                 json!({"status": "running", "ha": {"managed": 1}}),
             ),
+            (
+                "lxc",
+                105,
+                json!({"hostname": "e", "lxc": [["lxc.net.1.type", "phys"]]}),
+                running(),
+            ),
         ],
-    );
+    )
+    // 106's config cannot be read and was never read before.
+    .on_err(Method::Get, "/nodes/n1/lxc/106/config", PveError::Timeout)
+    .on(Method::Get, "/nodes/n1/lxc/106/status/current", running());
+    // The same VMIDs as on h1: standalone hosts number from the same start.
     let h2 = host(
         "n2",
-        json!([{"vmid": 103, "status": "running"}]),
+        json!([{"vmid": 100, "status": "running"}, {"vmid": 101, "status": "running"},
+               {"vmid": 103, "status": "running"}]),
         json!([]),
-        &[("qemu", 103, json!({"cores": 1}), running())],
+        &[
+            ("qemu", 100, json!({"cores": 1}), running()),
+            ("qemu", 101, json!({"cores": 1}), running()),
+            ("qemu", 103, json!({"cores": 1}), running()),
+        ],
     );
     let inv: Vec<(String, Arc<dyn PveApi>)> =
         vec![("h1".into(), Arc::new(h1)), ("h2".into(), Arc::new(h2))];
@@ -122,6 +140,7 @@ async fn app(cycles: usize) -> App {
             placement::routes(pins),
         ),
         admin: admin.to_string(),
+        admin2: admin2.to_string(),
         reader: reader.to_string(),
         store,
         inventory,
@@ -165,8 +184,19 @@ async fn get(a: &App, uri: &str) -> (StatusCode, Value) {
     call(a, "GET", uri, &a.reader, None).await
 }
 
+/// A PUT that quotes the version the guest has now, unless the body names one.
 async fn put(a: &App, uri: &str, body: Value) -> (StatusCode, Value) {
-    call(a, "PUT", uri, &a.admin, Some(body)).await
+    put_as(a, &a.admin, uri, body).await
+}
+
+async fn put_as(a: &App, token: &str, uri: &str, mut body: Value) -> (StatusCode, Value) {
+    if body.is_object() && body.get("version").is_none() {
+        let (s, v) = call(a, "GET", uri, token, None).await;
+        if s == StatusCode::OK {
+            body["version"] = v["rules_version"].clone();
+        }
+    }
+    call(a, "PUT", uri, token, Some(body)).await
 }
 
 fn verdict<'a>(v: &'a Value, host: &str) -> &'a Value {
@@ -223,7 +253,7 @@ async fn a_passthrough_guest_is_tied_by_an_automatic_rule_with_its_reason() {
 }
 
 #[tokio::test]
-async fn container_binds_raw_settings_and_ha_tie_by_name_alone() {
+async fn container_binds_and_raw_settings_tie_by_name_alone() {
     let a = app(1).await;
     let (_, v) = get(&a, P102).await;
     let keys: Vec<&str> = v["profile"]["reasons"]
@@ -233,8 +263,12 @@ async fn container_binds_raw_settings_and_ha_tie_by_name_alone() {
         .map(|r| r["key"].as_str().unwrap())
         .collect();
     assert_eq!(keys, ["lxc.mount.entry", "mp0"]);
+    // HA ties nothing to hardware: it blocks migration, not recovery.
     let (_, v) = get(&a, P104).await;
-    assert_eq!(v["profile"]["reasons"][0]["key"], "ha");
+    assert_eq!(v["profile"]["kind"], "floating");
+    assert_eq!(v["rules"][0]["evidence"], "ha");
+    assert_eq!(verdict(&v, "h2")["verdict"], "deny");
+    assert_eq!(v["recovery"]["action"], "restart_elsewhere");
     // The raw value never leaves PVE.
     assert!(!v.to_string().contains("none bind"));
 }
@@ -343,7 +377,7 @@ async fn an_empty_set_clears_the_users_rules_and_leaves_the_detectors() {
 #[tokio::test]
 async fn only_admins_write_and_nothing_hand_made_is_an_automatic_rule() {
     let a = app(1).await;
-    let body = json!({"rules": [{"kind": "prefer", "hosts": ["h1"]}]});
+    let body = json!({"version": 0, "rules": [{"kind": "prefer", "hosts": ["h1"]}]});
     let (s, _) = call(&a, "PUT", P101, &a.reader, Some(body.clone())).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = call(&a, "PUT", P101, "not-a-token", Some(body)).await;
@@ -396,9 +430,16 @@ async fn unknown_guests_and_ids_are_refused() {
     for (m, uri) in [
         ("GET", "/api/v1/guests/h1/999/placement"),
         ("GET", "/api/v1/guests/nope/100/placement"),
-        ("PUT", "/api/v1/guests/h2/100/placement"),
+        ("PUT", "/api/v1/guests/h2/102/placement"),
     ] {
-        let (s, _) = call(&a, m, uri, &a.admin, Some(json!({"rules": []}))).await;
+        let (s, _) = call(
+            &a,
+            m,
+            uri,
+            &a.admin,
+            Some(json!({"version": 0, "rules": []})),
+        )
+        .await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{uri}");
     }
     let (s, _) = get(&a, "/api/v1/guests/h1/abc/placement").await;
@@ -437,4 +478,204 @@ async fn automatic_rules_go_when_their_cause_does_and_when_the_guest_does() {
     }
     placement::sync_all(&a.store, &stale).unwrap();
     assert_eq!(a.store.placement_rules("h1", 104).unwrap().len(), 1);
+}
+
+const P105: &str = "/api/v1/guests/h1/105/placement";
+const P106: &str = "/api/v1/guests/h1/106/placement";
+const ORPHANS: &str = "/api/v1/placement/orphans";
+
+#[tokio::test]
+async fn guests_pve_hides_things_about_are_unknown_never_free_to_move() {
+    let a = app(1).await;
+    for uri in [P105, P106] {
+        let (s, v) = get(&a, uri).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["profile"]["kind"], "unknown", "{uri}");
+        for h in ["h1", "h2"] {
+            assert_eq!(verdict(&v, h)["verdict"], "deny", "{uri} {h}");
+            assert!(verdict(&v, h)["reason"]
+                .as_str()
+                .unwrap()
+                .contains("unknown"));
+        }
+        assert_eq!(v["recovery"]["action"], "decide_from_backup", "{uri}");
+        assert_eq!(v["recovery"]["host"], "h1");
+    }
+    let (_, v) = get(&a, P105).await;
+    assert_eq!(v["profile"]["reasons"][0]["key"], "lxc.net.1.type");
+    let (_, v) = get(&a, P106).await;
+    assert_eq!(v["config_known"], false);
+    assert_eq!(v["profile"]["reasons"][0]["key"], "config");
+}
+
+#[tokio::test]
+async fn anti_affinity_does_not_confuse_the_same_vmid_on_two_hosts() {
+    let a = app(1).await;
+    // dns1 = h2/100 and dns2 = h2/101 live together on h2. h1, listed first,
+    // has unrelated guests 100 and 101.
+    let p200 = "/api/v1/guests/h2/100/placement";
+    let p201 = "/api/v1/guests/h2/101/placement";
+    let anti = json!({"rules": [{"kind": "anti", "group": "dns"}]});
+    put(&a, p200, anti.clone()).await;
+    let (s, v) = put(&a, p201, anti).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // The other member runs on h2, so h2 is out and h1 is not.
+    assert_eq!(verdict(&v, "h2")["verdict"], "deny");
+    assert_eq!(verdict(&v, "h1")["verdict"], "allow");
+    // h1's own guest 100 has no group and is not a member.
+    let (_, v) = get(&a, P100).await;
+    assert_eq!(v["rules"].as_array().unwrap().len(), 1);
+    let (_, v) = get(&a, p200).await;
+    assert_eq!(verdict(&v, "h2")["verdict"], "deny");
+    assert_eq!(verdict(&v, "h1")["verdict"], "allow");
+}
+
+#[tokio::test]
+async fn a_write_needs_the_version_it_read_and_a_stale_one_is_a_conflict() {
+    let a = app(1).await;
+    let (_, v) = get(&a, P101).await;
+    let v0 = v["rules_version"].clone();
+    // No version: not a request this API takes.
+    let (s, _) = call(&a, "PUT", P101, &a.admin, Some(json!({"rules": []}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let rules = json!([{"kind": "hard", "hosts": ["h1"], "recovery_override": true}]);
+    let (s, v) = call(
+        &a,
+        "PUT",
+        P101,
+        &a.admin,
+        Some(json!({"version": v0, "rules": rules})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_ne!(v["rules_version"], v0);
+    // A second admin who read the same version loses, and nothing changes.
+    let (s, e) = call(
+        &a,
+        "PUT",
+        P101,
+        &a.admin2,
+        Some(json!({"version": v0, "rules": []})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(e["code"], "conflict");
+    assert_eq!(a.store.placement_rules("h1", 101).unwrap().len(), 1);
+    assert_eq!(a.store.events("h1", 101, 10).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn editing_one_rule_keeps_who_made_the_others() {
+    let a = app(1).await;
+    let (s, v) = put_as(
+        &a,
+        &a.admin,
+        P101,
+        json!({"rules": [{"kind": "hard", "hosts": ["h1"], "reason": "nas", "recovery_override": true}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let at = v["rules"][0]["created_at"].clone();
+    // The second admin sends the whole set back with one rule added.
+    let (s, v) = put_as(
+        &a,
+        &a.admin2,
+        P101,
+        json!({"rules": [
+            {"kind": "hard", "hosts": ["h1"], "reason": "nas", "recovery_override": true},
+            {"kind": "anti", "group": "web"},
+        ]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["rules"][0]["created_by"], "admin1");
+    assert_eq!(v["rules"][0]["created_at"], at);
+    assert_eq!(v["rules"][1]["created_by"], "admin2");
+}
+
+#[tokio::test]
+async fn rules_follow_a_guest_that_moves_and_the_old_copy_stays_protected() {
+    let a = app(1).await;
+    // h1/101 is pinned to h1 and in a group.
+    put(
+        &a,
+        P101,
+        json!({"rules": [{"kind": "hard", "hosts": ["h1"], "recovery_override": true},
+                          {"kind": "anti", "group": "web"}]}),
+    )
+    .await;
+    // Resource pressure moves it to h2, where it is guest 103.
+    a.store.move_placement("h1", 101, "h2", 103).unwrap();
+    let (_, v) = get(&a, P103).await;
+    assert_eq!(v["rules"].as_array().unwrap().len(), 2);
+    // The pin still names h1, so the copy left there is kept (§7.1) ...
+    let rules = a.store.placement_rules("h2", 103).unwrap();
+    assert!(!concord_placement::may_remove_copy(&rules, "h1"));
+    assert!(concord_placement::may_remove_copy(&rules, "h2"));
+    // ... and the old key has none: a guest that is now 101 on h1 is nobody's.
+    assert!(a.store.placement_rules("h1", 101).unwrap().is_empty());
+    // The group follows: another member must now avoid h2, not h1.
+    let (_, w) = put(
+        &a,
+        "/api/v1/guests/h2/100/placement",
+        json!({"rules": [{"kind": "anti", "group": "web"}]}),
+    )
+    .await;
+    assert_eq!(verdict(&w, "h2")["verdict"], "deny");
+}
+
+#[tokio::test]
+async fn rules_of_a_deleted_guest_are_orphaned_and_not_given_to_a_new_guest_with_its_id() {
+    let a = app(1).await;
+    put(
+        &a,
+        P101,
+        json!({"rules": [{"kind": "hard", "hosts": ["h1"], "reason": "nas", "recovery_override": true}]}),
+    )
+    .await;
+    let (_, none) = get(&a, ORPHANS).await;
+    assert_eq!(none["orphans"], json!([]));
+
+    // The guest is deleted: h1 answers without it.
+    let mut gone = (*a.inventory.current().unwrap()).clone();
+    gone.hosts[0].guests.retain(|g| g.vmid != 101);
+    placement::sync_all(&a.store, &gone).unwrap();
+    let (s, o) = get(&a, ORPHANS).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(o["orphans"].as_array().unwrap().len(), 1);
+    assert_eq!(o["orphans"][0]["host"], "h1");
+    assert_eq!(o["orphans"][0]["vmid"], 101);
+    assert_eq!(o["orphans"][0]["rules"][0]["reason"], "nas");
+
+    // A different guest is created as 101 on h1 (the inventory has one).
+    let (_, v) = get(&a, P101).await;
+    assert_eq!(v["rules"], json!([]));
+    assert_eq!(verdict(&v, "h2")["verdict"], "allow");
+    assert_eq!(v["recovery"]["action"], "restart_elsewhere");
+    let (_, o) = get(&a, ORPHANS).await;
+    assert_eq!(o["orphans"].as_array().unwrap().len(), 1);
+
+    // Only an admin discards them, and it is on record.
+    let at = o["orphans"][0]["orphaned_at"].as_u64().unwrap();
+    let uri = format!("{ORPHANS}/h1/101/{at}");
+    let (s, _) = call(&a, "DELETE", &uri, &a.reader, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(&a, "DELETE", &uri, &a.admin, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&a, "DELETE", &uri, &a.admin, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, o) = get(&a, ORPHANS).await;
+    assert_eq!(o["orphans"], json!([]));
+}
+
+#[tokio::test]
+async fn a_host_that_is_down_orphans_nothing() {
+    let a = app(1).await;
+    put(&a, P101, json!({"rules": [{"kind": "anti", "group": "g"}]})).await;
+    let mut down = (*a.inventory.current().unwrap()).clone();
+    down.hosts[0].guests.clear();
+    down.hosts[0].status = concord_inventory::HostStatus::Unreachable;
+    placement::sync_all(&a.store, &down).unwrap();
+    assert_eq!(a.store.placement_rules("h1", 101).unwrap().len(), 1);
+    assert!(a.store.placement_orphans().unwrap().is_empty());
 }

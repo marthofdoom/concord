@@ -683,8 +683,8 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
 
 Concord works out which guests cannot leave their host (a passthrough PCI or
 USB device, a serial or parallel port, a virtiofs share, a disk that is a host
-path, a container device or a bind mount that is not marked `shared=1`, raw
-`lxc.mount.*` / `lxc.cgroup2.devices.*` settings, HA or replication) and shows
+path or the host's CD-ROM drive, a container device or a bind mount that is not marked `shared=1`, raw
+`lxc.mount.*` / `lxc.cgroup2.devices.*` settings) and shows
 each reason; those rules are Concord's and cannot be edited. You add your own
 with `concordctl` against the server (`--server`, `--token-file`), as an
 admin:
@@ -695,13 +695,20 @@ concordctl pin prefer HOST VMID H2 H1 [--reason TEXT]   # soft, first choice fir
 concordctl pin hard HOST VMID H1 [--reason TEXT] [--recovery-override]
 concordctl pin anti HOST VMID GROUP [--reason TEXT]     # keep a group on different hosts
 concordctl pin clear HOST VMID [--kind prefer|hard|anti [--group G]]
+concordctl pin orphans                         # rules whose guest is gone or was replaced
+concordctl pin discard HOST VMID ORPHANED      # delete one set (the time `orphans` shows)
 ```
 
 `HOST` is the host the guest runs on now, as the inventory names it. Each
 command prints what the guest has afterwards. A floating guest restarts on
 another host as soon as its host is lost, whatever it prefers; a guest under
 your `hard` pin waits for its host unless you pass `--recovery-override`;
-a hardware-tied guest always waits. Read-only users can `show`. The same is
+a hardware-tied guest always waits. A guest whose ties Concord cannot see
+(Proxmox hides its config, or it has raw LXC network or hook settings, or QEMU
+`args`) is shown as unknown and is never moved automatically. HA-managed and
+replicated guests cannot be migrated but are restored elsewhere like any other.
+A change that someone else made first is refused (`concordctl` retries once on
+the fresh rules). Read-only users can `show`. The same is
 on the guest's page in the web console.
 
 ## Removal

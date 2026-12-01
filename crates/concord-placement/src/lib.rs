@@ -16,8 +16,8 @@ mod rules;
 
 pub use detect::{auto_rules, profile, GuestFacts, Profile, Tie};
 pub use eval::{
-    allowed, allowed_with, may_remove_copy, preferred_hosts, recovery, recovery_target, Occupancy,
-    Recovery, Verdict,
+    allowed, allowed_preflight, allowed_with, may_remove_copy, preferred_hosts, recovery,
+    recovery_target, Occupancy, Recovery, Verdict,
 };
 pub use rules::{validate_user_rules, Rule, RuleInput, RuleKind, Source, MAX_REASON};
 

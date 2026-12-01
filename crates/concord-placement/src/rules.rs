@@ -91,6 +91,18 @@ pub struct Rule {
     pub created_at: u64,
 }
 
+/// Evidence of the automatic rules that only block migration: HA and
+/// replication tie nothing to the host's hardware.
+pub(crate) const MIGRATION_ONLY: [&str; 2] = ["ha", "replication"];
+
+impl Rule {
+    /// An automatic rule that stops PVE migrating the guest but not
+    /// restoring it onto another host.
+    pub fn migration_only(&self) -> bool {
+        self.source == Source::Auto && MIGRATION_ONLY.contains(&self.evidence.as_str())
+    }
+}
+
 /// A rule as a user submits it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

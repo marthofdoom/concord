@@ -9,7 +9,7 @@ use concord_core::GuestKind;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::rules::{Rule, RuleKind, Source};
+use crate::rules::{Rule, RuleKind, Source, MIGRATION_ONLY};
 
 /// What the detectors read. The server fills it from the inventory.
 #[derive(Clone, Copy, Debug)]
@@ -21,16 +21,20 @@ pub struct GuestFacts<'a> {
     /// Names of the container's raw `lxc.*` settings. Their values stay out
     /// of the inventory, so the names are all there is to judge by.
     pub lxc_keys: &'a [String],
+    /// Names of the config keys the inventory leaves out (`args`,
+    /// `hookscript`, ...): their values are unseen, so the names are what
+    /// there is to judge by.
+    pub omitted: &'a [String],
     /// PVE's HA manager manages the guest (`status/current` `ha.managed`).
     pub ha: bool,
     /// A replication job covers the guest.
     pub replicated: bool,
 }
 
-/// One reason a guest is tied to its host.
+/// One reason a guest is tied to its host, or why its ties are unknown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Tie {
-    /// The config key (`hostpci0`), or `ha` / `replication`.
+    /// The config key (`hostpci0`), or `config` when PVE shows none.
     pub key: String,
     pub reason: String,
 }
@@ -44,11 +48,21 @@ pub enum Profile {
     Floating,
     /// It cannot move; on host loss it waits for the host.
     HardwareTied { reasons: Vec<Tie> },
+    /// Concord cannot tell: PVE withholds the config, or the guest carries
+    /// settings whose values it cannot see (raw LXC network, hooks and
+    /// includes; QEMU `args` and `hookscript`) and which may hide a host
+    /// device. Never moved automatically and never restarted blind: recovery
+    /// reads the backup's config first.
+    Unknown { reasons: Vec<Tie> },
 }
 
 impl Profile {
     pub fn is_tied(&self) -> bool {
         matches!(self, Profile::HardwareTied { .. })
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Profile::Unknown { .. })
     }
 }
 
@@ -109,6 +123,12 @@ fn qemu_ties(cfg: &Map<String, Value>, out: &mut Vec<Tie>) {
             && prop(v, "file", true).is_some_and(|f| f.starts_with('/'))
         {
             out.push(tie(k, "uses a path or block device of the host as a disk"));
+        } else if QEMU_DRIVES.iter().any(|f| is_indexed(k, f))
+            && prop(v, "file", true) == Some("cdrom")
+        {
+            // `PVE::QemuServer::Drive::get_iso_path`: the bare word `cdrom` is
+            // the host's own `/dev/cdrom`.
+            out.push(tie(k, "uses the physical CD-ROM drive of the host"));
         }
     }
 }
@@ -156,54 +176,107 @@ fn is_hardware_lxc_key(k: &str) -> bool {
         || k.starts_with("lxc.cgroup.devices.")
 }
 
+/// Settings whose effect cannot be judged from the inventory: a raw LXC
+/// network (`lxc.net.N.type = phys` hands a host NIC in), a host-side
+/// include, and the host-local scripts of both kinds. A missing hook script
+/// fails the start elsewhere, and QEMU `args` is where raw `vfio-pci`
+/// passthrough lives.
+fn is_opaque_lxc_key(k: &str) -> bool {
+    k.starts_with("lxc.net.") || k == "lxc.include" || k.starts_with("lxc.hook.")
+}
+
+fn opaque(f: &GuestFacts<'_>, out: &mut Vec<Tie>) {
+    for k in f.lxc_keys.iter().filter(|k| is_opaque_lxc_key(k)) {
+        out.push(tie(
+            k,
+            "a raw LXC setting whose effect on the host cannot be seen",
+        ));
+    }
+    for k in f.omitted.iter().filter(|k| match f.kind {
+        GuestKind::Qemu => matches!(k.as_str(), "args" | "hookscript"),
+        GuestKind::Lxc => k.as_str() == "hookscript",
+    }) {
+        out.push(tie(
+            k,
+            "a setting whose value Concord does not see and that may use the host",
+        ));
+    }
+}
+
 /// The guest's profile. Ties are sorted by key, so the answer does not
-/// depend on the order PVE listed the config in.
+/// depend on the order PVE listed the config in. Known ties win over
+/// unknowns: a guest that is certainly tied waits, whatever else is hidden.
+///
+/// HA and replication are not ties (see [`auto_rules`]).
 pub fn profile(f: &GuestFacts<'_>) -> Profile {
     let mut ties = Vec::new();
+    let mut unknown = Vec::new();
     if let Some(cfg) = f.config {
         match f.kind {
             GuestKind::Qemu => qemu_ties(cfg, &mut ties),
             GuestKind::Lxc => lxc_ties(cfg, f.lxc_keys, &mut ties),
         }
-    } else if f.kind == GuestKind::Lxc {
-        // The raw keys are read apart from the config.
-        lxc_ties(&Map::new(), f.lxc_keys, &mut ties);
-    }
-    if f.ha {
-        ties.push(tie(
-            "ha",
-            "managed by PVE's HA manager, which PVE does not migrate remotely",
-        ));
-    }
-    if f.replicated {
-        ties.push(tie(
-            "replication",
-            "covered by a replication job, which PVE does not migrate remotely",
-        ));
-    }
-    ties.sort_by(|a, b| a.key.cmp(&b.key));
-    ties.dedup_by(|a, b| a.key == b.key);
-    if ties.is_empty() {
-        Profile::Floating
+        opaque(f, &mut unknown);
     } else {
+        if f.kind == GuestKind::Lxc {
+            // The raw keys are read apart from the config.
+            lxc_ties(&Map::new(), f.lxc_keys, &mut ties);
+        }
+        opaque(f, &mut unknown);
+        unknown.push(tie(
+            "config",
+            "PVE shows no config for this guest, so what ties it to its host is not known",
+        ));
+    }
+    let sort = |v: &mut Vec<Tie>| {
+        v.sort_by(|a, b| a.key.cmp(&b.key));
+        v.dedup_by(|a, b| a.key == b.key);
+    };
+    sort(&mut ties);
+    sort(&mut unknown);
+    if !ties.is_empty() {
         Profile::HardwareTied { reasons: ties }
+    } else if !unknown.is_empty() {
+        Profile::Unknown { reasons: unknown }
+    } else {
+        Profile::Floating
     }
 }
 
-/// The automatic rules of a guest on `host`: one hard pin per tie.
-pub fn auto_rules(host: &str, p: &Profile) -> Vec<Rule> {
-    let Profile::HardwareTied { reasons } = p else {
-        return Vec::new();
+/// The automatic rules of a guest on `host`: one hard pin per hardware tie,
+/// and one per HA / replication, which PVE does not migrate remotely.
+///
+/// The last two are migration blockers only (`Rule::migration_only`): there
+/// is no hardware behind them, so recovery elsewhere ignores them.
+pub fn auto_rules(host: &str, p: &Profile, f: &GuestFacts<'_>) -> Vec<Rule> {
+    let mut found: Vec<(String, String)> = match p {
+        Profile::HardwareTied { reasons } => reasons
+            .iter()
+            .map(|t| (t.key.clone(), t.reason.clone()))
+            .collect(),
+        _ => Vec::new(),
     };
-    reasons
-        .iter()
-        .map(|t| Rule {
+    if f.ha {
+        found.push((
+            MIGRATION_ONLY[0].into(),
+            "managed by PVE's HA manager, which PVE does not migrate remotely".into(),
+        ));
+    }
+    if f.replicated {
+        found.push((
+            MIGRATION_ONLY[1].into(),
+            "covered by a replication job, which PVE does not migrate remotely".into(),
+        ));
+    }
+    found
+        .into_iter()
+        .map(|(evidence, reason)| Rule {
             kind: RuleKind::Hard,
             hosts: vec![host.to_string()],
             group: None,
             source: Source::Auto,
-            reason: t.reason.clone(),
-            evidence: t.key.clone(),
+            reason,
+            evidence,
             recovery_override: false,
             created_by: String::new(),
             created_at: 0,

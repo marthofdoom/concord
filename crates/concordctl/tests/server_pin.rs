@@ -57,10 +57,12 @@ async fn start(role: Role) -> Server {
         .expect("write");
     let h1 = host(
         "n1",
-        json!([{"vmid": 100, "status": "running"}, {"vmid": 101, "status": "running"}]),
+        json!([{"vmid": 100, "status": "running"}, {"vmid": 101, "status": "running"},
+               {"vmid": 102, "status": "running"}]),
         &[
             (100, json!({"hostpci0": "0000:01:00.0"})),
             (101, json!({"cores": 1})),
+            (102, json!({"cores": 1, "args": "-device vfio-pci"})),
         ],
     );
     let h2 = host("n2", json!([]), &[]);
@@ -226,6 +228,30 @@ async fn a_read_only_user_can_show_but_not_pin() {
     let (r, _) = ctl(&s, &["pin", "prefer", "h1", "101", "h2"]).await;
     assert!(
         matches!(r, Err(CtlError::Server { status: 403, .. })),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_guest_says_so_and_what_recovery_will_do() {
+    let s = start(Role::Admin).await;
+    let (r, out) = ctl(&s, &["pin", "show", "h1", "102"]).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(
+        out.contains("unknown") && out.contains("args") && out.contains("backup's config"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn orphans_are_listed_and_discarded() {
+    let s = start(Role::Admin).await;
+    let (r, out) = ctl(&s, &["pin", "orphans"]).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(out.contains("no orphaned rules"), "{out}");
+    let (r, _) = ctl(&s, &["pin", "discard", "h1", "101", "5"]).await;
+    assert!(
+        matches!(r, Err(CtlError::Server { status: 404, .. })),
         "{r:?}"
     );
 }

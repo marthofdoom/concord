@@ -39,10 +39,36 @@ pub fn allowed(rules: &[Rule], profile: &Profile, host: &str) -> Verdict {
 /// - A hardware-tied guest with no hard rule is denied everywhere: it is tied
 ///   to a host Concord has no record of, and a wrong "yes" would start it
 ///   without its hardware.
+/// - An `Unknown` profile is denied (see [`allowed_preflight`]).
 /// - An anti rule denies a host that holds another member of the group.
 /// - A prefer list ranks the hosts it names; the others stay allowed.
 pub fn allowed_with(rules: &[Rule], profile: &Profile, host: &str, others: &Occupancy) -> Verdict {
-    judge(rules, profile, host, others, false)
+    judge(rules, profile, host, others, Mode::Automatic)
+}
+
+/// [`allowed_with`] for an operator-initiated move (a migration preflight).
+///
+/// The one difference is the `Unknown` profile, which automatic placement
+/// (proposals, balancing, drain) never gets past: here it is judged by the
+/// rules alone, because the operator is looking at the guest and the
+/// preflight can resolve it. **The caller must first re-read the guest's
+/// config with the migration token** (which may see what the inventory's
+/// token cannot), rebuild the facts, and pass the profile that gives; only a
+/// guest that is still `Unknown` after that reaches the operator's decision.
+pub fn allowed_preflight(
+    rules: &[Rule],
+    profile: &Profile,
+    host: &str,
+    others: &Occupancy,
+) -> Verdict {
+    judge(rules, profile, host, others, Mode::Preflight)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Automatic,
+    Preflight,
+    Recovery,
 }
 
 /// The same question when the guest's host is lost and it is to be
@@ -55,21 +81,26 @@ pub fn recovery_target(
     host: &str,
     others: &Occupancy,
 ) -> Verdict {
-    match judge(rules, profile, host, others, true) {
+    match judge(rules, profile, host, others, Mode::Recovery) {
         Verdict::Prefer { .. } => Verdict::Allow,
         v => v,
     }
 }
 
-fn judge(
-    rules: &[Rule],
-    profile: &Profile,
-    host: &str,
-    others: &Occupancy,
-    recovering: bool,
-) -> Verdict {
+fn judge(rules: &[Rule], profile: &Profile, host: &str, others: &Occupancy, mode: Mode) -> Verdict {
+    let recovering = mode == Mode::Recovery;
+    if let (Profile::Unknown { reasons }, Mode::Automatic) = (profile, mode) {
+        let why = reasons
+            .iter()
+            .map(|t| t.key.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Verdict::Deny {
+            reason: format!("ties unknown ({why}): only an operator's preflight may move it"),
+        };
+    }
     for r in rules.iter().filter(|r| r.kind == RuleKind::Hard) {
-        if recovering && r.source == Source::User && r.recovery_override {
+        if recovering && ((r.source == Source::User && r.recovery_override) || r.migration_only()) {
             continue;
         }
         if !r.hosts.iter().any(|h| h == host) {
@@ -149,6 +180,12 @@ pub enum Recovery {
     /// A user's hard pin holds it, and the pin does not allow recovery
     /// elsewhere.
     Blocked { host: String, reason: String },
+    /// Concord does not know what ties the guest: its config was withheld, or
+    /// it has settings Concord cannot see. Neither restart nor wait is
+    /// known to be right. CON-22 reads the config out of the guest's backup,
+    /// runs `profile` on it and asks again: a floating guest then restarts
+    /// at once, a tied one waits.
+    DecideFromBackup { host: String, reasons: Vec<String> },
 }
 
 pub fn recovery(profile: &Profile, rules: &[Rule], lost_host: &str) -> Recovery {
@@ -169,17 +206,35 @@ pub fn recovery(profile: &Profile, rules: &[Rule], lost_host: &str) -> Recovery 
             reason: r.reason.clone(),
         };
     }
-    Recovery::RestartElsewhere {
-        prefer_first: preferred_hosts(rules)
-            .into_iter()
-            .filter(|h| h != lost_host)
-            .collect(),
+    if let Profile::Unknown { reasons } = profile {
+        return Recovery::DecideFromBackup {
+            host: lost_host.to_string(),
+            reasons: reasons.iter().map(|t| t.key.clone()).collect(),
+        };
     }
+    // A hard pin on another host (the guest was forced off its pinned host)
+    // is where `recovery_target` allows it, so it leads.
+    let mut prefer_first: Vec<String> = rules
+        .iter()
+        .filter(|r| r.kind == RuleKind::Hard && r.source == Source::User)
+        .flat_map(|r| r.hosts.iter().cloned())
+        .filter(|h| h != lost_host)
+        .collect();
+    for h in preferred_hosts(rules) {
+        if h != lost_host && !prefer_first.contains(&h) {
+            prefer_first.push(h);
+        }
+    }
+    Recovery::RestartElsewhere { prefer_first }
 }
 
 /// May the migration engine remove the stopped source copy it left on
 /// `host`? Never when the host is one the guest is pinned to or prefers
 /// (§7.1): the copy is how a guest forced off its pinned host comes back.
+///
+/// `rules` are the guest's rules **where it runs now**: they follow it
+/// through `Store::move_placement`, so after a move off the pinned host A to
+/// B the rules read at B still name A, and the copy left on A is kept.
 pub fn may_remove_copy(rules: &[Rule], host: &str) -> bool {
     !rules.iter().any(|r| {
         matches!(r.kind, RuleKind::Hard | RuleKind::Prefer) && r.hosts.iter().any(|h| h == host)

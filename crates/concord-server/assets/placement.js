@@ -27,6 +27,14 @@ export function placementResult(status, body) {
   return { data: null, error: why };
 }
 
+// A PUT's answer: saved, refused because the rules changed under the editor
+// (409: the whole page must be re-read), or refused for another reason.
+export function saveResult(status, body) {
+  if (status === 409) return { data: null, conflict: true, error: "changed by someone else — reload" };
+  const o = placementResult(status, body);
+  return { data: o.data, conflict: false, error: o.error };
+}
+
 // Glyph + word, never colour alone.
 export function profileView(view) {
   const p = view.profile || {};
@@ -34,6 +42,13 @@ export function profileView(view) {
     return {
       cls: "warn", glyph: "◆", text: "Hardware-tied",
       note: "It cannot move to another host, and waits for its host if that is lost.",
+      reasons: (p.reasons || []).map((r) => ({ key: String(r.key), reason: String(r.reason) })),
+    };
+  }
+  if (p.kind === "unknown") {
+    return {
+      cls: "warn", glyph: "?", text: "Unknown",
+      note: "Concord cannot see everything that may tie it to its host, so it is not moved automatically; an operator's preflight reads its configuration first.",
       reasons: (p.reasons || []).map((r) => ({ key: String(r.key), reason: String(r.reason) })),
     };
   }
@@ -62,6 +77,9 @@ export function recoveryView(view) {
   }
   if (r.action === "wait_for_host") {
     return { cls: "warn", text: "Waits for " + (r.host || "its host") + " to return" + ((r.reasons || []).length ? " (" + r.reasons.join(", ") + ")" : "") + "." };
+  }
+  if (r.action === "decide_from_backup") {
+    return { cls: "warn", text: "Check the backup's configuration before restoring it" + ((r.reasons || []).length ? " (" + r.reasons.join(", ") + ")" : "") + ": what ties it to " + (r.host || "its host") + " is not known." };
   }
   if (r.action === "blocked") {
     return { cls: "warn", text: "Held by its pin" + (r.reason ? " (" + r.reason + ")" : "") + ": it is not restored elsewhere unless the pin allows it." };
@@ -139,10 +157,14 @@ export function createPlacementPanel(deps) {
   async function save(rules, done) {
     state.busy = true; state.notice = null; paint();
     try {
-      const r = await api(placementPath(host, vmid), { method: "PUT", body: JSON.stringify({ rules }) });
-      const o = placementResult(r.status, await json(r));
+      const r = await api(placementPath(host, vmid), { method: "PUT", body: JSON.stringify({ version: state.view.rules_version, rules }) });
+      const o = saveResult(r.status, await json(r));
       if (o.data) { state.view = o.data; state.error = null; state.notice = { cls: "ok", text: "Saved." }; done && done(); }
-      else state.notice = { cls: "bad", text: "Not saved: " + o.error };
+      else {
+        state.notice = { cls: "bad", text: "Not saved: " + o.error + "." };
+        // The rules shown are out of date: show the current ones.
+        if (o.conflict) await load();
+      }
     } catch (e) {
       state.notice = { cls: "bad", text: "Not saved: no answer from the controller." };
     }
@@ -225,6 +247,85 @@ export function createPlacementPanel(deps) {
       if (typing && state.view) return;
       state.loading = true;
       try { await load(); } finally { state.loading = false; }
+      paint();
+    },
+  };
+}
+
+// ---- orphaned rules ----
+
+export const ORPHANS_PATH = "/api/v1/placement/orphans";
+
+export function orphansResult(status, body) {
+  if (status >= 200 && status < 300 && body && Array.isArray(body.orphans)) return { data: body.orphans, error: null };
+  const why = body && typeof body.error === "string" ? body.error : status ? "HTTP " + status : "no answer from the controller";
+  return { data: null, error: why };
+}
+
+export function orphanPath(o) {
+  return `${ORPHANS_PATH}/${encodeURIComponent(o.host)}/${encodeURIComponent(o.vmid)}/${encodeURIComponent(o.orphaned_at)}`;
+}
+
+// One row per orphaned set: rules that belong to no guest, shown so they are
+// neither lost silently nor given to a new guest with the same id.
+export function orphanRow(o) {
+  const rules = (o.rules || []).map((r) => (r.kind === "anti" ? "anti " + (r.group || "?") : r.kind + " " + (r.hosts || []).join(" > ")) + (r.recovery_override ? " (restore elsewhere allowed)" : ""));
+  return { guest: o.host + "/" + o.vmid, rules: rules.join("; "), since: o.orphaned_at };
+}
+
+// deps: h, replace, api, json, user(), fmtAgo(epoch) -> text. Shown only when
+// there is something to show.
+export function createOrphanPanel(deps) {
+  const { h, replace, api, json } = deps;
+  const box = h("div");
+  const state = { rows: null, error: null, busy: false, notice: null };
+
+  async function load() {
+    try {
+      const r = await api(ORPHANS_PATH);
+      const o = orphansResult(r.status, await json(r));
+      state.rows = o.data; state.error = o.error;
+    } catch (e) {
+      state.rows = null; state.error = "no answer from the controller";
+    }
+  }
+
+  async function discard(o) {
+    state.busy = true; state.notice = null; paint();
+    try {
+      const r = await api(orphanPath(o), { method: "DELETE" });
+      state.notice = r.status >= 200 && r.status < 300 ? { cls: "ok", text: "Discarded." } : { cls: "bad", text: "Not discarded: HTTP " + r.status + "." };
+      await load();
+    } catch (e) {
+      state.notice = { cls: "bad", text: "Not discarded: no answer from the controller." };
+    }
+    state.busy = false;
+    paint();
+  }
+
+  function paint() {
+    if (state.error && !state.rows) { replace(box, h("p", { class: "banner warn", text: "Orphaned placement rules could not be loaded: " + state.error + "." })); return; }
+    const rows = state.rows || [];
+    if (!rows.length) { replace(box, state.notice ? h("p", { class: state.notice.cls, role: "status", text: state.notice.text }) : null); return; }
+    const edit = canEdit(deps.user());
+    replace(box,
+      h("h2", { text: "Orphaned placement rules" }),
+      h("p", { class: "muted small", text: "These rules were made for guests that are gone, or that another guest has replaced under the same host and VMID. They apply to nothing; a new guest does not inherit them." }),
+      h("div", { class: "tablewrap" }, h("table", { class: "dense" },
+        h("thead", {}, h("tr", {}, ["Guest", "Rules", "Orphaned", edit ? "" : null].filter((c) => c !== null).map((c) => h("th", { scope: "col", text: c })))),
+        h("tbody", {}, rows.map((o) => {
+          const v = orphanRow(o);
+          return h("tr", {}, h("td", { class: "mono", text: v.guest }), h("td", { text: v.rules }), h("td", { text: deps.fmtAgo(v.since) }),
+            edit ? h("td", {}, h("button", { type: "button", class: "quiet", disabled: state.busy, text: "Discard", onclick: () => discard(o) })) : null);
+        })))),
+      state.notice ? h("p", { class: state.notice.cls, role: "status", text: state.notice.text }) : null);
+  }
+
+  return {
+    el: h("section", { class: "card", "aria-label": "Orphaned placement rules" }, box),
+    async update() {
+      if (state.busy) return;
+      await load();
       paint();
     },
   };

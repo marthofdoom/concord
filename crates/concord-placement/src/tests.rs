@@ -15,6 +15,7 @@ fn prof(kind: GuestKind, c: Value) -> Profile {
         kind,
         config: Some(&cfg(c)),
         lxc_keys: &[],
+        omitted: &[],
         ha: false,
         replicated: false,
     })
@@ -23,7 +24,9 @@ fn prof(kind: GuestKind, c: Value) -> Profile {
 fn keys(p: &Profile) -> Vec<&str> {
     match p {
         Profile::Floating => vec![],
-        Profile::HardwareTied { reasons } => reasons.iter().map(|t| t.key.as_str()).collect(),
+        Profile::HardwareTied { reasons } | Profile::Unknown { reasons } => {
+            reasons.iter().map(|t| t.key.as_str()).collect()
+        }
     }
 }
 
@@ -108,7 +111,7 @@ fn a_disk_that_is_a_host_path_ties_the_guest() {
         json!({"scsi1": "/dev/disk/by-id/ata-X,size=1T", "sata0": "file=/mnt/x.img",
                "virtio0": "local-lvm:vm-1-disk-0", "ide2": "cdrom", "tpmstate0": "/dev/x"}),
     );
-    assert_eq!(keys(&p), ["sata0", "scsi1", "tpmstate0"]);
+    assert_eq!(keys(&p), ["ide2", "sata0", "scsi1", "tpmstate0"]);
 }
 
 #[test]
@@ -169,6 +172,7 @@ fn raw_lxc_settings_tie_only_when_they_map_a_device_or_mount() {
         kind: GuestKind::Lxc,
         config: Some(&Map::new()),
         lxc_keys: &k,
+        omitted: &[],
         ha: false,
         replicated: false,
     });
@@ -187,6 +191,113 @@ fn raw_lxc_settings_tie_only_when_they_map_a_device_or_mount() {
         kind: GuestKind::Lxc,
         config: None,
         lxc_keys: &k,
+        omitted: &[],
+        ha: false,
+        replicated: false,
+    });
+    assert!(p.is_tied());
+}
+
+fn facts<'a>(c: Option<&'a Map<String, Value>>, ha: bool, replicated: bool) -> GuestFacts<'a> {
+    GuestFacts {
+        kind: GuestKind::Qemu,
+        config: c,
+        lxc_keys: &[],
+        omitted: &[],
+        ha,
+        replicated,
+    }
+}
+
+#[test]
+fn ha_and_replication_block_migration_but_are_not_hardware_ties() {
+    for (ha, replicated, key) in [(true, false, "ha"), (false, true, "replication")] {
+        let c = Map::new();
+        let f = facts(Some(&c), ha, replicated);
+        let p = profile(&f);
+        assert_eq!(p, Profile::Floating);
+        let rules = auto_rules("h1", &p, &f);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].evidence, key);
+        assert!(rules[0].migration_only());
+        // Migration: denied elsewhere. Recovery: not held by it.
+        assert!(matches!(allowed(&rules, &p, "h2"), Verdict::Deny { .. }));
+        assert_eq!(allowed(&rules, &p, "h1"), Verdict::Allow);
+        assert_eq!(
+            recovery_target(&rules, &p, "h2", &Occupancy::new()),
+            Verdict::Allow
+        );
+        assert_eq!(
+            recovery(&p, &rules, "h1"),
+            Recovery::RestartElsewhere {
+                prefer_first: vec![]
+            }
+        );
+    }
+}
+
+#[test]
+fn a_withheld_config_is_unknown_not_floating() {
+    let f = facts(None, false, false);
+    let p = profile(&f);
+    assert_eq!(keys(&p), ["config"]);
+    assert!(p.is_unknown());
+    assert!(auto_rules("h1", &p, &f).is_empty());
+}
+
+#[test]
+fn opaque_settings_make_the_guest_unknown() {
+    let c = Map::new();
+    let k: Vec<String> = [
+        "lxc.net.1.type",
+        "lxc.include",
+        "lxc.hook.pre-start",
+        "lxc.cgroup2.memory.high",
+    ]
+    .map(String::from)
+    .to_vec();
+    let p = profile(&GuestFacts {
+        kind: GuestKind::Lxc,
+        config: Some(&c),
+        lxc_keys: &k,
+        omitted: &[],
+        ha: false,
+        replicated: false,
+    });
+    assert_eq!(
+        keys(&p),
+        ["lxc.hook.pre-start", "lxc.include", "lxc.net.1.type"]
+    );
+    assert!(p.is_unknown());
+    for (kind, omitted, want) in [
+        (GuestKind::Qemu, vec!["args"], true),
+        (GuestKind::Qemu, vec!["hookscript"], true),
+        (GuestKind::Lxc, vec!["hookscript"], true),
+        (GuestKind::Qemu, vec!["description", "smbios1"], false),
+        (GuestKind::Lxc, vec!["args"], false),
+    ] {
+        let omitted: Vec<String> = omitted.into_iter().map(String::from).collect();
+        let p = profile(&GuestFacts {
+            kind,
+            config: Some(&c),
+            lxc_keys: &[],
+            omitted: &omitted,
+            ha: false,
+            replicated: false,
+        });
+        assert_eq!(p.is_unknown(), want, "{kind:?} {omitted:?}");
+    }
+}
+
+#[test]
+fn a_known_tie_outranks_an_unknown() {
+    let k = vec!["lxc.net.0.type".to_string()];
+    let c = cfg(json!({"dev0": "/dev/dri/card0"}));
+    let p = profile(&GuestFacts {
+        kind: GuestKind::Lxc,
+        config: Some(&c),
+        lxc_keys: &k,
+        omitted: &[],
         ha: false,
         replicated: false,
     });
@@ -194,29 +305,88 @@ fn raw_lxc_settings_tie_only_when_they_map_a_device_or_mount() {
 }
 
 #[test]
-fn ha_and_replication_tie_the_guest_even_without_a_config() {
-    for (ha, replicated, key) in [(true, false, "ha"), (false, true, "replication")] {
-        let p = profile(&GuestFacts {
-            kind: GuestKind::Qemu,
-            config: None,
-            lxc_keys: &[],
-            ha,
-            replicated,
-        });
-        assert_eq!(keys(&p), [key]);
-    }
+fn the_hosts_physical_cdrom_drive_is_a_tie() {
+    let p = prof(
+        GuestKind::Qemu,
+        json!({"ide2": "cdrom,media=cdrom", "ide0": "file=cdrom", "sata1": "local:iso/x.iso,media=cdrom", "scsi0": "none,media=cdrom"}),
+    );
+    assert_eq!(keys(&p), ["ide0", "ide2"]);
 }
 
 #[test]
-fn a_guest_without_a_visible_config_is_floating() {
-    let p = profile(&GuestFacts {
-        kind: GuestKind::Lxc,
-        config: None,
-        lxc_keys: &[],
-        ha: false,
-        replicated: false,
-    });
-    assert_eq!(p, Profile::Floating);
+fn unknown_is_denied_for_automatic_placement_and_open_to_a_preflight() {
+    let p = Profile::Unknown {
+        reasons: vec![Tie {
+            key: "config".into(),
+            reason: "r".into(),
+        }],
+    };
+    for h in ["h1", "h2"] {
+        assert!(matches!(allowed(&[], &p, h), Verdict::Deny { .. }));
+        assert!(matches!(
+            allowed_with(&[], &p, h, &Occupancy::new()),
+            Verdict::Deny { .. }
+        ));
+        assert_eq!(
+            allowed_preflight(&[], &p, h, &Occupancy::new()),
+            Verdict::Allow
+        );
+    }
+    // A preflight still honours the operator's pins.
+    let r = [rule(RuleKind::Hard, &["h1"], Source::User)];
+    assert!(matches!(
+        allowed_preflight(&r, &p, "h2", &Occupancy::new()),
+        Verdict::Deny { .. }
+    ));
+}
+
+#[test]
+fn an_unknown_guest_on_a_lost_host_is_decided_from_its_backup() {
+    let p = Profile::Unknown {
+        reasons: vec![Tie {
+            key: "args".into(),
+            reason: "r".into(),
+        }],
+    };
+    assert_eq!(
+        recovery(&p, &[], "h1"),
+        Recovery::DecideFromBackup {
+            host: "h1".into(),
+            reasons: vec!["args".into()]
+        }
+    );
+    // An operator's pin that does not allow recovery still holds.
+    let r = [rule(RuleKind::Hard, &["h1"], Source::User)];
+    assert!(matches!(recovery(&p, &r, "h1"), Recovery::Blocked { .. }));
+    // Once the backup's config is read, the answer is the profile's.
+    assert_eq!(
+        recovery(&Profile::Floating, &[], "h1"),
+        Recovery::RestartElsewhere {
+            prefer_first: vec![]
+        }
+    );
+    assert!(matches!(
+        recovery(&tied(), &[], "h1"),
+        Recovery::WaitForHost { .. }
+    ));
+}
+
+#[test]
+fn recovery_tries_the_hard_pinned_host_of_a_floating_guest_first() {
+    // Forced off its pinned host B onto A, and A is lost.
+    let mut hard = rule(RuleKind::Hard, &["b"], Source::User);
+    hard.recovery_override = false;
+    let pref = rule(RuleKind::Prefer, &["c", "b"], Source::User);
+    assert_eq!(
+        recovery(&Profile::Floating, &[hard.clone(), pref], "a"),
+        Recovery::RestartElsewhere {
+            prefer_first: vec!["b".into(), "c".into()]
+        }
+    );
+    assert_eq!(
+        recovery_target(&[hard], &Profile::Floating, "b", &Occupancy::new()),
+        Verdict::Allow
+    );
 }
 
 #[test]
@@ -232,7 +402,7 @@ fn each_tie_becomes_one_automatic_hard_rule_for_the_guests_host() {
         GuestKind::Qemu,
         json!({"hostpci0": "x", "serial0": "/dev/ttyS0"}),
     );
-    let rules = auto_rules("h1", &p);
+    let rules = auto_rules("h1", &p, &facts(None, false, false));
     assert_eq!(rules.len(), 2);
     for r in &rules {
         assert_eq!(r.kind, RuleKind::Hard);
@@ -241,7 +411,12 @@ fn each_tie_becomes_one_automatic_hard_rule_for_the_guests_host() {
         assert!(!r.recovery_override);
     }
     assert_eq!(rules[0].evidence, "hostpci0");
-    assert!(auto_rules("h1", &Profile::Floating).is_empty());
+    assert!(auto_rules(
+        "h1",
+        &Profile::Floating,
+        &facts(Some(&Map::new()), false, false)
+    )
+    .is_empty());
 }
 
 // The evaluator.
@@ -459,6 +634,14 @@ fn a_copy_on_a_pinned_or_preferred_host_is_never_removed() {
     }
     assert!(may_remove_copy(&r, "h5"));
     assert!(may_remove_copy(&[], "h1"));
+}
+
+#[test]
+fn the_copy_left_on_a_pinned_host_is_kept_after_the_rules_follow_the_guest() {
+    // Pinned to A, forced off to B: the rules read at B still name A.
+    let r = [rule(RuleKind::Hard, &["a"], Source::User)];
+    assert!(!may_remove_copy(&r, "a"));
+    assert!(may_remove_copy(&r, "b"));
 }
 
 // Validation.

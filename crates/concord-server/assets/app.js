@@ -7,7 +7,7 @@ import {
   ociStateBadge, planKey, shortDigest, unclassifiedBinds, planOptions, wantsImageDefaults, importBody, importSummary,
   ACTION_TIMEOUT_MS, importConfirmText, importFits, importTooLarge, pollDelay,
 } from "/ui/logic.js";
-import { createPlacementPanel } from "/ui/placement.js";
+import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 
 const REFRESH_MS = 5000;
 const root = document.getElementById("app");
@@ -502,7 +502,9 @@ function guestsView(initial) {
     h("label", { class: "grow" }, h("span", { text: "Search" }), q),
     h("label", {}, h("span", { text: "Host" }), host), h("label", {}, h("span", { text: "Kind" }), kind), h("label", {}, h("span", { text: "Status" }), status),
     h("button", { type: "button", class: "quiet", text: "Clear", onclick: () => { Object.assign(f, { q: "", host: "", kind: "", status: "" }); q.value = ""; sync(); render(); } }));
-  return { title: "Guests", el: h("div", {}, h("h1", { text: "Guests" }), bar, count, tableBox), update: render };
+  // Placement rules whose guest is gone: shown here, since no guest page is left for them.
+  const orphans = createOrphanPanel({ h, replace, api, json, user: () => S.user, fmtAgo: (at) => fmtAgo(at, now()) });
+  return { title: "Guests", el: h("div", {}, h("h1", { text: "Guests" }), bar, count, tableBox, orphans.el), update() { render(); orphans.update(); } };
 }
 
 // ---- guest page ----

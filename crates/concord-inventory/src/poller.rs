@@ -281,6 +281,21 @@ async fn poll_host_inner(
         };
     }
 
+    // HA comes from status/current; when that call failed the guest is not
+    // known to have left HA, so the last answer stands (else the HA rule
+    // would be dropped and re-added around every hiccup).
+    for g in &mut guests {
+        if g.detail_error
+            .as_deref()
+            .is_some_and(|e| e.contains("status:"))
+        {
+            g.ha = prev
+                .guests
+                .iter()
+                .any(|p| p.node == g.node && p.kind == g.kind && p.vmid == g.vmid && p.ha);
+        }
+    }
+
     // A list entry with no usable vmid might have been any guest, so the
     // guests we did not see on that list are kept stale rather than dropped.
     let mut note = None;
