@@ -3,21 +3,34 @@
 //! the certificate's SHA-256 for callers to pin.
 
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
-use clap::{Parser, Subcommand};
-use concord_agent::auth::{hash_token, hex, new_token, parse_hashes, Auth, MAX_TOKENS};
-use concord_agent::config::{Config, DEFAULT_PATH};
+use clap::{Parser, Subcommand, ValueEnum};
+use concord_agent::appliance::board::BoardProfile;
+use concord_agent::appliance::bootctl::BootctlCli;
+use concord_agent::appliance::guests::{clk_tck, LxcBackend};
+use concord_agent::appliance::health::{
+    evaluate, load_identity, loopback_health, HealthWriter, HostProbe, RECHECK,
+};
+use concord_agent::appliance::http::{router as appliance_router, ApplianceApp, Parts};
+use concord_agent::appliance::init::{init as appliance_init, ApplianceInit, TokenKind};
+use concord_agent::appliance::node::hostname;
+use concord_agent::appliance::sys::SysRoot;
+use concord_agent::appliance::zfs::ZfsCli;
+use concord_agent::auth::{hash_token, new_token, parse_hashes, Auth, RoleAuth, MAX_TOKENS};
+use concord_agent::config::{Config, Role, DEFAULT_PATH};
 use concord_agent::guest::PveHost;
 use concord_agent::hostfacts::HostFactsSource;
-use concord_agent::http::{router, serve, App};
+use concord_agent::http::{router, serve, Admit, App};
+use concord_agent::runner::{CommandRunner, SystemRunner};
+use concord_agent::setup::{
+    cert_sha256, colon_hex, ensure_certificate, fingerprint, write_hashes, write_new,
+};
 use concord_agent::store::Store;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use sha2::{Digest, Sha256};
 
 #[derive(Parser)]
 #[command(version = concord_core::VERSION, about = "Concord's host agent")]
@@ -33,56 +46,75 @@ enum Cmd {
     /// Writes what is missing: config, certificate and key, token hash.
     /// Prints the fingerprint, and the token when one was made. An existing
     /// token is never shown again; `--rotate-token` makes a new one.
-    Init {
-        /// Replaces every token with a new one, without reading the old
-        /// ones: the repair for a hash file the agent cannot read.
-        #[arg(long, group = "tok")]
-        rotate_token: bool,
-        /// Makes a new token and keeps the ones there are, so that whatever
-        /// holds an old one goes on working until it is retired.
-        #[arg(long, group = "tok")]
-        add_token: bool,
-        /// Keeps only the token with this SHA-256 (hex): the others are
-        /// retired once its holder has it.
-        #[arg(long, group = "tok", value_name = "SHA256")]
-        keep_token: Option<String>,
-        /// Retires the token with this SHA-256 (hex), when others are left:
-        /// a token added for a handover that did not happen.
-        #[arg(long, group = "tok", value_name = "SHA256")]
-        drop_token: Option<String>,
-        /// Name or address for the certificate (repeatable). Callers pin
-        /// the fingerprint, so this is for people reading the certificate.
-        #[arg(long)]
-        name: Vec<String>,
-    },
+    ///
+    /// With `--role appliance` it enrols an island appliance instead: the
+    /// board makes its certificate and its ZFS hostid, and stores the hashes
+    /// of the two tokens the controller made. No token is made or shown.
+    Init(Box<InitArgs>),
     /// Prints the certificate's SHA-256, as callers pin it.
     Fingerprint,
     /// Serves the API.
     Serve,
 }
 
-fn write_new(path: &Path, data: &[u8], mode: u32) -> anyhow::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
-        .with_context(|| path.display().to_string())?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    Ok(())
+#[derive(clap::Args)]
+struct InitArgs {
+    /// What this agent is. Without it, an existing config keeps its
+    /// role and a new one is a PVE host's.
+    #[arg(long, value_enum)]
+    role: Option<RoleArg>,
+    /// Appliance: the SHA-256 (hex) of the inventory token.
+    #[arg(long, value_name = "SHA256")]
+    inventory_hash: Option<String>,
+    /// Appliance: the SHA-256 (hex) of the action token.
+    #[arg(long, value_name = "SHA256")]
+    action_hash: Option<String>,
+    /// Appliance: replaces one role's token hash with `--hash`.
+    #[arg(long, value_enum, value_name = "TOKEN", requires = "hash")]
+    rotate: Option<TokenArg>,
+    /// Appliance: the new hash for `--rotate`.
+    #[arg(long, value_name = "SHA256", requires = "rotate")]
+    hash: Option<String>,
+    /// Appliance: an address a controller calls from (repeatable). The
+    /// board refuses every other caller, and every caller when none is
+    /// given.
+    #[arg(long, value_name = "ADDR")]
+    allow: Vec<IpAddr>,
+    /// Appliance: the address to listen on.
+    #[arg(long, value_name = "ADDR:PORT")]
+    listen: Option<SocketAddr>,
+    /// Replaces every token with a new one, without reading the old
+    /// ones: the repair for a hash file the agent cannot read.
+    #[arg(long, group = "tok")]
+    rotate_token: bool,
+    /// Makes a new token and keeps the ones there are, so that whatever
+    /// holds an old one goes on working until it is retired.
+    #[arg(long, group = "tok")]
+    add_token: bool,
+    /// Keeps only the token with this SHA-256 (hex): the others are
+    /// retired once its holder has it.
+    #[arg(long, group = "tok", value_name = "SHA256")]
+    keep_token: Option<String>,
+    /// Retires the token with this SHA-256 (hex), when others are left:
+    /// a token added for a handover that did not happen.
+    #[arg(long, group = "tok", value_name = "SHA256")]
+    drop_token: Option<String>,
+    /// Name or address for the certificate (repeatable). Callers pin
+    /// the fingerprint, so this is for people reading the certificate.
+    #[arg(long)]
+    name: Vec<String>,
 }
 
-fn fingerprint(cert: &Path) -> anyhow::Result<String> {
-    let der = CertificateDer::pem_file_iter(cert)
-        .with_context(|| cert.display().to_string())?
-        .next()
-        .context("no certificate in the PEM file")??;
-    let d = Sha256::digest(der.as_ref());
-    Ok(d.iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":"))
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RoleArg {
+    Pve,
+    Appliance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum TokenArg {
+    Inventory,
+    Action,
 }
 
 /// What `init` does to the token hashes.
@@ -102,17 +134,6 @@ fn one_hash(s: &str) -> anyhow::Result<[u8; 32]> {
     }
 }
 
-/// Replaces the hash file by renaming a complete one over it: the running
-/// agent reads it again on its next request.
-fn write_hashes(path: &Path, hashes: &[[u8; 32]]) -> anyhow::Result<()> {
-    let tmp = path.with_extension("new");
-    let _ = std::fs::remove_file(&tmp);
-    let text: String = hashes.iter().map(|h| format!("{}\n", hex(h))).collect();
-    write_new(&tmp, text.as_bytes(), 0o600)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 fn init(path: &Path, op: TokenOp, names: Vec<String>) -> anyhow::Result<()> {
     let dir = path.parent().context("the config path has no directory")?;
     std::fs::DirBuilder::new()
@@ -124,34 +145,29 @@ fn init(path: &Path, op: TokenOp, names: Vec<String>) -> anyhow::Result<()> {
         write_new(path, toml::to_string(&c)?.as_bytes(), 0o600)?;
     }
     let c = Config::load(path)?;
-    if !c.cert.exists() || !c.key.exists() {
-        if c.cert.exists() != c.key.exists() {
-            bail!("only one of the certificate and key exists; remove it and run init again");
-        }
-        let names = if names.is_empty() {
-            vec!["concord-agent".to_string()]
-        } else {
-            names
-        };
-        let made = rcgen::generate_simple_self_signed(names)?;
-        write_new(&c.key, made.key_pair.serialize_pem().as_bytes(), 0o600)?;
-        write_new(&c.cert, made.cert.pem().as_bytes(), 0o644)?;
+    if c.role != Role::Pve {
+        bail!(
+            "{} is an appliance's config; its tokens are set with --inventory-hash, --action-hash and --rotate",
+            path.display()
+        );
     }
+    let token_hash = c.pve_token_hash()?;
+    ensure_certificate(&c.cert, &c.key, names)?;
     let mut out = format!("fingerprint {}\n", fingerprint(&c.cert)?);
     // A rotation replaces every token, so it never reads the file: that is
     // the repair for one the running agent cannot read either (it then
     // refuses every token). The other operations keep some of what is there,
     // which a broken file cannot tell them.
-    let have = if matches!(op, TokenOp::Rotate) || !c.token_hash.exists() {
+    let have = if matches!(op, TokenOp::Rotate) || !token_hash.exists() {
         Vec::new()
     } else {
-        std::fs::read_to_string(&c.token_hash)
+        std::fs::read_to_string(token_hash)
             .map_err(anyhow::Error::from)
             .and_then(|t| parse_hashes(&t))
             .with_context(|| {
                 format!(
                     "{} cannot be read as token hashes; `concord-agent init --rotate-token` replaces it with one new token (whatever holds an old one must then be given the new)",
-                    c.token_hash.display()
+                    token_hash.display()
                 )
             })?
     };
@@ -166,12 +182,12 @@ fn init(path: &Path, op: TokenOp, names: Vec<String>) -> anyhow::Result<()> {
             if keep.len() >= MAX_TOKENS {
                 bail!(
                     "{} holds {MAX_TOKENS} tokens already; retire some first (--keep-token)",
-                    c.token_hash.display()
+                    token_hash.display()
                 );
             }
             let token = new_token()?;
             keep.push(hash_token(&token));
-            write_hashes(&c.token_hash, &keep)?;
+            write_hashes(token_hash, &keep)?;
             out.push_str(&format!("token {token}\n"));
         }
         TokenOp::KeepOnly(h) => {
@@ -179,7 +195,7 @@ fn init(path: &Path, op: TokenOp, names: Vec<String>) -> anyhow::Result<()> {
                 bail!("the agent has no token with that hash; nothing retired");
             }
             if have.len() > 1 {
-                write_hashes(&c.token_hash, &[h])?;
+                write_hashes(token_hash, &[h])?;
             }
         }
         TokenOp::Drop(h) => {
@@ -188,7 +204,7 @@ fn init(path: &Path, op: TokenOp, names: Vec<String>) -> anyhow::Result<()> {
                 if left.is_empty() {
                     bail!("that is the agent's only token; not retiring it");
                 }
-                write_hashes(&c.token_hash, &left)?;
+                write_hashes(token_hash, &left)?;
             }
         }
     }
@@ -196,24 +212,133 @@ fn init(path: &Path, op: TokenOp, names: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run(path: &Path) -> anyhow::Result<()> {
-    let c = Config::load(path)?;
-    let auth = Auth::from_file(&c.token_hash)?;
-    let certs = CertificateDer::pem_file_iter(&c.cert)
-        .with_context(|| c.cert.display().to_string())?
-        .collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(&c.key).with_context(|| c.key.display().to_string())?;
+fn tls_config(c: &Config) -> anyhow::Result<rustls::ServerConfig> {
+    let (certs, key) = load_identity(&c.cert, &c.key).map_err(anyhow::Error::msg)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ServerConfig::builder_with_provider(provider)
+    Ok(rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_single_cert(certs, key)?)
+}
+
+/// Runs `serving` until it ends or the process is told to stop.
+async fn until_stopped(
+    serving: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = serving => r,
+        _ = term.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+async fn run(path: &Path) -> anyhow::Result<()> {
+    let c = Config::load(path)?;
+    match c.role {
+        Role::Pve => run_pve(c).await,
+        Role::Appliance => run_appliance(path, c).await,
+    }
+}
+
+/// The appliance role: the node API on the real backends, and the health gate beside it.
+async fn run_appliance(path: &Path, c: Config) -> anyhow::Result<()> {
+    let a = c.appliance()?.clone();
+    let tls = tls_config(&c)?;
+    let cert_sha256 = cert_sha256(&c.cert)?;
+    let profile = BoardProfile::load(&a.board_profile).map_err(anyhow::Error::msg)?;
+    let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
+    let sys = SysRoot::host();
+    let auth = Arc::new(RoleAuth::from_files(&a.inventory_hash, &a.action_hash));
+    if let Err(e) = auth.loaded() {
+        // Not a reason to stay down: the daemon then answers 401 to everything, and the health
+        // gate does not pass, so a trial of this image is not confirmed.
+        tracing::error!(error = %e, "token hashes not loaded; every request but /v1/health is refused");
+    }
+    if c.allow.is_empty() {
+        tracing::warn!("the allow list is empty; no caller but the board itself is let in");
+    }
+    let health = Arc::new(HealthWriter::new(a.healthy_file.clone()));
+    let app = ApplianceApp::new(Parts {
+        auth: auth.clone(),
+        node: hostname(),
+        fingerprint: colon_hex(&cert_sha256),
+        profile: Arc::new(profile),
+        facts: Arc::new(HostFactsSource::new(Vec::new())),
+        sys: sys.clone(),
+        state_mount: a.state_mount.clone(),
+        state_dir: a.state_dir.clone(),
+        rootfs: "/".into(),
+        guests: Arc::new(LxcBackend {
+            runner: runner.clone(),
+            guests_dir: a.state_dir.join("guests"),
+            lxc_path: a.lxc_path.clone(),
+            cgroup_root: a.cgroup_root.clone(),
+            lxc_info: a.lxc_bin_dir.join("lxc-info"),
+            sys: sys.clone(),
+            clk_tck: clk_tck(),
+        }),
+        zfs: Arc::new(ZfsCli {
+            runner: runner.clone(),
+            zpool: a.zpool.clone(),
+            zfs: a.zfs.clone(),
+            sys: sys.clone(),
+        }),
+        bootctl: Arc::new(BootctlCli {
+            runner: runner.clone(),
+            bootctl: a.bootctl.clone(),
+            systemctl: a.systemctl.clone(),
+            confirm_unit: a.boot_confirm_unit.clone(),
+        }),
+        health: health.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind(c.listen).await?;
+    // The port the kernel gave, when the config asked for any.
+    let listen = listener.local_addr()?;
+    tracing::info!(version = concord_core::VERSION, role = "appliance", %listen, allow = ?c.allow, "concord-agent serving");
+    let probe = Arc::new(HostProbe {
+        config_path: path.to_path_buf(),
+        cfg: a,
+        sys,
+        runner,
+        auth,
+    });
+    let gate = async move {
+        loop {
+            let loopback = loopback_health(listen, cert_sha256).await;
+            let p = probe.clone();
+            match tokio::task::spawn_blocking(move || evaluate(p.as_ref(), loopback)).await {
+                Ok(checks) => health.record(checks),
+                Err(e) => tracing::error!(error = %e, "the health checks did not run"),
+            }
+            tokio::time::sleep(RECHECK).await;
+        }
+    };
+    let serving = serve(
+        listener,
+        tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+        appliance_router(app),
+        Admit::ListedOnly(c.allow.clone()),
+    );
+    until_stopped(async {
+        tokio::select! {
+            r = serving => r,
+            () = gate => Ok(()),
+        }
+    })
+    .await
+}
+
+async fn run_pve(c: Config) -> anyhow::Result<()> {
+    let auth = Auth::from_file(c.pve_token_hash()?)?;
+    let tls = tls_config(&c)?;
+    let store_dir = c.pve_store()?.to_path_buf();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&c.store)?;
+        .create(&store_dir)?;
     let store = Store::new(
-        c.store.clone(),
+        store_dir.clone(),
         c.cp.clone(),
         c.margin_bytes,
         Box::new(PveHost::new(c.lxc_config_dir.clone(), c.pct.clone())),
@@ -225,25 +350,82 @@ async fn run(path: &Path) -> anyhow::Result<()> {
         facts: Arc::new(HostFactsSource::new(c.required_modules.clone())),
     });
     let listener = tokio::net::TcpListener::bind(c.listen).await?;
-    tracing::info!(version = concord_core::VERSION, listen = %c.listen, store = %c.store.display(), allow = ?c.allow, "concord-agent serving");
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        r = serve(listener, tokio_rustls::TlsAcceptor::from(Arc::new(tls)), app, c.allow.clone()) => r,
-        _ = term.recv() => Ok(()),
-        _ = tokio::signal::ctrl_c() => Ok(()),
-    }
+    tracing::info!(version = concord_core::VERSION, listen = %c.listen, store = %store_dir.display(), allow = ?c.allow, "concord-agent serving");
+    until_stopped(serve(
+        listener,
+        tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+        app,
+        Admit::AnyIfEmpty(c.allow.clone()),
+    ))
+    .await
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Init {
-            rotate_token,
-            add_token,
-            keep_token,
-            drop_token,
-            name,
-        } => {
+        Cmd::Init(args) => {
+            let InitArgs {
+                role,
+                inventory_hash,
+                action_hash,
+                rotate,
+                hash,
+                allow,
+                listen,
+                rotate_token,
+                add_token,
+                keep_token,
+                drop_token,
+                name,
+            } = *args;
+            // An existing config keeps its role unless told otherwise, so a
+            // rotation on a board needs no --role.
+            let existing = cli
+                .config
+                .exists()
+                .then(|| Config::load(&cli.config).map(|c| c.role))
+                .transpose()?;
+            let appliance = match (role, existing) {
+                (Some(RoleArg::Appliance), _) => true,
+                (Some(RoleArg::Pve), _) => false,
+                (None, r) => r == Some(Role::Appliance),
+            };
+            let pve_flags =
+                rotate_token || add_token || keep_token.is_some() || drop_token.is_some();
+            let appliance_flags = inventory_hash.is_some()
+                || action_hash.is_some()
+                || rotate.is_some()
+                || !allow.is_empty()
+                || listen.is_some();
+            if appliance {
+                if pve_flags {
+                    bail!("--rotate-token, --add-token, --keep-token and --drop-token are for the pve role; an appliance's tokens are made by the controller (--inventory-hash, --action-hash, --rotate)");
+                }
+                let rotate = rotate.zip(hash).map(|(k, h)| {
+                    let kind = match k {
+                        TokenArg::Inventory => TokenKind::Inventory,
+                        TokenArg::Action => TokenKind::Action,
+                    };
+                    (kind, h)
+                });
+                let out = appliance_init(
+                    &cli.config,
+                    ApplianceInit {
+                        inventory_hash,
+                        action_hash,
+                        rotate,
+                        allow,
+                        listen,
+                        names: name,
+                    },
+                    &SystemRunner,
+                )?;
+                std::io::stdout().write_all(out.as_bytes())?;
+                return Ok(());
+            }
+            if appliance_flags {
+                bail!("--inventory-hash, --action-hash, --rotate, --allow and --listen are for --role appliance");
+            }
             let op = if rotate_token {
                 TokenOp::Rotate
             } else if add_token {
@@ -272,10 +454,13 @@ fn main() -> anyhow::Result<()> {
                         .unwrap_or_else(|_| "info".into()),
                 )
                 .init();
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(run(&cli.config))
+            let mut rt = tokio::runtime::Builder::new_multi_thread();
+            // An appliance has two small cores and 40 MiB for this daemon: a thread per core,
+            // and a bound on the threads that wait on host tools.
+            if Config::load(&cli.config)?.role == Role::Appliance {
+                rt.worker_threads(2).max_blocking_threads(16);
+            }
+            rt.enable_all().build()?.block_on(run(&cli.config))
         }
     }
 }
@@ -283,6 +468,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use concord_agent::auth::hex;
 
     fn hashes(dir: &Path) -> String {
         std::fs::read_to_string(dir.join("token.sha256")).unwrap()

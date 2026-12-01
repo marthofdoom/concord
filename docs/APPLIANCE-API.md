@@ -13,7 +13,11 @@ disagree about the interface, this one is the contract.
 
 - `https://<appliance-address>:8017/v1`, HTTP/1.1 only.
 - The daemon accepts only callers whose address is in its `allow` list (the Concord addresses of the
-  full hosts, so a failover still works).
+  full hosts, so a failover still works). Any other connection is closed before TLS. An empty list
+  admits nobody: unlike the agent on a PVE host, where an empty list admits any address, an appliance
+  with no `allow` entry is reachable only by itself. The one caller that needs no entry is the board:
+  a connection whose source address is the address it arrived on was made on the board, and that is how
+  the [health gate](#health-gate) reaches the API.
 - **TLS:** an ECDSA P-256 self-signed certificate generated **on the board** at enrolment
   (`concord-agent init --role appliance`), stored in `/state/concord/agent/` (`tls.pem`, `tls.key`).
   The controller pins the SHA-256 of the DER certificate, in the same fingerprint format it uses for PVE.
@@ -30,11 +34,16 @@ Two bearer tokens, `Authorization: Bearer <64 hex>`:
 | inventory | every read (`GET`) |
 | action | everything the inventory token may, plus every write |
 
-- The role is the stored hash that matches; both comparisons are constant time.
+- The role is the stored hash that matches; both comparisons are constant time. A read (`GET`, `HEAD`)
+  needs either token; anything else needs the action token and answers `403 forbidden` to the inventory
+  token before any route is looked at.
 - The **controller generates both tokens and sends only their SHA-256 hashes**, with
   `concord-agent init --role appliance --inventory-hash HEX --action-hash HEX`. No secret therefore
-  crosses the serial relay or an SSH log. Hashes are stored in `/state/concord/agent/tokens/`.
-- Rotation: `concord-agent init --rotate inventory|action --hash HEX`.
+  crosses the serial relay or an SSH log. Hashes are stored in `/state/concord/agent/tokens/`
+  (`inventory.sha256` and `action.sha256`, mode 0600). The two hashes must differ: `init` refuses one
+  hash for both roles, and a hash that is nevertheless in both files is only ever the inventory token.
+- Rotation: `concord-agent init --rotate inventory|action --hash HEX`. A plain `init` never replaces a
+  hash the board already has; the daemon reads a changed file at its next request, without a restart.
 - Failed tokens are throttled per address.
 - `GET /v1/health` needs no token and returns `{ok, version, role, api}`.
 - A token that is empty, unreadable or absent opens nothing: an appliance with no token hash configured
@@ -72,7 +81,8 @@ appliance does not implement answers 501 with the reason, for example `GET /v1/a
 
 All answer `{"data": ...}`, with PVE's field names. `{node}` is the appliance's hostname.
 
-- `GET /v1/version`: `{"version","release":"appliance","repoid","api":1,"role":"appliance"}`.
+- `GET /v1/version`: `{"version","release":"appliance","repoid","api":1,"role":"appliance"}`. `repoid` is
+  an empty string while no build stamps a commit id into the binary.
 - `GET /v1/nodes`: `[{"node","status":"online","uptime","ssl_fingerprint":"AA:..."}]`.
 - `GET /v1/nodes/{node}/status`: the PVE node-status shape. `cpu` (0..1), `cpuinfo{cores,cpus,model,sockets}`,
   `current-kernel{machine,release,sysname,version}`, `loadavg` (strings), `memory{total,used,free,available}`,
@@ -87,8 +97,11 @@ All answer `{"data": ...}`, with PVE's field names. `{node}` is the appliance's 
 - `GET /v1/nodes/{node}/qemu`: `[]` in v1. An empty list, not an error, because the poller needs both lists.
 - `GET /v1/nodes/{node}/lxc/{vmid}/status/current`: the LXC status shape. `ha` is never present.
 - `GET /v1/nodes/{node}/lxc/{vmid}/config`: **PVE LXC keys only**, plus `digest`: `arch`, `hostname`,
-  `ostype`, `unprivileged`, `cores`, `memory`, `swap`, `onboot`, `startup`, `tags`, `features`, `netN`,
-  `rootfs`, `mpN`, `devN`. Anything appliance-specific is served from `/v1/appliance`, never from here:
+  `ostype`, `unprivileged`, `cores`, `cpulimit`, `memory`, `swap`, `onboot`, `startup`, `tags`,
+  `features`, `protection`, `lock`, `netN`, `rootfs`, `mpN`, `devN`. Integer settings are JSON numbers,
+  as PVE sends them. `digest` is the SHA-256 of the guest's definition file: an opaque string that
+  changes whenever the definition does (it is not PVE's SHA-1). A key in the definition that is not on
+  this list is not served. Anything appliance-specific is served from `/v1/appliance`, never from here:
   placement reads this config through an allowlist and an unknown key makes a guest's profile unknown.
   Datasets bind-mounted without `shared=1` are hardware ties for placement, as on PVE. A raw `lxc` key list
   appears only when a raw `lxc.*` setting is really applied; `/dev/net/tun` uses `devN`.
@@ -102,7 +115,17 @@ All answer `{"data": ...}`, with PVE's field names. `{node}` is the appliance's 
   `concord@appliance`. Ordinary task logs are kept in memory-backed storage, capped at 50; the `osupdate`
   task persists across the reboot it causes.
 - `GET /v1/cluster/replication`: `[]`.
-- `GET /v1/host/report`: the agent's host facts, unchanged (PSI, ZFS ARC, NICs, block devices, modules).
+- `GET /v1/host/report`: the agent's host facts (PSI, ZFS ARC, NICs, block devices, modules): the same
+  object the agent on a PVE host serves, here inside `{"data": ...}` like every other read.
+
+Guest figures follow PVE's own arithmetic: `maxmem` is `memory` (512 when unset) and `maxswap` is `swap`,
+in bytes; `cpus` is `cores`, else `cpulimit`, else the board's CPU count; `mem` is the cgroup's
+`memory.current` less its file cache; `cpu` is the CPU time used between two reads at least a second
+apart, as a fraction of `cpus` (0 at the first read); the pressure fields are the cgroup's `avg10`. A
+stopped guest reads 0 for every usage figure and has no `pid` and no pressure fields. While the guest
+runs and its pool can be read, `disk` is what the rootfs dataset uses and `maxdisk` that plus what is
+available to it; otherwise `disk` is 0 and `maxdisk` the configured `size` (4 GiB when unset). A `{node}` that is not the board's hostname is `404 not_found`, as is a vmid the
+board has no guest for; a vmid that is not a number from 100 to 999999999 is `400 bad_request`.
 
 ## The node card: `GET /v1/appliance` (inventory token)
 
@@ -168,6 +191,27 @@ reader ignores fields it does not know. Types: `concord_core::appliance::Applian
   bootctl never looked at them: they are unchecked, not damaged, and only the raw copy on boot1 is judged. The check runs only after `boot_confirm_done`, because it can
   false-alarm right after boot; the result is cached and refreshed every 15 minutes or on request.
 - **`pools[].upgrade_available`** is information only. There is no upgrade endpoint.
+- **`board`** joins the image's board profile (`/usr/share/concord/board.toml`: `profile`, `model`, `soc`,
+  the ISA level, the port labels, USB ports, radios, the boot control's slots and commands) with what
+  the kernel reports (CPU features and count, RAM, disks and their partitions, link state, the
+  watchdog). `identity.base_mac` is the MAC of the interface the profile names as the board's own; a
+  board on which it cannot be read answers `500` for the card instead of a card that names no board.
+  `bootctl.version` is the first 8 hex digits of the SHA-256 of the boot-control script.
+  `storage[].role` is `system` for the disk that carries `/` or `/state` and `data` otherwise;
+  `storage[].usb.speed_mbps` is the link speed the disk negotiated.
+- **`resources`**, in bytes: `os_used` is memory in use that is neither the ARC nor a guest
+  (`MemTotal` − `MemAvailable` − `arc_size` − the running guests' `mem`); `unallocated` is `mem_total` −
+  `os_used` − `arc_max` − `guests_maxmem_sum`, never below 0; `zram_bytes` is the configured size of the
+  zram devices; `agent_rss` is the daemon's own resident memory.
+- **`guests[].hardware`** names what ties a guest to the board, by config key: `kind` is `zfs_dataset`
+  for the rootfs and for a bind (`mpN` with a host path) that is on ZFS, with the pool, the dataset and
+  the pool's disks; `path` for a bind that is not on ZFS; `device` for `devN`.
+- **`health.checks`** holds the checks of the [health gate](#health-gate) (`state_rw`, `config`,
+  `api_loopback`, `cgroups`, `lxc_tools`, `mod_zfs`, `mod_tun`) followed by three that are reported and do
+  not gate: `bootctl_read`, `pools_read` and `guests_read`. One of those failing means the board could
+  not be asked (a tool did not answer, or printed something the strict parser refuses); the part of the
+  card it feeds is then empty, and the failing check is what raises the alert. `health.healthy` is the
+  gate alone; `since` is when it last became true.
 - **`import_reports`** are the board's unacknowledged import reports, oldest first (see
   [Pools](#pools-action-token), "Import reports"). They are reports for the controller, which owns the
   ownership record; nothing on the board acts on them.
@@ -181,6 +225,8 @@ reader ignores fields it does not know. Types: `concord_core::appliance::Applian
 - A board of another kind fills the same object with its own `profile`, `ports` and `radios`; nothing
   else changes.
 - `GET /v1/appliance/script-check?fresh=1` forces a fresh check; it answers 409 while `boot_confirm_done` is false.
+  A forced check within 10 seconds of the last one is answered with that one. Without `fresh` it answers
+  the cached result (running the check when there is none or it is older than 15 minutes).
 
 ### Pools: `GET /v1/appliance/pools/importable` (inventory token)
 
@@ -200,7 +246,8 @@ A read-only by-id scan (`zpool import -d /dev/disk/by-id`). Each entry
 `last_hostid`: never imported unattended, takeover only). A clean export is preferred but never a
 precondition: a failed host cannot export. An unknown value reads as `unknown`. `single_attach` is true
 when every member is USB-attached (udev `ID_BUS=usb`, `usb-*` by-id): such a pool cannot be connected to
-two hosts at once.
+two hosts at once. A daemon that cannot produce this listing answers `501 not_supported` with the reason,
+never an empty list.
 
 ## Alerts
 
@@ -542,11 +589,51 @@ reads it to end a trial:
 4. cgroup2 is mounted with the memory and cpu controllers, and the LXC tools are present.
 5. `modprobe zfs` and `modprobe tun` succeed. These are faults of the image, never of the disks.
 
+"Mounted" in check 1 means `/state` has its own line in the mount table, so a board whose state partition
+did not mount does not pass on the strength of the directory in the read-only root. Check 2 includes
+the board profile, and that no hash is both tokens. Check 4 wants `lxc-start`, `lxc-info` and
+`lxc-stop`. A module that already has its directory in `/sys/module` passes check 5 without `modprobe`
+being run.
+An evaluation that produced no result is not a pass.
+
 **The gate never depends on a pool or on guests.** A failed disk, hub or enclosure must never roll back the
 OS or cause a boot loop: a slot change cannot fix a disk. Whether each expected pool imported, whether
 `onboot` guests are running and SMART results are reported in `health.checks` and raise alerts, but do not
 gate. The file is rechecked every 30 s and, once written, is not removed by a later failure; later failures
 show in `health.checks`. The daemon never marks a slot good itself; the boot-confirm unit does.
+
+## What the daemon serves today
+
+`concord-agent` with `role = "appliance"` serves the read side of this contract: every route under
+[PVE-mirror reads](#pve-mirror-reads-inventory-token), the node card, `GET /v1/appliance/script-check`,
+and the health gate. The rest of this document is the contract for what is still to be built, and until
+it is, the daemon answers as follows.
+
+- **Every write** (`POST`, `PUT`, `DELETE`) is `501 not_supported` for the action token and `403 forbidden`
+  for the inventory token: no guest action, pool action, fence or OS update route exists yet.
+- **`GET /v1/appliance/pools/importable`** is `501 not_supported`: the pool scan's output has not been
+  verified on a board, and it is not approximated.
+- **Tasks.** No route starts one, so `tasks/{upid}/status` and `.../log` are `404 not_found` for every
+  UPID and `tasks_running` is empty.
+- **On the node card:** `slots` is empty (the update flow records which image is in which slot),
+  `update` is `null`, `import_reports` is empty (the daemon imports no pool), `guests[].critical_hint` is
+  false, `board.storage[].smart` and `pools[].scan` are absent, and `pools[].upgrade_available` is false.
+  `fenced` is read from `/state/concord/fenced`, the JSON of `{since, reason, by}`; a record that exists
+  and cannot be read is served as fenced (`by: "unknown"`), never as not fenced.
+- **Guests** are read from `/state/concord/guests/<vmid>.conf` (pct format), at most 128 of them. The
+  daemon starts none: a guest reads `running` only when its LXC command socket exists.
+- **Not yet verified on a board**, and marked so in the code: that a container's cgroup is
+  `/sys/fs/cgroup/lxc.payload.<vmid>` and that the host side of its veth is named `veth<vmid>i<n>` (where
+  either does not hold, the usage figures read 0 and the state is unaffected); the `config:` table of
+  `zpool status` for anything but a single-disk pool; how `zpool list -p` prints `fragmentation`; that a
+  running container's command socket is `@/state/lxc/<vmid>/command`; and the boot-confirm unit's states
+  as `systemctl show` reports them on the board.
+
+Reads of the host tools (`zpool`, `zfs`, `lxc-info`, `concord-bootctl`, `systemctl`) are shared for five
+seconds, each tool runs with a 20-second deadline and a bound on its output, and a tool that does not
+die when killed (a `zpool` command on a pool whose disks are gone) stops further tools from being started
+once four of them are outstanding. A poll therefore cannot pile up processes on a board with a hung pool;
+it gets the failing `pools_read` check instead.
 
 ## Versioning
 

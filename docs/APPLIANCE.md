@@ -119,6 +119,12 @@ certificate fingerprint recorded at enrolment.
 - The appliance does not know about dependents. The controller refuses or
   drains before it acts.
 
+The read side is built: the PVE-shaped reads, the node card and the health
+gate. Actions (guest power and lifecycle, pools, fence, OS update) are
+specified and not built; the daemon answers them `501 not_supported`.
+[APPLIANCE-API.md](APPLIANCE-API.md#what-the-daemon-serves-today) keeps the
+list.
+
 ## Storage
 
 - The appliance's own flash holds the OS and nothing that matters. Data lives
@@ -204,6 +210,27 @@ together are its identity (never its address). Secrets are stored in the
 owner's secret store, never in chat. The wire details are in
 [APPLIANCE-API.md](APPLIANCE-API.md#authentication). Enrolment over a serial
 link alone, when no network exists yet, is a later addition.
+
+The command, with the daemon's files kept on the persistent partition:
+
+```
+concord-agent --config /state/concord/agent/agent.toml init --role appliance \
+    --inventory-hash <sha256 of the inventory token> \
+    --action-hash <sha256 of the action token> \
+    --allow <controller address> [--allow <second controller address>]
+```
+
+It writes `agent.toml`, the key and certificate, the two hash files, and the
+board's ZFS hostid (`/state/concord/hostid`, made with `zgenhostid`, because
+every board runs the same image and a pool remembers the hostid that imported
+it). It prints the certificate fingerprint and, when the image's board profile
+is readable, the base MAC. It makes and prints no token. Run again with the
+same arguments it changes nothing; a token hash is replaced only with
+`--rotate inventory|action --hash <sha256>`. Without `--allow` the board
+admits no caller but itself. The machine id is not persisted: PID 1 reads it before
+`/state` is mounted, and nothing identifies a board by it.
+`deploy/agent/agent.appliance.example.toml` lists every setting, and
+`deploy/agent/board.example.toml` the board profile the image ships.
 
 ## Backups
 

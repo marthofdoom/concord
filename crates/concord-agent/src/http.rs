@@ -30,8 +30,9 @@ pub struct App {
     pub facts: Arc<HostFactsSource>,
 }
 
+/// The address a request came from, put on it by [`serve`].
 #[derive(Clone, Copy)]
-struct Peer(SocketAddr);
+pub(crate) struct Peer(pub(crate) SocketAddr);
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ApiError { error: msg.into() })).into_response()
@@ -176,11 +177,21 @@ async fn path_check(State(app): State<App>, Path((vmid, mp)): Path<(u32, String)
     }
 }
 
-async fn health() -> Json<Health> {
-    Json(Health {
+async fn health() -> Json<serde_json::Value> {
+    let h = Health {
         ok: true,
         version: concord_core::VERSION.into(),
-    })
+    };
+    // `role` lets a caller tell which API is behind the port before it sends a token.
+    Json(serde_json::json!({"ok": h.ok, "version": h.version, "role": "pve"}))
+}
+
+/// The appliance API on a PVE host: not mounted, and said so, instead of a bare 404.
+async fn not_this_role() -> Response {
+    fail(
+        StatusCode::NOT_IMPLEMENTED,
+        "this agent runs the pve role; the appliance API is served only with role = \"appliance\"",
+    )
 }
 
 pub fn router(app: App) -> Router {
@@ -191,6 +202,8 @@ pub fn router(app: App) -> Router {
         .route("/v1/binds/{vmid}/snapshot/{id}", delete(remove))
         .route("/v1/host/report", get(host_report))
         .route("/v1/paths/{vmid}/{mp}", get(path_check))
+        .route("/v1/appliance", axum::routing::any(not_this_role))
+        .route("/v1/appliance/{*rest}", axum::routing::any(not_this_role))
         .route_layer(middleware::from_fn_with_state(app.clone(), gate));
     Router::new()
         .route("/v1/health", get(health))
@@ -200,10 +213,38 @@ pub fn router(app: App) -> Router {
 
 /// Whether a connection from `peer` is let in; an empty list lets in any.
 pub fn allowed(allow: &[std::net::IpAddr], peer: std::net::IpAddr) -> bool {
-    allow.is_empty()
-        || allow
-            .iter()
-            .any(|a| a.to_canonical() == peer.to_canonical())
+    allow.is_empty() || listed(allow, peer)
+}
+
+fn listed(allow: &[std::net::IpAddr], peer: std::net::IpAddr) -> bool {
+    allow
+        .iter()
+        .any(|a| a.to_canonical() == peer.to_canonical())
+}
+
+/// Who may connect at all, before TLS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// The PVE role: the listed addresses, and anyone when the list is empty.
+    AnyIfEmpty(Vec<std::net::IpAddr>),
+    /// The appliance role: the listed addresses and the board itself, and nobody else. An
+    /// empty list is not an open door.
+    ListedOnly(Vec<std::net::IpAddr>),
+}
+
+impl Admit {
+    /// `local` is the address the connection arrived on. A connection whose source is that same
+    /// address was made on this machine: that is how the appliance's health gate reaches its
+    /// own listener, and nothing off the board can complete a handshake from the board's own
+    /// address.
+    pub fn admits(&self, peer: std::net::IpAddr, local: std::net::IpAddr) -> bool {
+        match self {
+            Admit::AnyIfEmpty(allow) => allowed(allow, peer),
+            Admit::ListedOnly(allow) => {
+                listed(allow, peer) || peer.to_canonical() == local.to_canonical()
+            }
+        }
+    }
 }
 
 /// Accepts TLS connections until the process is told to stop. A connection
@@ -212,13 +253,17 @@ pub async fn serve(
     listener: TcpListener,
     tls: TlsAcceptor,
     app: Router,
-    allow: Vec<std::net::IpAddr>,
+    admit: Admit,
 ) -> anyhow::Result<()> {
     // Callers are a handful of Concord instances; this only bounds a flood.
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         let (tcp, peer) = listener.accept().await?;
-        if !allowed(&allow, peer.ip()) {
+        // A connection whose own address cannot be read is not shown to be anyone's.
+        let admitted = tcp
+            .local_addr()
+            .is_ok_and(|local| admit.admits(peer.ip(), local.ip()));
+        if !admitted {
             tracing::info!(peer = %peer.ip(), "connection refused: not an allowed address");
             drop(tcp);
             continue;
@@ -251,6 +296,12 @@ pub async fn serve(
     }
 }
 
+/// Marks a request as coming from `peer`, as [`serve`] does: for driving a router without a
+/// listener.
+pub fn set_peer(r: &mut Request, peer: SocketAddr) {
+    r.extensions_mut().insert(Peer(peer));
+}
+
 #[cfg(test)]
 pub fn test_peer(r: &mut Request, ip: &str) {
     r.extensions_mut()
@@ -271,5 +322,36 @@ mod allow_tests {
         assert!(!allowed(&list, ip("192.0.2.21")));
         assert!(!allowed(&list, ip("127.0.0.1")));
         assert!(allowed(&[], ip("198.51.100.1")));
+    }
+
+    #[test]
+    fn the_appliance_admits_only_listed_addresses_and_itself() {
+        use super::Admit;
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let here = ip("192.0.2.50");
+        let pve = Admit::AnyIfEmpty(Vec::new());
+        let closed = Admit::ListedOnly(Vec::new());
+        let some = Admit::ListedOnly(vec![ip("192.0.2.20")]);
+        // The same empty list: open for the PVE role, shut for the appliance.
+        assert!(pve.admits(ip("198.51.100.1"), here));
+        assert!(!closed.admits(ip("198.51.100.1"), here));
+        assert!(!closed.admits(ip("192.0.2.20"), here));
+        assert!(some.admits(ip("192.0.2.20"), here));
+        assert!(!some.admits(ip("192.0.2.21"), here));
+        // The board itself, on loopback or on its own address, with or without a list.
+        for policy in [&closed, &some] {
+            assert!(policy.admits(ip("127.0.0.1"), ip("127.0.0.1")));
+            let v6 = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+            assert!(policy.admits(v6, v6));
+            assert!(policy.admits(here, here));
+            let mapped =
+                std::net::IpAddr::V6(std::net::Ipv4Addr::new(192, 0, 2, 50).to_ipv6_mapped());
+            assert!(policy.admits(mapped, here));
+            // Loopback as a source is not a pass by itself: it must match where it arrived.
+            assert!(!policy.admits(ip("127.0.0.1"), here));
+        }
+        // The PVE role never took the local address into account.
+        let listed = Admit::AnyIfEmpty(vec![ip("192.0.2.20")]);
+        assert!(!listed.admits(here, here));
     }
 }

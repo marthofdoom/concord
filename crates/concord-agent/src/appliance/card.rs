@@ -1,0 +1,258 @@
+//! The node card, `GET /v1/appliance`: everything about the board in one call
+//! (`concord_core::appliance::ApplianceView`).
+//!
+//! A backend that cannot be read never fails the card and never reads as "nothing there": the
+//! part it feeds is left empty and a failing check (`bootctl_read`, `pools_read`, `guests_read`)
+//! is added to `health.checks`, which the controller turns into an alert. Those three are
+//! reported only; they are not part of the health gate.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use concord_core::appliance::{
+    ApplianceView, BootctlStatus, Fenced, HealthCheck, Resources, API_VERSION,
+};
+
+use super::board::{board, identity, pve_arch, BoardInputs};
+use super::guests::{guest_entry, maxmem_bytes};
+use super::http::ApplianceApp;
+use super::sys::{parse_mounts, read_capped, SysRoot};
+use crate::hostfacts::{meminfo_bytes, parse_arc};
+
+/// The fence record, `<state_dir>/fenced`: the JSON of [`Fenced`]. A record that exists but
+/// cannot be read still fences: a damaged file must not read as "not fenced".
+pub fn fenced(state_dir: &Path) -> Option<Fenced> {
+    let p = state_dir.join("fenced");
+    if std::fs::symlink_metadata(&p).is_err() {
+        return None;
+    }
+    let read = read_capped(&p)
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str::<Fenced>(&t).map_err(|e| e.to_string()));
+    Some(read.unwrap_or_else(|e| {
+        tracing::error!(file = %p.display(), error = %e, "the fence record cannot be read; the board is treated as fenced");
+        Fenced {
+            since: 0,
+            reason: "the fence record on the board cannot be read".into(),
+            by: "unknown".into(),
+        }
+    }))
+}
+
+/// `VmRSS` of `/proc/self/status`, in bytes.
+fn agent_rss(sys: &SysRoot) -> u64 {
+    sys.proc("self/status")
+        .and_then(|t| meminfo_bytes(&t, "VmRSS"))
+        .unwrap_or(0)
+}
+
+/// The sum of `disksize` over the zram devices (ABI: sysfs-block-zram, bytes).
+fn zram_bytes(sys: &SysRoot) -> u64 {
+    let Ok(rd) = std::fs::read_dir(sys.sys.join("block")) else {
+        return 0;
+    };
+    rd.filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .filter(|n| {
+            n.strip_prefix("zram")
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .take(16)
+        .filter_map(|n| {
+            sys.sys_line(&format!("block/{n}/disksize"))?
+                .parse::<u64>()
+                .ok()
+        })
+        .fold(0, u64::saturating_add)
+}
+
+/// The memory figures of the card. `os_used` is what is in use and is neither the ARC nor a
+/// guest; `unallocated` is what remains of the RAM once `os_used`, a full ARC and every guest's
+/// limit are taken out.
+pub fn resources(sys: &SysRoot, guests_maxmem_sum: u64, guests_mem: u64) -> Resources {
+    let meminfo = sys.proc("meminfo").unwrap_or_default();
+    let mem = |k: &str| meminfo_bytes(&meminfo, k).unwrap_or(0);
+    let arc = sys
+        .proc("spl/kstat/zfs/arcstats")
+        .and_then(|t| parse_arc(&t));
+    let (arc_max, arc_size) = arc.map_or((0, 0), |a| (a.c_max, a.size));
+    let mem_total = mem("MemTotal");
+    let os_used = mem_total
+        .saturating_sub(mem("MemAvailable"))
+        .saturating_sub(arc_size)
+        .saturating_sub(guests_mem);
+    Resources {
+        mem_total,
+        os_used,
+        agent_rss: agent_rss(sys),
+        arc_max,
+        arc_size,
+        zram_bytes: zram_bytes(sys),
+        guests_maxmem_sum,
+        unallocated: mem_total
+            .saturating_sub(os_used)
+            .saturating_sub(arc_max)
+            .saturating_sub(guests_maxmem_sum),
+    }
+}
+
+fn read_check(name: &str, r: &Result<(), String>) -> HealthCheck {
+    HealthCheck {
+        name: name.into(),
+        ok: r.is_ok(),
+        detail: r.as_ref().err().cloned().unwrap_or_else(|| "read".into()),
+    }
+}
+
+pub fn build(app: &ApplianceApp) -> Result<ApplianceView, String> {
+    let p = app.parts();
+    let zfs = app.zfs_snapshot();
+    let zfs_ok = zfs.as_ref().ok();
+    let boot = app.boot_status();
+    // A script check that fails to run is a bootctl failure like a status that fails.
+    let script = match &boot {
+        Ok(_) => app.script_check(false),
+        Err(e) => Err(e.clone()),
+    };
+    let bootctl_read = boot
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
+        .and(script.as_ref().map(|_| ()).map_err(Clone::clone));
+    let configs = p.guests.configs();
+    let running = app.running();
+    let guests_read = configs
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
+        .and(running.as_ref().map(|_| ()).map_err(Clone::clone));
+    let configs = configs.unwrap_or_default();
+    let running: BTreeMap<u32, Option<u32>> = running.unwrap_or_default();
+
+    let mounts = parse_mounts(&p.sys.proc("self/mounts").unwrap_or_default());
+    let arch = pve_arch();
+    let guests = configs
+        .iter()
+        .map(|(v, c)| guest_entry(*v, c, arch, &mounts, zfs_ok))
+        .collect();
+    let maxmem_sum = configs
+        .iter()
+        .map(|(_, c)| maxmem_bytes(c))
+        .fold(0, u64::saturating_add);
+    let guests_mem = running
+        .iter()
+        .filter_map(|(v, pid)| p.guests.stats(*v, *pid).mem)
+        .fold(0, u64::saturating_add);
+
+    let mut health = p.health.current();
+    health
+        .checks
+        .push(read_check("bootctl_read", &bootctl_read));
+    health.checks.push(read_check(
+        "pools_read",
+        &zfs.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+    ));
+    health.checks.push(read_check("guests_read", &guests_read));
+
+    Ok(ApplianceView {
+        api: API_VERSION,
+        version: concord_core::VERSION.into(),
+        node: p.node.clone(),
+        role: "appliance".into(),
+        identity: identity(&p.profile, &p.sys, &p.fingerprint)?,
+        board: board(
+            &p.profile,
+            &BoardInputs {
+                sys: &p.sys,
+                state_mount: &p.state_mount,
+                zfs: zfs_ok,
+                bootctl_version: p.bootctl.version(),
+            },
+        ),
+        bootctl_status: boot.unwrap_or_else(|_| BootctlStatus::default()),
+        script_check: script.ok().flatten(),
+        // Which image is in which slot is recorded by the update flow, which this version does
+        // not have: nothing is claimed about the slots.
+        slots: BTreeMap::new(),
+        health,
+        resources: resources(&p.sys, maxmem_sum, guests_mem),
+        pools: zfs_ok.map(|z| z.pools.clone()).unwrap_or_default(),
+        guests,
+        // No route of this version starts a task, runs an update or imports a pool.
+        tasks_running: Vec::new(),
+        update: None,
+        fenced: fenced(&p.state_dir),
+        import_reports: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fence_record_that_cannot_be_read_still_fences() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(fenced(d.path()), None);
+        let p = d.path().join("fenced");
+        std::fs::write(
+            &p,
+            r#"{"since": 1764547200, "reason": "fallback", "by": "ctl-1"}"#,
+        )
+        .unwrap();
+        let f = fenced(d.path()).unwrap();
+        assert_eq!(
+            (f.since, f.reason.as_str(), f.by.as_str()),
+            (1764547200, "fallback", "ctl-1")
+        );
+        for damaged in ["", "{", r#"{"since": "x"}"#, "fenced\n"] {
+            std::fs::write(&p, damaged).unwrap();
+            let f = fenced(d.path()).unwrap();
+            assert_eq!(f.by, "unknown", "{damaged:?}");
+        }
+        // A directory where the file should be is also "there but unreadable".
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(fenced(d.path()).is_some());
+    }
+
+    #[test]
+    fn the_memory_budget_is_derived_from_what_the_kernel_reports() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |rel: &str, text: &str| {
+            let p = d.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        w(
+            "proc/meminfo",
+            "MemTotal:        1000 kB\nMemAvailable:    400 kB\n",
+        );
+        w(
+            "proc/self/status",
+            "Name:\tconcord-agent\nVmRSS:\t    8 kB\n",
+        );
+        w(
+            "proc/spl/kstat/zfs/arcstats",
+            "name type data\nc_max 4 204800\nsize 4 102400\n",
+        );
+        w("sys/block/zram0/disksize", "268435456\n");
+        w("sys/block/zramctl/disksize", "1\n");
+        w("sys/block/sda/size", "1\n");
+        let r = resources(&SysRoot::under(d.path()), 300 * 1024, 200 * 1024);
+        assert_eq!(r.mem_total, 1000 * 1024);
+        // 600 in use, less 100 of ARC and 200 in guests.
+        assert_eq!(r.os_used, 300 * 1024);
+        assert_eq!((r.arc_max, r.arc_size), (204800, 102400));
+        assert_eq!(r.agent_rss, 8 * 1024);
+        assert_eq!(r.zram_bytes, 268435456);
+        assert_eq!(r.guests_maxmem_sum, 300 * 1024);
+        // 1000 - 300 (os) - 200 (full ARC) - 300 (guest limits).
+        assert_eq!(r.unallocated, 200 * 1024);
+        // Overcommitted: zero, not a wrapped number.
+        assert_eq!(
+            resources(&SysRoot::under(d.path()), u64::MAX, 0).unallocated,
+            0
+        );
+    }
+}

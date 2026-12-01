@@ -7,11 +7,53 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PATH: &str = "/etc/concord-agent/agent.toml";
 
+/// What the agent is on this machine. One binary serves both, so TLS, the token store, the
+/// throttle and the allow list are one code path; each role mounts only its own routes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// A Proxmox host: bind snapshots and host facts.
+    #[default]
+    Pve,
+    /// An island appliance: the whole node API of `docs/APPLIANCE-API.md`.
+    Appliance,
+}
+
+impl Role {
+    fn is_pve(&self) -> bool {
+        *self == Role::Pve
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Pve => "pve",
+            Role::Appliance => "appliance",
+        }
+    }
+}
+
+/// Keys only the PVE role reads. An appliance config that sets one is refused: a key that is
+/// silently ignored would look like a setting.
+const PVE_ONLY_KEYS: [&str; 7] = [
+    "token_hash",
+    "store",
+    "lxc_config_dir",
+    "pct",
+    "cp",
+    "margin_bytes",
+    "required_modules",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Absent means `pve`, and it is not written for one, so a PVE host's file stays readable by
+    /// an older agent.
+    #[serde(default, skip_serializing_if = "Role::is_pve")]
+    pub role: Role,
     pub listen: SocketAddr,
-    /// The only addresses a connection is accepted from; empty accepts any.
+    /// The only addresses a connection is accepted from. For the PVE role an empty list accepts
+    /// any; for the appliance role it accepts none but the board itself.
     /// The agent runs as root and its token is the only other lock, so an
     /// enrolled host lets in the Concord server and itself, not its LAN.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -19,11 +61,14 @@ pub struct Config {
     /// PEM certificate and key; callers pin the certificate's SHA-256.
     pub cert: PathBuf,
     pub key: PathBuf,
-    /// Hex SHA-256 of the bearer token. The token itself is never stored.
-    pub token_hash: PathBuf,
+    /// Hex SHA-256 of the bearer token. The token itself is never stored. PVE role only (and
+    /// required there); the appliance role has two, in `[appliance]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_hash: Option<PathBuf>,
     /// Snapshots live under `<store>/snapshots`; it must be on host storage
-    /// with room for a full copy of every configuration bind.
-    pub store: PathBuf,
+    /// with room for a full copy of every configuration bind. PVE role only, and required there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<PathBuf>,
     /// Where PVE keeps this node's container configs.
     #[serde(default = "default_lxc_dir")]
     pub lxc_config_dir: PathBuf,
@@ -38,6 +83,143 @@ pub struct Config {
     /// `/v1/host/report` says whether they are. Empty asks for none.
     #[serde(default)]
     pub required_modules: Vec<String>,
+    /// The appliance role's settings; required for it and refused without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appliance: Option<ApplianceConfig>,
+}
+
+/// `[appliance]`: where the appliance role keeps its state and finds its tools. Only the two
+/// hash files have no default; the rest name what the slot image ships.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplianceConfig {
+    /// Hex SHA-256 of the inventory (read) token.
+    pub inventory_hash: PathBuf,
+    /// Hex SHA-256 of the action (write) token.
+    pub action_hash: PathBuf,
+    /// The daemon's own state: `guests/<vmid>.conf`, `fenced`, `hostid`.
+    #[serde(default = "d_state_dir")]
+    pub state_dir: PathBuf,
+    /// The persistent filesystem the health gate checks: mounted, writable, with room.
+    #[serde(default = "d_state_mount")]
+    pub state_mount: PathBuf,
+    /// The file that tells the boot-confirm unit this boot is healthy.
+    #[serde(default = "d_healthy_file")]
+    pub healthy_file: PathBuf,
+    /// What the image says about the board it was built for.
+    #[serde(default = "d_board_profile")]
+    pub board_profile: PathBuf,
+    /// LXC's `lxc.lxcpath`: a running container has the command socket `@<lxc_path>/<vmid>/command`.
+    #[serde(default = "d_lxc_path")]
+    pub lxc_path: PathBuf,
+    /// The cgroup2 mount; a running container's statistics are read from `lxc.payload.<vmid>` in it.
+    #[serde(default = "d_cgroup_root")]
+    pub cgroup_root: PathBuf,
+    /// Where `lxc-start`, `lxc-info` and `lxc-stop` are.
+    #[serde(default = "d_lxc_bin_dir")]
+    pub lxc_bin_dir: PathBuf,
+    #[serde(default = "d_bootctl")]
+    pub bootctl: PathBuf,
+    /// The unit that confirms a boot; `script-check` is trusted only once it has finished.
+    #[serde(default = "d_boot_confirm_unit")]
+    pub boot_confirm_unit: String,
+    #[serde(default = "d_systemctl")]
+    pub systemctl: PathBuf,
+    #[serde(default = "d_zpool")]
+    pub zpool: PathBuf,
+    #[serde(default = "d_zfs")]
+    pub zfs: PathBuf,
+    #[serde(default = "d_modprobe")]
+    pub modprobe: PathBuf,
+    #[serde(default = "d_zgenhostid")]
+    pub zgenhostid: PathBuf,
+}
+
+fn d_state_dir() -> PathBuf {
+    "/state/concord".into()
+}
+fn d_state_mount() -> PathBuf {
+    "/state".into()
+}
+fn d_healthy_file() -> PathBuf {
+    "/run/concord/healthy".into()
+}
+fn d_board_profile() -> PathBuf {
+    "/usr/share/concord/board.toml".into()
+}
+fn d_lxc_path() -> PathBuf {
+    "/state/lxc".into()
+}
+fn d_cgroup_root() -> PathBuf {
+    "/sys/fs/cgroup".into()
+}
+fn d_lxc_bin_dir() -> PathBuf {
+    "/usr/bin".into()
+}
+fn d_bootctl() -> PathBuf {
+    "/usr/sbin/concord-bootctl".into()
+}
+fn d_boot_confirm_unit() -> String {
+    "concord-boot-confirm.service".into()
+}
+fn d_systemctl() -> PathBuf {
+    "/usr/bin/systemctl".into()
+}
+fn d_zpool() -> PathBuf {
+    "/usr/sbin/zpool".into()
+}
+fn d_zfs() -> PathBuf {
+    "/usr/sbin/zfs".into()
+}
+fn d_modprobe() -> PathBuf {
+    "/usr/sbin/modprobe".into()
+}
+fn d_zgenhostid() -> PathBuf {
+    "/usr/sbin/zgenhostid".into()
+}
+
+impl ApplianceConfig {
+    /// Defaults for an agent whose config is kept in `dir` (`/state/concord/agent` on a board).
+    pub fn defaults(dir: &Path) -> Self {
+        ApplianceConfig {
+            inventory_hash: dir.join("tokens/inventory.sha256"),
+            action_hash: dir.join("tokens/action.sha256"),
+            state_dir: d_state_dir(),
+            state_mount: d_state_mount(),
+            healthy_file: d_healthy_file(),
+            board_profile: d_board_profile(),
+            lxc_path: d_lxc_path(),
+            cgroup_root: d_cgroup_root(),
+            lxc_bin_dir: d_lxc_bin_dir(),
+            bootctl: d_bootctl(),
+            boot_confirm_unit: d_boot_confirm_unit(),
+            systemctl: d_systemctl(),
+            zpool: d_zpool(),
+            zfs: d_zfs(),
+            modprobe: d_modprobe(),
+            zgenhostid: d_zgenhostid(),
+        }
+    }
+
+    fn paths(&self) -> [(&'static str, &PathBuf); 15] {
+        [
+            ("appliance.inventory_hash", &self.inventory_hash),
+            ("appliance.action_hash", &self.action_hash),
+            ("appliance.state_dir", &self.state_dir),
+            ("appliance.state_mount", &self.state_mount),
+            ("appliance.healthy_file", &self.healthy_file),
+            ("appliance.board_profile", &self.board_profile),
+            ("appliance.lxc_path", &self.lxc_path),
+            ("appliance.cgroup_root", &self.cgroup_root),
+            ("appliance.lxc_bin_dir", &self.lxc_bin_dir),
+            ("appliance.bootctl", &self.bootctl),
+            ("appliance.systemctl", &self.systemctl),
+            ("appliance.zpool", &self.zpool),
+            ("appliance.zfs", &self.zfs),
+            ("appliance.modprobe", &self.modprobe),
+            ("appliance.zgenhostid", &self.zgenhostid),
+        ]
+    }
 }
 
 fn default_lxc_dir() -> PathBuf {
@@ -57,18 +239,63 @@ impl Config {
     /// Defaults for a config kept in `dir`.
     pub fn defaults(dir: &Path) -> Self {
         Config {
+            role: Role::Pve,
             listen: SocketAddr::from(([0, 0, 0, 0], concord_core::agent::DEFAULT_PORT)),
             allow: Vec::new(),
             cert: dir.join("tls.pem"),
             key: dir.join("tls.key"),
-            token_hash: dir.join("token.sha256"),
-            store: "/var/lib/concord-agent".into(),
+            token_hash: Some(dir.join("token.sha256")),
+            store: Some("/var/lib/concord-agent".into()),
             lxc_config_dir: default_lxc_dir(),
             pct: default_pct(),
             cp: default_cp(),
             margin_bytes: default_margin(),
             required_modules: Vec::new(),
+            appliance: None,
         }
+    }
+
+    /// Defaults for an appliance's config kept in `dir`.
+    pub fn appliance_defaults(dir: &Path) -> Self {
+        Config {
+            role: Role::Appliance,
+            token_hash: None,
+            store: None,
+            appliance: Some(ApplianceConfig::defaults(dir)),
+            ..Config::defaults(dir)
+        }
+    }
+
+    /// The file's text. For an appliance the PVE-only keys are left out, as `load` refuses them.
+    pub fn to_toml(&self) -> anyhow::Result<String> {
+        let mut t = toml::Table::try_from(self)?;
+        if self.role == Role::Appliance {
+            for k in PVE_ONLY_KEYS {
+                t.remove(k);
+            }
+        }
+        Ok(toml::to_string(&t)?)
+    }
+
+    /// The PVE role's hash file; `load` has checked it is there for that role.
+    pub fn pve_token_hash(&self) -> anyhow::Result<&Path> {
+        self.token_hash
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("token_hash is not set"))
+    }
+
+    /// The PVE role's snapshot store; `load` has checked it is there for that role.
+    pub fn pve_store(&self) -> anyhow::Result<&Path> {
+        self.store
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("store is not set"))
+    }
+
+    /// The appliance role's settings; `load` has checked they are there for that role.
+    pub fn appliance(&self) -> anyhow::Result<&ApplianceConfig> {
+        self.appliance
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the config has no [appliance] table"))
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -76,13 +303,61 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let c: Config =
             toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        for (what, p) in [
+        let mut paths = vec![
             ("cert", &c.cert),
             ("key", &c.key),
-            ("token_hash", &c.token_hash),
-            ("store", &c.store),
             ("lxc_config_dir", &c.lxc_config_dir),
-        ] {
+        ];
+        match c.role {
+            Role::Pve => {
+                if c.appliance.is_some() {
+                    anyhow::bail!("{}: [appliance] needs role = \"appliance\"", path.display());
+                }
+                for (what, p) in [("token_hash", &c.token_hash), ("store", &c.store)] {
+                    match p {
+                        Some(p) => paths.push((what, p)),
+                        None => anyhow::bail!("{}: missing field `{what}`", path.display()),
+                    }
+                }
+            }
+            Role::Appliance => {
+                let Some(a) = &c.appliance else {
+                    anyhow::bail!(
+                        "{}: role = \"appliance\" needs an [appliance] table",
+                        path.display()
+                    );
+                };
+                let raw: toml::Table = toml::from_str(&text)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+                if let Some(k) = PVE_ONLY_KEYS.iter().find(|k| raw.contains_key(**k)) {
+                    anyhow::bail!(
+                        "{}: {k} is a key of the pve role; the appliance role does not read it",
+                        path.display()
+                    );
+                }
+                if a.inventory_hash == a.action_hash {
+                    anyhow::bail!(
+                        "{}: appliance.inventory_hash and appliance.action_hash are the same file",
+                        path.display()
+                    );
+                }
+                // It becomes an argument of systemctl, so only a unit name fits.
+                let u = &a.boot_confirm_unit;
+                if !u.ends_with(".service")
+                    || !u.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@')
+                    })
+                    || u.starts_with('-')
+                {
+                    anyhow::bail!(
+                        "{}: appliance.boot_confirm_unit: {u:?} is not a service unit name",
+                        path.display()
+                    );
+                }
+                paths.extend(a.paths());
+            }
+        }
+        for (what, p) in paths {
             if !p.is_absolute() {
                 anyhow::bail!("{}: {what} must be an absolute path", path.display());
             }
@@ -129,5 +404,96 @@ mod tests {
         assert_eq!(Config::load(&p).unwrap().allow.len(), 2);
         std::fs::write(&p, allow.replace("192.0.2.20", "pve1")).unwrap();
         assert!(Config::load(&p).is_err());
+        // The role is not written for a PVE host, and a PVE host needs its two paths.
+        assert!(!text.contains("role"));
+        for gone in ["token_hash", "store"] {
+            let cut: String = text
+                .lines()
+                .filter(|l| !l.starts_with(gone))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&p, cut).unwrap();
+            let e = Config::load(&p).unwrap_err().to_string();
+            assert!(e.contains(gone), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_example_config_loads_and_spells_out_every_default() {
+        let text = include_str!("../../../deploy/agent/agent.appliance.example.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("agent.toml");
+        std::fs::write(&p, text).unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!(c.role, Role::Appliance);
+        assert_eq!(c.allow.len(), 2);
+        // The example is the file `init` writes on a board, key for key.
+        let mut d = Config::appliance_defaults(Path::new("/state/concord/agent"));
+        d.allow = c.allow.clone();
+        assert_eq!(c, d);
+        // Every key of the table is shown, so a new one cannot be added without its line here.
+        let shown: toml::Table = toml::from_str(text).unwrap();
+        let written: toml::Table = toml::from_str(&d.to_toml().unwrap()).unwrap();
+        let keys = |t: &toml::Table| {
+            t["appliance"]
+                .as_table()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&shown), keys(&written));
+    }
+
+    #[test]
+    fn the_role_decides_which_keys_a_config_may_and_must_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.toml");
+        let c = Config::appliance_defaults(Path::new("/state/concord/agent"));
+        let text = c.to_toml().unwrap();
+        std::fs::write(&p, &text).unwrap();
+        let back = Config::load(&p).unwrap();
+        assert_eq!(back.role, Role::Appliance);
+        assert_eq!(back.appliance, c.appliance);
+        assert_eq!((&back.token_hash, &back.store), (&None, &None));
+        for k in PVE_ONLY_KEYS {
+            assert!(!text.contains(k), "{k} is written:\n{text}");
+        }
+
+        // An appliance without its table, a PVE host with one, and a missing role.
+        let no_table: String = text.split("[appliance]").next().unwrap().to_string();
+        std::fs::write(&p, &no_table).unwrap();
+        assert!(Config::load(&p)
+            .unwrap_err()
+            .to_string()
+            .contains("[appliance]"));
+        let pve = Config::defaults(Path::new("/etc/concord-agent"))
+            .to_toml()
+            .unwrap();
+        let table = text.split("[appliance]").nth(1).unwrap();
+        std::fs::write(&p, format!("{pve}\n[appliance]{table}")).unwrap();
+        assert!(Config::load(&p).unwrap_err().to_string().contains("role"));
+        std::fs::write(
+            &p,
+            text.replace("role = \"appliance\"", "role = \"router\""),
+        )
+        .unwrap();
+        assert!(Config::load(&p).is_err());
+
+        // A PVE-only key, an unknown key, a relative path, one file for both tokens, a unit
+        // name that would be read as an option.
+        for bad in [
+            format!("store = \"/var/lib/x\"\n{text}"),
+            format!("required_modules = []\n{text}"),
+            format!("{text}\nextra = 1\n"),
+            text.replace("/usr/sbin/zpool", "zpool"),
+            text.replace("tokens/action.sha256", "tokens/inventory.sha256"),
+            text.replace("concord-boot-confirm.service", "--all"),
+            text.replace("concord-boot-confirm.service", "x y.service"),
+        ] {
+            assert_ne!(bad, text);
+            std::fs::write(&p, &bad).unwrap();
+            assert!(Config::load(&p).is_err(), "{bad}");
+        }
     }
 }

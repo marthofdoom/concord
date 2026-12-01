@@ -13,6 +13,30 @@ otherwise, and nothing to do when upgrading from 0.3.0 beyond `deploy.sh
 - Appliance API contract (`docs/APPLIANCE-API.md`) and `concord_core::appliance`: serde types for the
   appliance node card and importable pools, a strict `concord-bootctl` output parser, and the typed alerts
   derived from a card. Types and docs only; no server or agent behaviour changes.
+- `concord-agent` gains an appliance role, read side (`role = "appliance"` in `agent.toml`; a PVE
+  host's `agent.toml` needs no change and is written as before). It serves the PVE-shaped reads of
+  `docs/APPLIANCE-API.md` (version, nodes, node status, the LXC list, status and config, storage,
+  network, host report), the node card `GET /v1/appliance` and `GET /v1/appliance/script-check`, behind
+  two tokens: the inventory token reads, and only the action token may write. No action route exists
+  yet, so every write answers `501 not_supported` (`403 forbidden` to the inventory token);
+  `GET /v1/appliance/pools/importable` answers `501` too, until the pool scan is verified on a board.
+  An appliance's `allow` list admits only the listed addresses and the board itself; an empty one
+  admits no other caller.
+- `concord-agent init --role appliance --inventory-hash HEX --action-hash HEX [--allow ADDR]...` enrols
+  a board: it makes the certificate and the ZFS hostid and stores the two token hashes the controller
+  made. No token is made or shown on the board. `--rotate inventory|action --hash HEX` replaces one.
+- The appliance health gate: the daemon writes `/run/concord/healthy` only after the state
+  filesystem, its configuration and token hashes, a loopback TLS request to its own API, cgroups, the
+  LXC tools and the `zfs` and `tun` modules all check out, and never removes it afterwards.
+- `deploy/agent/agent.appliance.example.toml` and `deploy/agent/board.example.toml`: every setting of
+  the appliance role, and the board profile a slot image ships.
+
+### Changed
+
+- The agent's `GET /v1/health` also says which role it runs (`"role": "pve"` or `"appliance"`); the
+  existing fields are unchanged. A PVE host's agent answers `501` with the reason for `/v1/appliance`
+  paths instead of `404`.
+- A token hash file that stays unreadable is logged once, not at every request.
 
 ### Fixed
 
