@@ -529,6 +529,38 @@ configuration binds. A bind mounted `ro=1` needs no copy and no class.
 Volumes attached to the guest are covered by the backup, not by the swap; one
 that the backup leaves out counts as not protected.
 
+**Where an update runs (CON-9).** The same engine runs in two places: in
+`concordctl --target`, against one host with local files, and in the server,
+behind its API, which the web UI and `concordctl --host` use. In the server,
+each host's `[hosts.updates]` names the update token, pool, scratch range,
+storages and agent; the token is used for updates only, and the inventory keeps
+its read-only one. What Concord must remember lives in a SQLite state store in
+the state directory (CON-14, the part updates need): image records, bind
+classes (keyed by the bind's host path, so a bind is asked about once and a
+changed source is asked about again), the last registry check, every guest's
+history, and jobs with their progress. Schema changes are numbered migrations,
+each applied in one transaction with the version it reaches; a store newer
+than the binary is refused. The journals stay files in a journal directory
+beside it, because the crash safety above is built on them: each is fsynced
+before the step it records, under a per-guest lock, and a database transaction
+would add nothing to that. Every long step is a background job: one per guest,
+a bounded number at once, outliving the request that started it. A job the
+server was running when it stopped is marked failed when it starts again, and a
+journal it finds makes the guest `needs-recover`, which only an operator's
+`recover` acts on. Adopting is an explicit request (a tag records what it
+resolves to then), and the guest must be in the update pool, read from PVE.
+
+Jobs, journals and the per-guest lock all belong to one instance's state
+directory, so two instances (or an instance and `concordctl --target`) do not
+see each other's runs. Until one instance is active and the rest dormant (CON-16 to CON-18),
+a host's `[hosts.updates]` belongs in exactly one Concord instance, and its
+guests are updated only through it, not also through `concordctl --target`
+while the server has the host. As a partial guard, an update is refused
+(`busy_elsewhere`) when PVE shows the guest locked or a scratch container
+carrying this guest's marker; neither trace exists during the swap, the
+restart or an update awaiting commit elsewhere, so the rule is what keeps
+those apart.
+
 ## Design review
 
 Findings about the original design intent, in order of how much they change the

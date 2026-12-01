@@ -20,6 +20,11 @@ pub struct Cli {
         global = true
     )]
     pub config: PathBuf,
+    /// Tests only: a harness config (see docs/TESTBED.md). Updates on the host
+    /// it names go through its confined client, and no other host may have
+    /// updates configured.
+    #[arg(long, env = "CONCORD_UPDATE_HARNESS", hide = true)]
+    pub update_harness: Option<PathBuf>,
     /// Without one, serve.
     #[command(subcommand)]
     pub command: Option<Command>,

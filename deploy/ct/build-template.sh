@@ -12,8 +12,9 @@
 # Usage: build-template.sh [--out DIR] [--bin-dir DIR]
 #   --bin-dir  directory holding static musl `concord` and `concordctl`
 #              (default: build them with cargo for x86_64-unknown-linux-musl)
-# Env: CC_x86_64_unknown_linux_musl overrides the C compiler used for ring
-#      (default musl-gcc if present, else gcc, which works for ring's C and asm).
+# Env: CC_x86_64_unknown_linux_musl overrides the C compiler used for ring and
+#      SQLite (default musl-gcc if present, else gcc, which works for ring's C
+#      and asm, and for SQLite with SQLITE_DISABLE_LFS, which this sets).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -116,6 +117,10 @@ if [[ -z $bindir ]]; then
 		if command -v musl-gcc >/dev/null; then CC_x86_64_unknown_linux_musl=musl-gcc; else CC_x86_64_unknown_linux_musl=gcc; fi
 		export CC_x86_64_unknown_linux_musl
 	fi
+	# SQLite asks for the *64 file calls (open64, pread64) by name; glibc's
+	# headers under plain gcc then name symbols musl does not have. off_t is
+	# 64-bit on every target here, so nothing is lost without them.
+	export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:-} -DSQLITE_DISABLE_LFS"
 	(cd "$root" && cargo build --release --locked --target x86_64-unknown-linux-musl -p concord-server -p concordctl)
 	bindir=$root/target/x86_64-unknown-linux-musl/release
 fi

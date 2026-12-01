@@ -32,8 +32,10 @@ On any Linux machine with `rustup`, `fakeroot`, `xz` and `curl` (no root):
     rustup target add x86_64-unknown-linux-musl
     deploy/ct/build-template.sh        # -> target/ct/concord-<version>-amd64.tar.xz
 
-The C compiler for `ring` is `musl-gcc` when installed (`musl-tools`, as in
-CI), otherwise plain `gcc`, which works for ring's C and assembly. Override
+The C compiler for `ring` and SQLite is `musl-gcc` when installed
+(`musl-tools`, as in CI), otherwise plain `gcc`, which works for ring's C and
+assembly, and for SQLite with `SQLITE_DISABLE_LFS`, which the script sets in
+`LIBSQLITE3_FLAGS`. Override
 with `CC_x86_64_unknown_linux_musl`. CI builds the same template and uploads it
 as the `concord-ct-template` artifact.
 
@@ -228,9 +230,14 @@ snapshot afterwards with `pct delsnapshot`.
 
 ## Updating an OCI container
 
-Concord's server holds only read-only tokens. An image update runs from
-`concordctl` straight against one PVE host, with a token made for that and
-nothing else.
+An image update runs with a token made for that and nothing else, the update
+token below. It runs either **through the Concord server** (its API, the web
+UI, and `concordctl oci ... --host`), which keeps the image records, bind
+classes, journals and history in its state directory, or from `concordctl`
+straight against one PVE host (`--target`), with those in local files. The
+steps underneath are the same. See [Through the Concord
+server](#through-the-concord-server) for the server's side; the setup below
+makes the token either way.
 
 ### Enable updates on a host
 
@@ -326,6 +333,135 @@ of reaching for `--force`, which also skips the agent's snapshot guard. Plain
 a host that has only this enrolment; on a host that a Concord container
 watches as well, it asks which to undo (`--install ID` for the container's
 token).
+
+### Through the Concord server
+
+The setup below is by hand, and is a stopgap: one-step enrolment
+(`deploy.sh --enroll`) does not write the server's side yet. Making it do so
+is the next step, so that nobody copies tokens or reinstalls the agent by hand.
+
+**One Concord instance per host's updates.** Until one Concord instance is
+active and the others dormant (leases, state sync and roles: CON-16 to CON-18,
+not built yet), every instance accepts updates, and each knows only its own
+jobs and journals. Put a host's `[hosts.updates]` in exactly one Concord instance's configuration (leave it
+out of the copy a second container gets), and update that host's guests only
+through that instance, never also with `concordctl --target` while the server
+has the host. Before it starts an update the server refuses with 409
+`busy_elsewhere` when PVE shows another run on the guest: the guest is locked
+(a backup or volume move in progress), or a container in the scratch range
+carries the marker of a scratch container made for this guest. That covers
+the backup and the scratch container, not the swap, the restart or an update
+awaiting commit elsewhere, so it narrows the overlap and does not replace the
+rule.
+
+The server runs updates once a host's configuration has a `[hosts.updates]`
+table (right after that host's `[[hosts]]` entry) and the secrets file holds
+the update token's secret:
+
+    [[hosts]]
+    name = "pve1"
+    api_url = "https://192.0.2.11:8006"
+    fingerprint = "..."
+    token_id = "user1@pve!token-1"      # the read-only inventory token
+
+    [hosts.updates]
+    token_id = "user2@pve!token-2"      # the update token deploy.sh made
+    pool = "concord-update"
+    scratch_vmid_first = 99990
+    scratch_vmid_last = 99999
+    template_storage = "local"
+    backup_storage = "backups"          # one of the update token's storages
+    platform = "linux/amd64"            # the node's own
+    # The host agent, for guests with configuration binds; both or neither.
+    agent_url = "https://192.0.2.11:8017"
+    agent_fingerprint = "..."
+
+and in the secrets file (mode 0600):
+
+    pve1 = "..."            # the inventory token
+    "pve1/update" = "..."   # the update token's secret
+    "pve1/agent" = "..."    # the host agent's token, if agent_url is set
+
+`CONCORD_UPDATE_TOKEN_<NAME>` and `CONCORD_AGENT_TOKEN_<NAME>` override the
+last two, as `CONCORD_TOKEN_<NAME>` does the first. These are the values of the
+target config `deploy.sh --enroll` writes for `concordctl`
+(`~/.config/concord/NODE.toml` and its two secret files): copy them over. That
+config reaches the API and the agent on the host's loopback; the server, in its
+own container, needs the host's address for both, and an agent listening on
+the address of the bridge the container reaches the host through
+(`concord-agent-install.sh --listen BRIDGE_ADDR:8017`, the host's address on
+that bridge). Do not let it listen on every interface: the agent runs as root
+and reads and writes host paths, and only the container needs to reach it. A host without `[hosts.updates]`, or whose
+secrets are missing, shows `updates_enabled: false` and the reason, and the
+rest of Concord runs as before. `oci_check_interval_secs` (top level, default
+21600, 300 to 604800) is how often every adopted guest's reference is resolved
+again.
+
+The server keeps its state in `state_dir`: `concord.db` (SQLite, 0600: image
+records, bind classes, the last registry check, every guest's update history,
+and jobs with their progress) and `oci-journal/` (0700: the update journals,
+parked and protected lists, exactly as `concordctl` keeps them). Back up both
+together. Each long step runs as a background job: at most one per guest, two
+at once (others wait), and it runs to its end whether or not the client that
+started it is still there. If the server stops while a job runs, the job is
+marked failed when it starts again, and a guest with a journal shows
+`needs-recover`. The server never starts a recovery by itself: run `recover`.
+
+The API (every write needs an admin; each is in the audit log):
+
+- `GET /api/v1/oci`: the hosts, and every container that looks like an OCI
+  one (an entrypoint or `lxc.init` lines, or a config PVE withholds because it
+  sets an environment) or is adopted: its record, the last check, its state
+  (`unmanaged`, `idle`, `job-running`, `awaiting-commit`, `needs-recover`), its
+  bind mounts with their classes, its last update step and its parked volumes.
+  `GET /api/v1/oci/HOST/VMID` adds the history.
+- `POST .../adopt` `{"reference", "digest"}`: without a digest it records what
+  the tag resolves to now; the request is the confirmation. The guest must be
+  in the update pool.
+- `POST .../binds` `{"mp0": "config", "mp1": "bulk"}`: asked once and
+  remembered per host path. A read-only bind needs no class.
+- `POST .../plan` `{"to", "reuse_backup_hours", "accept_image_defaults"}` (all
+  optional): the dry run, `{"ok", "refusals", "steps"}`.
+- `POST .../check`, `.../update` (same body as plan), `.../commit`,
+  `.../rollback`, `.../recover`, `.../discard-parked`: each starts a job and
+  answers 202 `{"job"}`; 409 while the guest has a job (`busy`), and for
+  `update` also while PVE shows a run this instance is not making
+  (`busy_elsewhere`).
+- `GET /api/v1/jobs/ID`, `GET /api/v1/jobs?active=1`.
+- `POST /api/v1/oci/import` with a `concordctl` record file as its body.
+
+With `concordctl`, name the host as the server's configuration does instead of
+giving `--target`:
+
+    concordctl --server https://192.0.2.20:8010 --fingerprint FP --token-file T \
+        oci adopt --host pve1 --vmid 120 docker.io/library/nginx:1.27 --yes
+    concordctl ... oci update --host pve1 --vmid 120 --config-bind /srv/app/conf --dry-run
+    concordctl ... oci update --host pve1 --vmid 120     # follows the job
+    concordctl ... oci commit --host pve1 --vmid 120     # or rollback, recover
+    concordctl ... oci status
+    concordctl ... oci job ID
+
+`--config-bind` and `--bulk-bind` set the classes on the server before the
+update (not with `--dry-run`, which uses the classes the server has).
+`--detach` prints the job's id instead of following it.
+
+**Moving from `concordctl --target` to the server.** Finish, commit or recover
+any update in flight with `concordctl` first: its journal stays in your local
+journal directory, which the server does not read. Then bring the records over
+once:
+
+    concordctl --server ... --token-file T oci import --record ~/.config/concord/images.json
+
+A guest the server already has a record for keeps it (the output says
+`kept`), and a record whose node no configured host reports is skipped.
+Classify the binds again on the server (`POST .../binds`, or `--config-bind`
+on the first update). The lists of parked volumes and protected backups
+(`parked-NODE-VMID.json`, `protected-NODE-VMID.json`) live in the journal
+directory: copy them into the server's `oci-journal/` (0600, owned by the
+server's user), so that `discard-parked` can free what a local rollback parked
+and the next update unprotects the backup the last local one took. Afterwards use
+one path per guest: the server and a local `concordctl` do not see each
+other's journals.
 
 ### By hand (reference)
 

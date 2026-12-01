@@ -43,7 +43,10 @@ pub use secret::Secret;
 pub use fixtures::{Exchange, FixtureSet, RecordingFetch, ReplayFetch, PLACEHOLDER_TOKEN};
 pub use http::{HttpFetch, HttpResponse, ReqwestFetch};
 pub use pull::{pull_template, pull_template_named, PullError, PullOptions, PulledTemplate};
-pub use record::{update_available, DeployedImage, RecordError, RecordStore, UpdateStatus};
+pub use record::{
+    update_available, DeployedImage, FileRecords, ImageRecords, RecordError, RecordStore,
+    UpdateStatus,
+};
 pub use reference::{Digest, ImageRef, Platform, ReferenceError, DEFAULT_REGISTRY};
 pub use registry::{
     ImageConfig, ImageResolver, OciError, RegistryClient, Resolved, MAX_CONFIG, MAX_MANIFEST,

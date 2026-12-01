@@ -1,0 +1,889 @@
+//! Concord's persistent state, in one SQLite file in the server's state
+//! directory: the image each adopted guest runs, how its bind mounts were
+//! classified, what the registry last said, the history of every update, and
+//! background jobs with their progress.
+//!
+//! Update journals are not here. The update's crash safety is built on its
+//! journal files (fsynced before every change, under a per-guest lock), and
+//! they stay files in a journal directory beside this database.
+//!
+//! One connection behind a mutex: the server's writes are few and small, and
+//! one writer at a time is what SQLite does anyway. Every write that touches
+//! more than one row is one transaction.
+
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use concord_oci::{DeployedImage, Digest, ImageRecords, RecordError};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+/// Each entry moves the schema one version on, in order, and is never
+/// changed once released: a database records how far it got.
+const MIGRATIONS: &[&str] = &[
+    // 1: image records, bind classes, registry checks, history, jobs.
+    "CREATE TABLE images (
+        host TEXT NOT NULL,
+        vmid INTEGER NOT NULL,
+        reference TEXT NOT NULL,
+        index_digest TEXT,
+        platform_digest TEXT NOT NULL,
+        config_digest TEXT NOT NULL,
+        template_volid TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL,
+        PRIMARY KEY (host, vmid)
+    );
+    CREATE TABLE bind_classes (
+        host TEXT NOT NULL,
+        vmid INTEGER NOT NULL,
+        mp TEXT NOT NULL,
+        source TEXT NOT NULL,
+        class TEXT NOT NULL CHECK (class IN ('config', 'bulk')),
+        set_at INTEGER NOT NULL,
+        set_by TEXT NOT NULL,
+        PRIMARY KEY (host, vmid, mp)
+    );
+    CREATE TABLE latest (
+        host TEXT NOT NULL,
+        vmid INTEGER NOT NULL,
+        reference TEXT NOT NULL,
+        platform_digest TEXT,
+        checked_at INTEGER NOT NULL,
+        error TEXT,
+        PRIMARY KEY (host, vmid)
+    );
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        host TEXT NOT NULL,
+        vmid INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        result TEXT NOT NULL CHECK (result IN ('ok', 'failed')),
+        detail TEXT NOT NULL,
+        backup TEXT,
+        parked TEXT,
+        error TEXT,
+        job TEXT,
+        user TEXT
+    );
+    CREATE INDEX events_guest ON events (host, vmid, id);
+    CREATE TABLE jobs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        host TEXT NOT NULL,
+        vmid INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('running', 'done', 'failed')),
+        user TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        result TEXT,
+        error TEXT
+    );
+    CREATE INDEX jobs_state ON jobs (state);
+    CREATE TABLE job_progress (
+        job TEXT NOT NULL REFERENCES jobs (id),
+        seq INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        msg TEXT NOT NULL,
+        PRIMARY KEY (job, seq)
+    );",
+];
+
+/// A job's progress stops being recorded past this many lines; the last one
+/// says so.
+pub const MAX_PROGRESS: usize = 2000;
+/// Longer messages are cut: they come from PVE, registries and the agent.
+const MAX_TEXT: usize = 4000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("state store {path}: {reason}")]
+    Open { path: PathBuf, reason: String },
+    #[error("state store {path}: schema version {found} is newer than this Concord knows ({known}); upgrade Concord")]
+    TooNew {
+        path: PathBuf,
+        found: u32,
+        known: u32,
+    },
+    #[error("state store: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("state store: {0}")]
+    Invalid(String),
+}
+
+/// What an operator said a bind holds. Read-only binds need no class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BindClass {
+    Config,
+    Bulk,
+}
+
+impl BindClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BindClass::Config => "config",
+            BindClass::Bulk => "bulk",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "config" => Some(BindClass::Config),
+            "bulk" => Some(BindClass::Bulk),
+            _ => None,
+        }
+    }
+}
+
+/// A class as it was given: for the bind at `mp` while it had `source`. A
+/// bind whose source has changed since is not classified any more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindRecord {
+    pub mp: String,
+    pub source: String,
+    pub class: BindClass,
+    pub set_at: u64,
+    pub set_by: String,
+}
+
+/// What the registry said when the guest's reference was last resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Latest {
+    pub reference: String,
+    pub platform_digest: Option<String>,
+    pub checked_at: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Event {
+    pub host: String,
+    pub vmid: u32,
+    pub at: u64,
+    pub kind: String,
+    /// `ok` or `failed`.
+    pub result: String,
+    pub detail: String,
+    pub backup: Option<String>,
+    pub parked: Option<String>,
+    pub error: Option<String>,
+    pub job: Option<String>,
+    pub user: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobState {
+    Running,
+    Done,
+    Failed,
+}
+
+impl JobState {
+    fn as_str(self) -> &'static str {
+        match self {
+            JobState::Running => "running",
+            JobState::Done => "done",
+            JobState::Failed => "failed",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "running" => JobState::Running,
+            "done" => JobState::Done,
+            _ => JobState::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Progress {
+    pub at: u64,
+    pub msg: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub id: String,
+    pub kind: String,
+    pub host: String,
+    pub vmid: u32,
+    pub state: JobState,
+    pub user: String,
+    pub started_at: u64,
+    pub ended_at: Option<u64>,
+    pub progress: Vec<Progress>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+}
+
+/// What importing one record did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Imported {
+    Added,
+    /// The store already holds exactly this record.
+    Same,
+    /// The store holds another record for the guest; it is kept.
+    Kept(DeployedImage),
+}
+
+pub struct Store {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").field("path", &self.path).finish()
+    }
+}
+
+fn cut(s: &str) -> String {
+    if s.len() <= MAX_TEXT {
+        return s.to_string();
+    }
+    let mut end = MAX_TEXT;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+fn digest(s: &str) -> Result<Digest, rusqlite::Error> {
+    s.parse().map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            "not a digest".into(),
+        )
+    })
+}
+
+fn vmid_of(v: i64) -> u32 {
+    u32::try_from(v).unwrap_or(0)
+}
+
+fn secs(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn int(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn limit(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+const JOB_COLUMNS: &str = "id, kind, host, vmid, state, user, started_at, ended_at, result, error";
+const EVENT_COLUMNS: &str =
+    "host, vmid, at, kind, result, detail, backup, parked, error, job, user";
+const IMAGE_COLUMNS: &str =
+    "reference, index_digest, platform_digest, config_digest, template_volid, recorded_at";
+
+impl Store {
+    /// Opens (creating, mode 0600) and migrates the database at `path`. A
+    /// database from a newer Concord is refused rather than written to.
+    pub fn open(path: &Path) -> Result<Store, StoreError> {
+        let open_err = |reason: String| StoreError::Open {
+            path: path.to_path_buf(),
+            reason,
+        };
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Created here so it is never, even briefly, readable by others:
+            // the history names guests, images and backups.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| open_err(e.to_string()))?;
+        }
+        let conn = Connection::open(path).map_err(|e| open_err(e.to_string()))?;
+        Self::init(path, conn)
+    }
+
+    /// For tests.
+    pub fn in_memory() -> Result<Store, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(Path::new(":memory:"), conn)
+    }
+
+    fn init(path: &Path, mut conn: Connection) -> Result<Store, StoreError> {
+        // FULL: a write the API answered for survives a power cut.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;",
+        )?;
+        migrate(path, &mut conn, MIGRATIONS)?;
+        Ok(Store {
+            path: path.to_path_buf(),
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn schema_version(&self) -> Result<u32, StoreError> {
+        version(&self.conn())
+    }
+
+    // Image records.
+
+    pub fn image(&self, host: &str, vmid: u32) -> Result<Option<DeployedImage>, StoreError> {
+        Ok(get_image(&self.conn(), host, vmid)?)
+    }
+
+    pub fn put_image(&self, host: &str, vmid: u32, i: &DeployedImage) -> Result<(), StoreError> {
+        put_image(&self.conn(), host, vmid, i)?;
+        Ok(())
+    }
+
+    /// Records a guest's image with its event, together.
+    pub fn adopt(
+        &self,
+        host: &str,
+        vmid: u32,
+        i: &DeployedImage,
+        event: &Event,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        put_image(&tx, host, vmid, i)?;
+        add_event(&tx, event)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every record, as (host, vmid, image).
+    pub fn images(&self) -> Result<Vec<(String, u32, DeployedImage)>, StoreError> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT host, vmid, {IMAGE_COLUMNS} FROM images ORDER BY host, vmid"
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, vmid_of(r.get(1)?), image_at(r, 2)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Adds a record unless the guest has one; never replaces one.
+    pub fn import_image(
+        &self,
+        host: &str,
+        vmid: u32,
+        i: &DeployedImage,
+        event: &Event,
+    ) -> Result<Imported, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let out = match get_image(&tx, host, vmid)? {
+            Some(h) if h == *i => Imported::Same,
+            Some(h) => Imported::Kept(h),
+            None => {
+                put_image(&tx, host, vmid, i)?;
+                add_event(&tx, event)?;
+                Imported::Added
+            }
+        };
+        tx.commit()?;
+        Ok(out)
+    }
+
+    // Bind classes.
+
+    pub fn bind_classes(&self, host: &str, vmid: u32) -> Result<Vec<BindRecord>, StoreError> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT mp, source, class, set_at, set_by FROM bind_classes
+             WHERE host = ?1 AND vmid = ?2 ORDER BY mp",
+        )?;
+        let rows = st.query_map(params![host, vmid], |r| {
+            let class: String = r.get(2)?;
+            Ok(BindRecord {
+                mp: r.get(0)?,
+                source: r.get(1)?,
+                class: BindClass::parse(&class).unwrap_or(BindClass::Bulk),
+                set_at: secs(r.get(3)?),
+                set_by: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Sets (or replaces) the classes given, as (mp, source, class), all or
+    /// none, with their event.
+    pub fn set_bind_classes(
+        &self,
+        host: &str,
+        vmid: u32,
+        classes: &[(String, String, BindClass)],
+        event: &Event,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for (mp, source, class) in classes {
+            // A source names one bind. Left under its old mp as well, it could
+            // hold two classes, and the update refuses a bind given two.
+            tx.execute(
+                "DELETE FROM bind_classes WHERE host = ?1 AND vmid = ?2 AND source = ?3 AND mp <> ?4",
+                params![host, vmid, source, mp],
+            )?;
+            tx.execute(
+                "INSERT INTO bind_classes (host, vmid, mp, source, class, set_at, set_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (host, vmid, mp) DO UPDATE SET
+                   source = excluded.source, class = excluded.class,
+                   set_at = excluded.set_at, set_by = excluded.set_by",
+                params![
+                    host,
+                    vmid,
+                    mp,
+                    source,
+                    class.as_str(),
+                    int(event.at),
+                    event.user.as_deref().unwrap_or("")
+                ],
+            )?;
+        }
+        add_event(&tx, event)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Registry checks.
+
+    pub fn latest(&self, host: &str, vmid: u32) -> Result<Option<Latest>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT reference, platform_digest, checked_at, error FROM latest
+                 WHERE host = ?1 AND vmid = ?2",
+                params![host, vmid],
+                |r| {
+                    Ok(Latest {
+                        reference: r.get(0)?,
+                        platform_digest: r.get(1)?,
+                        checked_at: secs(r.get(2)?),
+                        error: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_latest(&self, host: &str, vmid: u32, l: &Latest) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO latest (host, vmid, reference, platform_digest, checked_at, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (host, vmid) DO UPDATE SET reference = excluded.reference,
+               platform_digest = excluded.platform_digest, checked_at = excluded.checked_at,
+               error = excluded.error",
+            params![
+                host,
+                vmid,
+                l.reference,
+                l.platform_digest,
+                int(l.checked_at),
+                l.error.as_deref().map(cut)
+            ],
+        )?;
+        Ok(())
+    }
+
+    // History.
+
+    pub fn add_event(&self, e: &Event) -> Result<(), StoreError> {
+        add_event(&self.conn(), e)?;
+        Ok(())
+    }
+
+    /// The guest's history, newest first, at most `max`.
+    pub fn events(&self, host: &str, vmid: u32, max: usize) -> Result<Vec<Event>, StoreError> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {EVENT_COLUMNS} FROM events WHERE host = ?1 AND vmid = ?2
+             ORDER BY id DESC LIMIT ?3"
+        ))?;
+        let rows = st.query_map(params![host, vmid, limit(max)], event_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The newest event of one of `kinds`.
+    pub fn last_event(
+        &self,
+        host: &str,
+        vmid: u32,
+        kinds: &[&str],
+    ) -> Result<Option<Event>, StoreError> {
+        let conn = self.conn();
+        let marks = vec!["?"; kinds.len()].join(", ");
+        let sql = format!(
+            "SELECT {EVENT_COLUMNS} FROM events WHERE host = ? AND vmid = ? AND kind IN ({marks})
+             ORDER BY id DESC LIMIT 1"
+        );
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&host, &vmid];
+        for k in kinds {
+            args.push(k);
+        }
+        Ok(conn
+            .query_row(&sql, args.as_slice(), event_row)
+            .optional()?)
+    }
+
+    // Jobs.
+
+    pub fn create_job(&self, j: &Job) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO jobs (id, kind, host, vmid, state, user, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                j.id,
+                j.kind,
+                j.host,
+                j.vmid,
+                j.state.as_str(),
+                j.user,
+                int(j.started_at)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Appends a progress line, unless the job already has [`MAX_PROGRESS`].
+    pub fn add_progress(&self, job: &str, at: u64, msg: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM job_progress WHERE job = ?1",
+            params![job],
+            |r| r.get(0),
+        )?;
+        let n = usize::try_from(n).unwrap_or(usize::MAX);
+        if n < MAX_PROGRESS {
+            let msg = if n + 1 == MAX_PROGRESS {
+                "(further progress is not recorded)".to_string()
+            } else {
+                cut(msg)
+            };
+            tx.execute(
+                "INSERT INTO job_progress (job, seq, at, msg) VALUES (?1, ?2, ?3, ?4)",
+                params![job, limit(n), int(at), msg],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ends a job and records what it did in the guest's history, together.
+    pub fn finish_job(
+        &self,
+        id: &str,
+        state: JobState,
+        at: u64,
+        result: Option<&str>,
+        error: Option<&str>,
+        event: Option<&Event>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE jobs SET state = ?2, ended_at = ?3, result = ?4, error = ?5 WHERE id = ?1",
+            params![id, state.as_str(), int(at), result.map(cut), error.map(cut)],
+        )?;
+        if let Some(e) = event {
+            add_event(&tx, e)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn job(&self, id: &str) -> Result<Option<Job>, StoreError> {
+        let conn = self.conn();
+        let Some(mut job) = conn
+            .query_row(
+                &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"),
+                params![id],
+                job_row,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        job.progress = progress(&conn, id)?;
+        Ok(Some(job))
+    }
+
+    /// Running jobs, or the most recent `max` of all, newest first.
+    pub fn jobs(&self, active_only: bool, max: usize) -> Result<Vec<Job>, StoreError> {
+        let conn = self.conn();
+        let filter = if active_only {
+            "WHERE state = 'running'"
+        } else {
+            ""
+        };
+        let mut st = conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs {filter} ORDER BY started_at DESC, rowid DESC LIMIT ?1"
+        ))?;
+        let jobs: Vec<Job> = st
+            .query_map(params![limit(max)], job_row)?
+            .collect::<Result<_, _>>()?;
+        jobs.into_iter()
+            .map(|mut j| {
+                j.progress = progress(&conn, &j.id)?;
+                Ok(j)
+            })
+            .collect()
+    }
+
+    /// Jobs a previous run of the server left running: it stopped while they
+    /// ran. Each is marked failed, with an event in its guest's history.
+    pub fn fail_interrupted(&self, at: u64) -> Result<Vec<Job>, StoreError> {
+        const WHY: &str = "the server stopped while this job ran";
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let stale: Vec<Job> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'running'"
+            ))?;
+            let rows = st.query_map([], job_row)?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for j in &stale {
+            tx.execute(
+                "UPDATE jobs SET state = 'failed', ended_at = ?2, error = ?3 WHERE id = ?1",
+                params![j.id, int(at), WHY],
+            )?;
+            add_event(
+                &tx,
+                &Event {
+                    host: j.host.clone(),
+                    vmid: j.vmid,
+                    at,
+                    kind: j.kind.clone(),
+                    result: "failed".into(),
+                    detail: WHY.into(),
+                    backup: None,
+                    parked: None,
+                    error: Some(WHY.into()),
+                    job: Some(j.id.clone()),
+                    user: Some(j.user.clone()),
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(stale)
+    }
+}
+
+fn version(conn: &Connection) -> Result<u32, StoreError> {
+    let has: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has == 0 {
+        return Ok(0);
+    }
+    let v: i64 = conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0))?;
+    u32::try_from(v).map_err(|_| StoreError::Invalid("schema version out of range".into()))
+}
+
+/// Applies the migrations past the database's version, each in one
+/// transaction with the version it reaches.
+fn migrate(path: &Path, conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    let known = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
+    let found = version(conn)?;
+    if found > known {
+        return Err(StoreError::TooNew {
+            path: path.to_path_buf(),
+            found,
+            known,
+        });
+    }
+    for (i, sql) in migrations.iter().enumerate().skip(found as usize) {
+        let tx = conn.transaction()?;
+        if i == 0 {
+            tx.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER NOT NULL);
+                 INSERT INTO schema_version (version) VALUES (0);",
+            )?;
+        }
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "UPDATE schema_version SET version = ?1",
+            params![limit(i + 1)],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn image_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<DeployedImage> {
+    Ok(DeployedImage {
+        reference: r.get(at)?,
+        index_digest: r
+            .get::<_, Option<String>>(at + 1)?
+            .map(|d| digest(&d))
+            .transpose()?,
+        platform_digest: digest(&r.get::<_, String>(at + 2)?)?,
+        config_digest: digest(&r.get::<_, String>(at + 3)?)?,
+        template_volid: r.get(at + 4)?,
+        recorded_at: secs(r.get(at + 5)?),
+    })
+}
+
+fn get_image(conn: &Connection, host: &str, vmid: u32) -> rusqlite::Result<Option<DeployedImage>> {
+    conn.query_row(
+        &format!("SELECT {IMAGE_COLUMNS} FROM images WHERE host = ?1 AND vmid = ?2"),
+        params![host, vmid],
+        |r| image_at(r, 0),
+    )
+    .optional()
+}
+
+fn put_image(conn: &Connection, host: &str, vmid: u32, i: &DeployedImage) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO images (host, vmid, {IMAGE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (host, vmid) DO UPDATE SET reference = excluded.reference,
+               index_digest = excluded.index_digest, platform_digest = excluded.platform_digest,
+               config_digest = excluded.config_digest, template_volid = excluded.template_volid,
+               recorded_at = excluded.recorded_at"
+        ),
+        params![
+            host,
+            vmid,
+            i.reference,
+            i.index_digest.as_ref().map(ToString::to_string),
+            i.platform_digest.to_string(),
+            i.config_digest.to_string(),
+            i.template_volid,
+            int(i.recorded_at)
+        ],
+    )?;
+    Ok(())
+}
+
+fn add_event(conn: &Connection, e: &Event) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO events ({EVENT_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+        ),
+        params![
+            e.host,
+            e.vmid,
+            int(e.at),
+            e.kind,
+            e.result,
+            cut(&e.detail),
+            e.backup,
+            e.parked,
+            e.error.as_deref().map(cut),
+            e.job,
+            e.user
+        ],
+    )?;
+    Ok(())
+}
+
+fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        host: r.get(0)?,
+        vmid: vmid_of(r.get(1)?),
+        at: secs(r.get(2)?),
+        kind: r.get(3)?,
+        result: r.get(4)?,
+        detail: r.get(5)?,
+        backup: r.get(6)?,
+        parked: r.get(7)?,
+        error: r.get(8)?,
+        job: r.get(9)?,
+        user: r.get(10)?,
+    })
+}
+
+fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    Ok(Job {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        host: r.get(2)?,
+        vmid: vmid_of(r.get(3)?),
+        state: JobState::parse(&r.get::<_, String>(4)?),
+        user: r.get(5)?,
+        started_at: secs(r.get(6)?),
+        ended_at: r.get::<_, Option<i64>>(7)?.map(secs),
+        progress: Vec::new(),
+        result: r.get(8)?,
+        error: r.get(9)?,
+    })
+}
+
+fn progress(conn: &Connection, job: &str) -> rusqlite::Result<Vec<Progress>> {
+    let mut st = conn.prepare("SELECT at, msg FROM job_progress WHERE job = ?1 ORDER BY seq")?;
+    let rows = st.query_map(params![job], |r| {
+        Ok(Progress {
+            at: secs(r.get(0)?),
+            msg: r.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// One host's records as the update engine asks for them. The engine names
+/// the guest's PVE node; the store keys by Concord's host name, and a node
+/// other than the host's is refused rather than mapped.
+#[derive(Debug)]
+pub struct HostRecords {
+    pub store: Arc<Store>,
+    pub host: String,
+    pub node: String,
+}
+
+impl HostRecords {
+    fn check(&self, node: &str) -> Result<(), RecordError> {
+        if node == self.node {
+            Ok(())
+        } else {
+            Err(RecordError::Store(format!(
+                "a record for node {node} was asked of host {} (node {})",
+                self.host, self.node
+            )))
+        }
+    }
+}
+
+impl ImageRecords for HostRecords {
+    fn get(&self, node: &str, vmid: u32) -> Result<Option<DeployedImage>, RecordError> {
+        self.check(node)?;
+        self.store
+            .image(&self.host, vmid)
+            .map_err(|e| RecordError::Store(e.to_string()))
+    }
+
+    fn put(&self, node: &str, vmid: u32, image: &DeployedImage) -> Result<(), RecordError> {
+        self.check(node)?;
+        self.store
+            .put_image(&self.host, vmid, image)
+            .map_err(|e| RecordError::Store(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests;
