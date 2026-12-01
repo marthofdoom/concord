@@ -7,6 +7,7 @@ import {
   ociStateBadge, planKey, shortDigest, unclassifiedBinds, planOptions, wantsImageDefaults, importBody, importSummary,
   ACTION_TIMEOUT_MS, importConfirmText, importFits, importTooLarge, pollDelay,
 } from "/ui/logic.js";
+import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 
 const REFRESH_MS = 5000;
 const root = document.getElementById("app");
@@ -501,13 +502,21 @@ function guestsView(initial) {
     h("label", { class: "grow" }, h("span", { text: "Search" }), q),
     h("label", {}, h("span", { text: "Host" }), host), h("label", {}, h("span", { text: "Kind" }), kind), h("label", {}, h("span", { text: "Status" }), status),
     h("button", { type: "button", class: "quiet", text: "Clear", onclick: () => { Object.assign(f, { q: "", host: "", kind: "", status: "" }); q.value = ""; sync(); render(); } }));
-  return { title: "Guests", el: h("div", {}, h("h1", { text: "Guests" }), bar, count, tableBox), update: render };
+  // Placement rules whose guest is gone: shown here, since no guest page is left for them.
+  const orphans = createOrphanPanel({ h, replace, api, json, user: () => S.user, fmtAgo: (at) => fmtAgo(at, now()), confirm: (t) => window.confirm(t) });
+  return { title: "Guests", el: h("div", {}, h("h1", { text: "Guests" }), bar, count, tableBox, orphans.el), update() { render(); orphans.update(); } };
 }
 
 // ---- guest page ----
 function guestView(host, vmid) {
   const box = h("div");
   const key = host + "/" + vmid;
+  // Kept across refreshes, so a form being filled in is not rebuilt under the cursor.
+  const placement = createPlacementPanel({
+    h, replace, api, json, host, vmid,
+    user: () => S.user,
+    hosts: () => (S.estate ? S.estate.hosts.map((x) => x.name) : []),
+  });
   return { title: "Guest " + vmid, el: h("div", {}, h("p", { class: "crumb" }, link("#/guests", "Guests"), " / ", link("#/hosts/" + encodeURIComponent(host), host), " / " + vmid), box), update() {
     const d = S.guest && S.guest.key === key ? S.guest : null;
     const fromEstate = S.estate && (S.estate.hosts.find((x) => x.name === host) || { guests: [] }).guests.find((g) => String(g.vmid) === vmid);
@@ -516,6 +525,7 @@ function guestView(host, vmid) {
       replace(box, d && d.status === 404 ? h("p", { class: "empty", text: "No guest " + vmid + " on host “" + host + "”." }) : waitingView("the guest"));
       return;
     }
+    placement.update();
     const t = now();
     const hostObj = S.estate && S.estate.hosts.find((x) => x.name === host);
     const memPct = pct(g.mem, g.maxmem);
@@ -535,6 +545,7 @@ function guestView(host, vmid) {
           ["Memory used", g.mem !== null && g.mem !== undefined ? fmtBytes(g.mem) : "n/a"],
           ["Memory limit", g.maxmem !== null && g.maxmem !== undefined ? fmtBytes(g.maxmem) : "n/a"],
           ["Memory use", memPct === null ? "n/a" : [h("meter", { min: 0, max: 100, value: memPct, "aria-label": "Memory use" }), " " + memPct + "%"]]]))),
+      placement.el,
       h("section", { class: "card" }, h("h2", { text: "Configuration" }),
         g.config ? h("dl", { class: "kv cfg" }, cfg.flatMap((k) => [h("dt", { class: "mono", text: k }), h("dd", { class: "mono", text: cfgValue(g.config[k]) })]))
           : g.config_restricted ? h("p", { class: "muted", text: "Configuration hidden: Proxmox refuses it to read-only tokens when the container sets environment variables." })

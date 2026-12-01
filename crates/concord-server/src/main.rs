@@ -12,6 +12,7 @@ use concord_config::{Config, Secrets};
 use concord_inventory::{InventoryConfig, Poller};
 use concord_server::cli::{self, Cli};
 use concord_server::oci::{self, Oci, OciHost, Settings};
+use concord_server::placement;
 use concord_server::serve::{self, Limits};
 use concord_server::{guard_host, router_with, tls, AppState, Auth, AuthConfig};
 
@@ -88,10 +89,19 @@ async fn main() -> anyhow::Result<()> {
         config.state_dir.join("oci-journal"),
         Duration::from_secs(config.oci_check_interval_secs),
     );
+    let pins = placement::PlacementState {
+        store: store.clone(),
+        inventory: inventory.clone(),
+    };
+    let _pin_sync = placement::spawn_sync(store.clone(), inventory.clone());
     let oci = Oci::new(store, inventory.clone(), resolver, oci_hosts, settings)?;
     let _checks = oci.spawn_checks();
     let app = guard_host(
-        router_with(AppState { inventory }, auth, oci::routes(oci)),
+        router_with(
+            AppState { inventory },
+            auth,
+            oci::routes(oci).merge(placement::routes(pins)),
+        ),
         addr,
     );
 

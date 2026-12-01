@@ -21,6 +21,7 @@ use serde_json::Value;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
+mod pin;
 mod server;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8010";
@@ -94,6 +95,9 @@ pub enum Command {
     /// The host agent on a PVE node: what it sees and holds.
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// Where a guest may run: pins, anti-affinity, and what ties it to a host.
+    #[command(subcommand)]
+    Pin(pin::PinCommand),
 }
 
 #[derive(Subcommand, Debug)]
@@ -776,6 +780,10 @@ pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
     let (path, query): (String, Vec<(&str, &str)>) = match &cli.command {
         Command::Agent(cmd) => {
             let text = agent_cmd(cmd, cli.json).await?;
+            return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
+        }
+        Command::Pin(cmd) => {
+            let text = pin::pin(cli, cmd).await?;
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
         }
         Command::Oci(cmd) => {
@@ -1764,7 +1772,7 @@ struct GuestRow {
 fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
     Ok(match cmd {
         // Handled without the server.
-        Command::Layout { .. } | Command::Oci(_) | Command::Agent(_) => {
+        Command::Layout { .. } | Command::Oci(_) | Command::Agent(_) | Command::Pin(_) => {
             return Err(CtlError::Decode("no response".into()))
         }
         Command::Version => body

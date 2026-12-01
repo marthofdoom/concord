@@ -22,6 +22,7 @@ concord-core = { path = "../concord-core" }
 concord-harness = { path = "../concord-harness" }
 concord-inventory = { path = "../concord-inventory" }
 concord-oci = { path = "../concord-oci" }
+concord-placement = { path = "../concord-placement" }
 concord-pve = { path = "../concord-pve" }
 concord-store = { path = "../concord-store" }
 anyhow.workspace = true

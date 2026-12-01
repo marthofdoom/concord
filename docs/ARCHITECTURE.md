@@ -456,6 +456,155 @@ least transfer, and proposes it. Policy decides whether a proposal executes
 automatically or waits for a human. A host failing its capability probe is
 never a candidate.
 
+#### Pinning and guest profiles
+
+Where a guest may run is a small set of rules per guest, read by one
+evaluator (the `concord-placement` crate), so preflight, proposals, drains and
+recovery cannot disagree.
+
+Rules are of three kinds, each from the operator (`user`) or from a detector
+(`auto`): `prefer` (an ordered host list; soft, it ranks hosts and forbids
+none), `hard` (exactly one host) and `anti` (a group name; members are kept on
+different hosts). A user's `hard` rule may carry `recovery_override`. Rules
+are kept in the state store (`placement_rule`), keyed by the host the guest
+is on and its VMID. A `PUT` replaces the operator's rules for a guest as a
+set; the detectors' rules are never taken from a request.
+
+**Editing is optimistic.** `GET` returns `rules_version`; the `PUT` must quote
+it and is answered 409 if the rules changed since (a write, a move, or an
+orphaning each bump it, and it never goes back). `concordctl` re-reads and
+retries once; the console reloads and says the rules were changed by someone
+else. A rule that a `PUT` leaves unchanged (same kind, hosts, group, reason and
+override) keeps its `created_by` / `created_at`; only new and changed rules take
+the editor's stamp.
+
+**Rules follow the guest.** The (host, VMID) a rule is filed under is where
+the guest runs, so when a migration moves it the rules must move too:
+**the migration engine calls `Store::move_placement(from_host, vmid, to_host,
+to_vmid)` at the handover, in the same journal step that switches the guest
+over.** It re-keys the operator's rules in one transaction with an audit
+event (refusing a target that has rules of its own); the detectors' rules stay
+and are derived again from the target's own config. Anything that asks about
+the guest afterwards asks at its new key and still finds its pins, its
+anti-affinity group and the §7.1 guard: a guest pinned to A and forced to B
+reads `may_remove_copy(rules at B, A) == false`, so the stopped copy on A is
+kept. Anti-affinity members are (host, VMID) pairs, never a bare VMID: standalone
+hosts number their guests from the same start.
+
+**Orphans.** Who a guest is: its creation time where PVE shows one (QEMU's
+`meta: ctime=`, verified in `PVE::QemuServer::MetaInfo`; containers have none),
+else when Concord first saw it. Rules are filed with that identity. When a host
+that answered stops listing the guest, or another guest appears under the same
+key, its rules become *orphaned*: kept apart, applying to nothing, listed by
+`GET /api/v1/placement/orphans` (and `concordctl pin orphans`, and the Guests
+page of the console) and removed only when an admin discards them. A new guest
+that reuses a VMID never inherits them. Only a QEMU guest with a matching
+creation time that comes back takes its rules back; a container that vanished
+and returned is a new guest. A host that is down says nothing about its guests.
+A QEMU guest whose config is visible and has no `meta` is a different guest
+from one stored under a creation time: PVE writes `meta` when it creates a VM
+(`API2/Qemu.pm`, `new_meta_info_string`) and only root can delete it
+(`qm set <vmid> --delete meta`), after which Concord treats the VM as a
+different guest, like a restore of a backup made before `meta` existed, so its
+rules are orphaned and the guest is known by when it was first seen. A guest
+first seen without a creation time that later shows one is the same guest
+only if the creation time is not later than the first sight (plus 120 s for
+differing clocks); a later one is a new guest and orphans the rules. A
+withheld config shows no creation time and proves nothing, so it changes no
+identity.
+
+Limits, each of which hands the old guest's rules to its replacement: (1) a
+container deleted and recreated under the same VMID while Concord is not
+observing it, that is between two inventory cycles and for as long as Concord
+is not running (a restart, an upgrade, an outage), is indistinguishable from
+the original, because a container has no creation time; (2) the same holds
+for a QEMU guest identified by when it was first seen (one made before PVE
+wrote `meta`, or restored from a backup that has none); (3) a replacement VM
+that carries the same `meta: ctime` is the same guest as far as Concord can
+tell, which a remote migration preserves on purpose.
+
+**Profile.** A guest is `Floating` (nothing ties it to a host),
+`HardwareTied { reasons }` or `Unknown { reasons }`. The detectors read the guest's config as the
+inventory holds it, and each tie also becomes an automatic `hard` rule for the
+guest's host. Auto rules are recomputed after every inventory cycle and on
+every read, and are removed in the same step that stops finding their cause;
+a guest that has gone loses them, and a stale guest keeps them (no answer is
+not evidence the cause is gone). The keys are PVE 9.2's own:
+
+- QEMU: `hostpciN` (host= or mapping=), `usbN` (any but `host=spice`, which
+  is a redirection device), `serialN` unless it is `socket`, `parallelN`,
+  `virtiofsN` (a host directory), `rngN` whose source is `/dev/hwrng` (the
+  other sources, `/dev/urandom` and `/dev/random`, are not ties), `amd-sev`
+  and `intel-tdx` (a host CPU feature; present means on), and a disk (`ideN`, `sataN`, `scsiN`,
+  `virtioN`, `efidisk0`, `tpmstate0`) whose backing volume is an absolute path.
+- LXC: `devN`; `rootfs` or `mpN` whose volume begins with `/` (a host path or
+  device, PVE's `classify_mountpoint`) without `shared=1`; raw settings
+  `lxc.mount.entry`, `lxc.mount.fstab` (and the deprecated `lxc.mount`), and
+  `lxc.cgroup2.devices.*` (and the deprecated `lxc.cgroup.devices.*`). The
+  inventory records only the *names* of a container's raw `lxc.*` keys; their
+  values are never published.
+- QEMU: a drive whose `file` is the bare word `cdrom` (the host's physical
+  drive, `PVE::QemuServer::Drive::get_iso_path`).
+
+**HA and replication** (`status/current` `ha.managed`; `/cluster/replication`)
+are not hardware ties: PVE refuses to migrate such a guest remotely, but a
+restore from backup onto another host is not a migration. They add an automatic
+`hard` rule that blocks migration (preflight and proposals deny the other
+hosts) and that recovery ignores, so the guest stays `Floating` and restarts
+elsewhere. The inventory keeps the last known `ha` when `status/current`
+fails, so the rule does not flap.
+
+**Unknown.** Where Concord cannot tell what ties a guest, it must not say
+"floating": PVE withholds the config (the `env` 403, §7, or a first-cycle
+failure), or the guest carries settings whose values are unseen and that may
+hide a host device: raw `lxc.net.*`, `lxc.include` and `lxc.hook.*`, and a
+QEMU `args` or `hookscript` (either kind's `hookscript`). A config key that
+this Concord version does not know (the inventory names it only as
+`(unrecognised)`) makes the guest unknown too, because a new passthrough
+family would first show up that way. So does a QEMU guest suspended to disk
+(`qm suspend --todisk`): PVE writes `vmstate` (and `runningmachine`,
+`runningcpu`, `running-nets-host-mtu`) into its config until it resumes, the
+guest can resume only from that saved state, which may sit on this host's
+storage alone, and restarting it elsewhere would be a cold boot that discards
+its memory. A known hardware tie wins over an unknown. `Unknown` is **denied for automatic placement**
+(proposals, balancing, drain: `allowed`, `allowed_with`); it is allowed only by
+an operator-initiated preflight (`allowed_preflight`), and **the preflight must
+first re-read the guest's config with the migration token** (which has the
+privilege), rebuild the facts and re-run `profile`; only a guest still unknown
+after that is the operator's call. On host loss `recovery` returns
+`DecideFromBackup`: CON-22 must read the config out of the guest's backup, run
+`profile` on it and ask again (floating then restarts at once, tied waits).
+An operator's `hard` pin without `recovery_override` still blocks first.
+
+**Evaluator.** `allowed(rules, profile, host)` is `Allow`, `Prefer(rank)` or
+`Deny(reason)`. Any hard rule denies every other host; a tied guest with no
+hard rule at all is denied everywhere (a wrong yes would start it without its
+hardware); an anti rule denies a host that holds another member
+(`allowed_with` takes where the other members run); a prefer list ranks the
+hosts it names and a denial always wins. Proposals place only on
+`preferred_hosts` in order; preflight refuses on `Deny` and warns on a host a
+prefer list does not name.
+
+**Host loss** (`recovery`). A floating guest restarts elsewhere as soon as
+the loss is certain, whatever it prefers (prefer only orders the targets). A
+hardware-tied guest waits for its host, and what depends on it stays down; an
+override never lifts hardware. A floating guest under a user's `hard` pin on
+the lost host is blocked unless `recovery_override` is set; `recovery_target`
+is the evaluator for the restore's candidates, which ignores such an override,
+the HA/replication rules and prefer lists but keeps hardware and anti-affinity.
+A user's hard pin on another host leads `prefer_first`, so a guest that was
+forced off its pinned host is restored there first.
+
+**Source copies.** The stopped copy a migration leaves on a host the guest is
+pinned to or prefers is never removed (`may_remove_copy`), so a guest forced
+off its pinned host can return.
+
+Surfaces: `GET`/`PUT /api/v1/guests/{host}/{vmid}/placement` (writes need an
+admin and are audited, and recorded on the guest's history),
+`GET /api/v1/placement/orphans` and `DELETE /api/v1/placement/orphans/{host}/{vmid}/{orphaned_at}`,
+`concordctl pin` (`show`, `prefer`, `hard`, `anti`, `clear`, `orphans`,
+`discard`), and the placement panel on the guest page.
+
 ### 6. Backups
 
 Concord owns every guest's backup schedule, driving PVE backup jobs into PBS,

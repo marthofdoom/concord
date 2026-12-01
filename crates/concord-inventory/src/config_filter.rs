@@ -4,6 +4,9 @@
 //! allowlist: a key PVE adds later stays out until someone has looked at it.
 //! The names are those of the PVE 9.2 schema (`PVE::QemuServer`,
 //! `PVE::LXC::Config`), plus the few its GET adds (`digest`, `meta`, `parent`).
+//! `vmstate`, `runningmachine`, `runningcpu` and `running-nets-host-mtu` are
+//! schema keys that `json_config_properties` hides, yet PVE writes them into the
+//! main config of a VM suspended to disk, and its GET returns them.
 
 use serde_json::{Map, Value};
 
@@ -54,6 +57,9 @@ const PLAIN: &[&str] = &[
     "protection",
     "reboot",
     "rootfs",
+    "running-nets-host-mtu",
+    "runningcpu",
+    "runningmachine",
     "scsihw",
     "searchdomain",
     "shares",
@@ -72,6 +78,7 @@ const PLAIN: &[&str] = &[
     "vcpus",
     "vga",
     "vmgenid",
+    "vmstate",
     "vmstatestorage",
     "watchdog",
 ];
@@ -131,6 +138,30 @@ pub(crate) fn filter(raw: Map<String, Value>) -> (Map<String, Value>, Vec<String
     (kept, omitted)
 }
 
+/// The names of a container's raw `lxc.*` settings (`lxc` is an array of
+/// `[key, value]` pairs in PVE's GET). Only names come out, and only ones
+/// shaped like LXC's own, so neither a value nor a stray string reaches the
+/// snapshot.
+pub(crate) fn lxc_keys(raw: &Map<String, Value>) -> Vec<String> {
+    let mut keys: Vec<String> = raw
+        .get("lxc")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| pair.as_array()?.first()?.as_str())
+        .filter(|k| {
+            k.len() <= 64
+                && k.starts_with("lxc.")
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        })
+        .map(str::to_string)
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 fn is_allowed(key: &str) -> bool {
     if PLAIN.contains(&key) {
         return true;
@@ -187,6 +218,46 @@ mod tests {
         }));
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(omitted, [UNRECOGNISED, "cores", "memory", "net1"]);
+    }
+
+    #[test]
+    fn raw_lxc_key_names_are_kept_and_values_never() {
+        let raw = match json!({"lxc": [
+            ["lxc.mount.entry", "/srv hunter2 none bind 0 0"], ["lxc.environment", "K=hunter2"],
+            ["lxc.mount.entry", "/b b none bind 0 0"], ["not.lxc", "x"], ["lxc.Bad Name", "x"],
+            ["lxc.cgroup2.devices.allow", "c 189:* rwm"], [1, 2], "x"]})
+        {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            lxc_keys(&raw),
+            [
+                "lxc.cgroup2.devices.allow",
+                "lxc.environment",
+                "lxc.mount.entry"
+            ]
+        );
+        assert!(lxc_keys(&Map::new()).is_empty());
+        assert!(lxc_keys(&run_raw(json!({"lxc": "x"}))).is_empty());
+    }
+
+    fn run_raw(v: Value) -> Map<String, Value> {
+        match v {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn the_keys_of_a_vm_suspended_to_disk_are_known() {
+        let (kept, omitted) = run(json!({
+            "vmstate": "local:100/vm-100-state-suspend-2026.raw", "lock": "suspended",
+            "runningmachine": "pc-i440fx-9.2+pve1", "runningcpu": "kvm64,+lahf_lm",
+            "running-nets-host-mtu": "net0=1500",
+        }));
+        assert_eq!(kept.len(), 5);
+        assert!(omitted.is_empty(), "{omitted:?}");
     }
 
     #[test]

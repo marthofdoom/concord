@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use concord_oci::{DeployedImage, Digest, ImageRecords, RecordError};
+use concord_placement::{Rule, RuleKind, Source};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +93,40 @@ const MIGRATIONS: &[&str] = &[
         msg TEXT NOT NULL,
         PRIMARY KEY (job, seq)
     );",
+    // 2: placement rules (pins), the operator's and the detectors'.
+    "CREATE TABLE placement_rule (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        host TEXT NOT NULL,
+        vmid INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('prefer', 'hard', 'anti')),
+        hosts_json TEXT NOT NULL,
+        anti_group TEXT,
+        source TEXT NOT NULL CHECK (source IN ('user', 'auto')),
+        reason TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        recovery_override INTEGER NOT NULL CHECK (recovery_override IN (0, 1)),
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        -- Which guest the rule was made for (placement_guest.ident); empty
+        -- until the guest is next seen (a rule moved to a guest not yet
+        -- observed there). A rule whose guest is gone or replaced keeps its
+        -- row with orphaned_at set and applies to nobody.
+        guest_ident TEXT NOT NULL DEFAULT '',
+        orphaned_at INTEGER
+    );
+    CREATE INDEX placement_rule_guest ON placement_rule (host, vmid, id);
+    CREATE INDEX placement_rule_group ON placement_rule (anti_group);
+    -- Who the guest at (host, vmid) is: its creation time where PVE shows
+    -- one, else when Concord first saw it. rules_version is the optimistic
+    -- lock of the operator's rules.
+    CREATE TABLE placement_guest (
+        host TEXT NOT NULL,
+        vmid INTEGER NOT NULL,
+        ident TEXT NOT NULL,
+        first_seen INTEGER NOT NULL,
+        rules_version INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (host, vmid)
+    );",
 ];
 
 /// A job's progress stops being recorded past this many lines; the last one
@@ -99,6 +134,10 @@ const MIGRATIONS: &[&str] = &[
 pub const MAX_PROGRESS: usize = 2000;
 /// Longer messages are cut: they come from PVE, registries and the agent.
 const MAX_TEXT: usize = 4000;
+
+/// Seconds a VM's creation time may lie after the moment Concord first saw it
+/// and still be taken as that same VM: PVE's clock and Concord's differ.
+const SKEW: u64 = 120;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -114,6 +153,9 @@ pub enum StoreError {
     Sql(#[from] rusqlite::Error),
     #[error("state store: {0}")]
     Invalid(String),
+    /// A compare-and-set found the data changed since it was read.
+    #[error("state store: changed since it was read")]
+    Conflict,
 }
 
 /// What an operator said a bind holds. Read-only binds need no class.
@@ -505,6 +547,471 @@ impl Store {
         Ok(())
     }
 
+    // Placement rules.
+
+    /// A guest's rules, the operator's and the detectors', in the order they
+    /// were made. Orphaned rules (their guest is gone or was replaced) are not
+    /// the guest's.
+    pub fn placement_rules(&self, host: &str, vmid: u32) -> Result<Vec<Rule>, StoreError> {
+        let conn = self.conn();
+        rules_of(&conn, host, vmid)
+    }
+
+    /// The rules and their version, read under one hold of the store: the
+    /// version is exactly that of the rules returned, so a `PUT` quoting it
+    /// cannot overwrite a write that landed between two reads.
+    pub fn placement_rules_versioned(
+        &self,
+        host: &str,
+        vmid: u32,
+    ) -> Result<(Vec<Rule>, u64), StoreError> {
+        let conn = self.conn();
+        Ok((rules_of(&conn, host, vmid)?, version_of(&conn, host, vmid)?))
+    }
+
+    /// The version of the operator's rules of a guest: what a `PUT` must
+    /// quote. It changes with every write, including a move or an orphaning.
+    pub fn placement_version(&self, host: &str, vmid: u32) -> Result<u64, StoreError> {
+        let conn = self.conn();
+        version_of(&conn, host, vmid)
+    }
+
+    /// The members of an anti-affinity group: every guest with an active anti
+    /// rule naming one of `groups`, as (host, vmid, group). The (host, vmid)
+    /// is where the guest runs: rules follow it (`move_placement`).
+    pub fn anti_members(
+        &self,
+        groups: &[String],
+    ) -> Result<Vec<(String, u32, String)>, StoreError> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT host, vmid, anti_group FROM placement_rule
+             WHERE kind = 'anti' AND anti_group IS NOT NULL AND orphaned_at IS NULL ORDER BY id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                vmid_of(r.get(1)?),
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row?;
+            if groups.contains(&row.2) {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replaces all of a guest's user rules with `rules`, with the event that
+    /// says so, all or none, if the rules are still at `expected` (what
+    /// `placement_version` said when they were read); otherwise `Conflict`.
+    /// Returns the new version. A rule that is unchanged (same kind, hosts,
+    /// group, reason and override) keeps who made it and when; only new and
+    /// changed rules carry the stamp they came in with. The detectors' rules
+    /// are not touched: nobody edits those.
+    pub fn set_user_placement(
+        &self,
+        host: &str,
+        vmid: u32,
+        rules: &[Rule],
+        event: &Event,
+        expected: u64,
+    ) -> Result<u64, StoreError> {
+        if rules.iter().any(|r| r.source != Source::User) {
+            return Err(StoreError::Invalid(
+                "only user rules are set by hand".into(),
+            ));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if version_of(&tx, host, vmid)? != expected {
+            return Err(StoreError::Conflict);
+        }
+        let mut old: Vec<Rule> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT {RULE_COLUMNS} FROM placement_rule
+                 WHERE host = ?1 AND vmid = ?2 AND source = 'user' AND orphaned_at IS NULL
+                 ORDER BY id"
+            ))?;
+            let rows = st.query_map(params![host, vmid], rule_at)?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let ident = ident_of(&tx, host, vmid)?;
+        tx.execute(
+            "DELETE FROM placement_rule
+             WHERE host = ?1 AND vmid = ?2 AND source = 'user' AND orphaned_at IS NULL",
+            params![host, vmid],
+        )?;
+        for r in rules {
+            let r = match old.iter().position(|o| same_user_rule(o, r)) {
+                Some(i) => {
+                    let o = old.swap_remove(i);
+                    Rule {
+                        created_by: o.created_by,
+                        created_at: o.created_at,
+                        ..r.clone()
+                    }
+                }
+                None => r.clone(),
+            };
+            put_rule(&tx, host, vmid, &r, &ident, None)?;
+        }
+        let v = bump_version(&tx, host, vmid)?;
+        add_event(&tx, event)?;
+        tx.commit()?;
+        Ok(v)
+    }
+
+    /// The guest at (`from_host`, `vmid`) now runs as (`to_host`, `to_vmid`):
+    /// its operator's rules move with it, in one step with an audit event, so
+    /// that pins, anti-affinity membership and the §7.1 guard on the copy left
+    /// behind keep describing the guest. **The migration engine calls this at
+    /// the handover, in the same journal step that switches the guest over.**
+    /// The detectors' rules stay (the target's are derived from its own
+    /// config). Refuses when the target already has rules of its own.
+    pub fn move_placement(
+        &self,
+        from_host: &str,
+        vmid: u32,
+        to_host: &str,
+        to_vmid: u32,
+    ) -> Result<usize, StoreError> {
+        if (from_host, vmid) == (to_host, to_vmid) {
+            return Err(StoreError::Invalid("the guest does not move".into()));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let busy: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM placement_rule
+             WHERE host = ?1 AND vmid = ?2 AND source = 'user' AND orphaned_at IS NULL",
+            params![to_host, to_vmid],
+            |r| r.get(0),
+        )?;
+        if busy > 0 {
+            return Err(StoreError::Invalid(
+                "the target already has placement rules of its own".into(),
+            ));
+        }
+        // The target's identity if it was already seen; else the rules wait,
+        // unattached, for `observe_guest` to claim them.
+        let ident = ident_of(&tx, to_host, to_vmid)?;
+        let moved = tx.execute(
+            "UPDATE placement_rule SET host = ?3, vmid = ?4, guest_ident = ?5
+             WHERE host = ?1 AND vmid = ?2 AND source = 'user' AND orphaned_at IS NULL",
+            params![from_host, vmid, to_host, to_vmid, ident],
+        )?;
+        if moved > 0 {
+            bump_version(&tx, from_host, vmid)?;
+            bump_version(&tx, to_host, to_vmid)?;
+            add_event(
+                &tx,
+                &Event {
+                    host: to_host.to_string(),
+                    vmid: to_vmid,
+                    at: now_secs(),
+                    kind: "pin".into(),
+                    result: "ok".into(),
+                    detail: format!("placement rules moved with the guest from {from_host}/{vmid}"),
+                    backup: None,
+                    parked: None,
+                    error: None,
+                    job: None,
+                    user: None,
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
+    /// Notes that the guest at (`host`, `vmid`) was seen at `now`. `ctime` is
+    /// its creation time where PVE shows one (QEMU `meta: ctime=`; containers
+    /// have none, so those are known by when Concord first saw them).
+    /// `config_known` says whether PVE showed the config at all: a withheld
+    /// config has no `ctime` either, which proves nothing. Returns how many
+    /// rules were orphaned.
+    ///
+    /// A guest that is not the one the rules were made for leaves them
+    /// orphaned rather than inheriting a pin it never had:
+    /// - its creation time differs;
+    /// - the stored identity is a creation time and the config is visible
+    ///   without one (PVE sets `meta` when it creates a VM, and root can
+    ///   delete it (`qm set <vmid> --delete meta`), and Concord then treats
+    ///   the VM as a different guest, like a restore of a backup made before
+    ///   `meta` existed, so its rules go to `pin orphans`);
+    /// - the stored identity is "first seen at T" and a creation time later
+    ///   than T shows up (the same guest had its `meta` from the start, so
+    ///   its creation predates T; `SKEW` allows for the clocks of PVE and
+    ///   Concord differing).
+    ///
+    /// The same guest coming back (a creation time that matches) takes its
+    /// rules back.
+    pub fn observe_guest(
+        &self,
+        host: &str,
+        vmid: u32,
+        ctime: Option<u64>,
+        config_known: bool,
+        now: u64,
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let row: Option<String> = tx
+            .query_row(
+                "SELECT ident FROM placement_guest WHERE host = ?1 AND vmid = ?2",
+                params![host, vmid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let seen_at = row
+            .as_deref()
+            .and_then(|e| e.strip_prefix("seen:"))
+            .and_then(|t| t.parse::<u64>().ok());
+        let was_seen = row.as_deref().is_some_and(|e| e.starts_with("seen:"));
+        let ident = match (ctime, row.as_deref()) {
+            (Some(c), _) => format!("ctime:{c}"),
+            (None, Some(e)) if e.starts_with("ctime:") && config_known => format!("seen:{now}"),
+            (None, Some(e)) if !e.is_empty() => e.to_string(),
+            (None, _) => format!("seen:{now}"),
+        };
+        // `seen:` gaining a creation time: the same guest, unless it was
+        // created after Concord first saw the old one.
+        let rekey = was_seen && ctime.is_none_or(|c| seen_at.is_none_or(|t| c <= t + SKEW));
+        let mut orphaned = 0;
+        match row.as_deref() {
+            Some(e) if e == ident => {}
+            // First sight, a rule-less row made by a write, or a guest whose
+            // creation time has become visible (see `rekey`): the same guest.
+            None | Some("") => {}
+            Some(old) if rekey => {
+                tx.execute(
+                    "UPDATE placement_rule SET guest_ident = ?3
+                     WHERE host = ?1 AND vmid = ?2 AND guest_ident = ?4",
+                    params![host, vmid, ident, old],
+                )?;
+            }
+            Some(_) => {
+                orphaned = tx.execute(
+                    "UPDATE placement_rule SET orphaned_at = ?3
+                     WHERE host = ?1 AND vmid = ?2 AND source = 'user' AND orphaned_at IS NULL
+                       AND guest_ident <> '' AND guest_ident <> ?4",
+                    params![host, vmid, int(now), ident],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO placement_guest (host, vmid, ident, first_seen) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (host, vmid) DO UPDATE SET ident = excluded.ident",
+            params![host, vmid, ident, int(now)],
+        )?;
+        // Rules waiting for a guest to be seen are this one's; rules this very
+        // guest left behind when it vanished are its own again.
+        let claimed = tx.execute(
+            "UPDATE placement_rule SET guest_ident = ?3
+             WHERE host = ?1 AND vmid = ?2 AND guest_ident = '' AND orphaned_at IS NULL",
+            params![host, vmid, ident],
+        )?;
+        // Only a creation time proves it is the same guest: "first seen" would
+        // also match a replacement seen within the same second.
+        let back = tx.execute(
+            "UPDATE placement_rule SET orphaned_at = NULL
+             WHERE host = ?1 AND vmid = ?2 AND orphaned_at IS NOT NULL AND guest_ident = ?3
+               AND ?3 LIKE 'ctime:%'
+               AND NOT EXISTS (SELECT 1 FROM placement_rule x
+                               WHERE x.host = ?1 AND x.vmid = ?2 AND x.orphaned_at IS NULL
+                                 AND x.source = 'user')",
+            params![host, vmid, ident],
+        )?;
+        if orphaned + claimed + back > 0 {
+            bump_version(&tx, host, vmid)?;
+        }
+        tx.commit()?;
+        Ok(orphaned)
+    }
+
+    /// Orphans the operator's rules of guests that are not in `live` as
+    /// (host, vmid), on `answered` hosts only: a host that did not answer
+    /// says nothing about its guests. The rules stay, apart, until the
+    /// operator discards them or the same guest returns. Returns how many
+    /// rules were orphaned.
+    pub fn orphan_absent(
+        &self,
+        live: &[(String, u32)],
+        answered: &[String],
+        now: u64,
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let keys: Vec<(String, u32)> = {
+            let mut st = tx.prepare(
+                "SELECT DISTINCT host, vmid FROM placement_rule
+                 WHERE source = 'user' AND orphaned_at IS NULL AND guest_ident <> ''",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, vmid_of(r.get(1)?))))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut n = 0;
+        for (host, vmid) in keys {
+            if !answered.contains(&host) || live.iter().any(|(h, v)| *h == host && *v == vmid) {
+                continue;
+            }
+            n += tx.execute(
+                "UPDATE placement_rule SET orphaned_at = ?3
+                 WHERE host = ?1 AND vmid = ?2 AND source = 'user' AND orphaned_at IS NULL",
+                params![host, vmid, int(now)],
+            )?;
+            // Forgotten, but the row stays: the version only ever goes up.
+            tx.execute(
+                "UPDATE placement_guest SET ident = '' WHERE host = ?1 AND vmid = ?2",
+                params![host, vmid],
+            )?;
+            bump_version(&tx, &host, vmid)?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Operator rules that apply to no guest: the guest is gone, or another
+    /// guest took its place. Oldest first.
+    pub fn placement_orphans(&self) -> Result<Vec<Orphan>, StoreError> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT host, vmid, orphaned_at, {RULE_COLUMNS} FROM placement_rule
+             WHERE orphaned_at IS NOT NULL ORDER BY orphaned_at, id"
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                vmid_of(r.get(1)?),
+                secs(r.get(2)?),
+                rule_at_from(r, 3)?,
+            ))
+        })?;
+        let mut out: Vec<Orphan> = Vec::new();
+        for row in rows {
+            let (host, vmid, at, rule) = row?;
+            match out
+                .iter_mut()
+                .find(|o| o.host == host && o.vmid == vmid && o.orphaned_at == at)
+            {
+                Some(o) => o.rules.push(rule),
+                None => out.push(Orphan {
+                    host,
+                    vmid,
+                    orphaned_at: at,
+                    rules: vec![rule],
+                }),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Deletes one orphaned set, with the event that says so. False when
+    /// there was no such set.
+    pub fn discard_orphan(
+        &self,
+        host: &str,
+        vmid: u32,
+        orphaned_at: u64,
+        event: &Event,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM placement_rule WHERE host = ?1 AND vmid = ?2 AND orphaned_at = ?3",
+            params![host, vmid, int(orphaned_at)],
+        )?;
+        if n > 0 {
+            add_event(&tx, event)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Makes a guest's automatic rules `rules` and no others, stamped `now`;
+    /// rules that stay keep their stamp. True when anything changed. A cause
+    /// that went away takes its rule with it here, in the same step that
+    /// notices it.
+    pub fn sync_auto_placement(
+        &self,
+        host: &str,
+        vmid: u32,
+        rules: &[Rule],
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut stale: Vec<(i64, Rule)> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT id, {RULE_COLUMNS} FROM placement_rule
+                 WHERE host = ?1 AND vmid = ?2 AND source = 'auto' ORDER BY id"
+            ))?;
+            let rows = st.query_map(params![host, vmid], |r| {
+                Ok((r.get(0)?, rule_at_from(r, 1)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let same = |a: &Rule, b: &Rule| {
+            a.kind == b.kind
+                && a.hosts == b.hosts
+                && a.reason == b.reason
+                && a.evidence == b.evidence
+        };
+        let mut changed = false;
+        for r in rules {
+            if r.source != Source::Auto {
+                return Err(StoreError::Invalid("not an automatic rule".into()));
+            }
+            match stale.iter().position(|(_, old)| same(old, r)) {
+                Some(i) => {
+                    stale.swap_remove(i);
+                }
+                None => {
+                    let r = Rule {
+                        created_at: now,
+                        ..r.clone()
+                    };
+                    put_rule(&tx, host, vmid, &r, "", None)?;
+                    changed = true;
+                }
+            }
+        }
+        for (id, _) in stale {
+            tx.execute("DELETE FROM placement_rule WHERE id = ?1", params![id])?;
+            changed = true;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Drops the automatic rules of guests that are not in `live`, as
+    /// (host, vmid): a guest that is gone has no hardware to be tied to.
+    /// The operator's rules for it are kept, since a guest can come back.
+    pub fn prune_auto_placement(&self, live: &[(String, u32)]) -> Result<usize, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let all: Vec<(i64, String, u32)> = {
+            let mut st =
+                tx.prepare("SELECT id, host, vmid FROM placement_rule WHERE source = 'auto'")?;
+            let rows = st.query_map([], |r| {
+                Ok((r.get(0)?, r.get::<_, String>(1)?, vmid_of(r.get(2)?)))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut n = 0;
+        for (id, host, vmid) in all {
+            if !live.iter().any(|(h, v)| *h == host && *v == vmid) {
+                tx.execute("DELETE FROM placement_rule WHERE id = ?1", params![id])?;
+                n += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     // History.
 
     pub fn add_event(&self, e: &Event) -> Result<(), StoreError> {
@@ -730,6 +1237,131 @@ fn migrate(path: &Path, conn: &mut Connection, migrations: &[&str]) -> Result<()
         )?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+const RULE_COLUMNS: &str = "kind, hosts_json, anti_group, source, reason, evidence,
+    recovery_override, created_by, created_at";
+
+fn rule_at(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rule> {
+    rule_at_from(r, 0)
+}
+
+fn rule_at_from(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Rule> {
+    let bad = |what: &str| {
+        rusqlite::Error::FromSqlConversionFailure(at, rusqlite::types::Type::Text, what.into())
+    };
+    let kind: String = r.get(at)?;
+    let hosts: String = r.get(at + 1)?;
+    let source: String = r.get(at + 3)?;
+    Ok(Rule {
+        kind: RuleKind::parse(&kind).ok_or_else(|| bad("not a rule kind"))?,
+        hosts: serde_json::from_str(&hosts).map_err(|_| bad("not a host list"))?,
+        group: r.get(at + 2)?,
+        source: Source::parse(&source).ok_or_else(|| bad("not a rule source"))?,
+        reason: r.get(at + 4)?,
+        evidence: r.get(at + 5)?,
+        recovery_override: r.get::<_, i64>(at + 6)? != 0,
+        created_by: r.get(at + 7)?,
+        created_at: secs(r.get(at + 8)?),
+    })
+}
+
+/// Operator rules that apply to no guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Orphan {
+    pub host: String,
+    pub vmid: u32,
+    pub orphaned_at: u64,
+    pub rules: Vec<Rule>,
+}
+
+fn same_user_rule(a: &Rule, b: &Rule) -> bool {
+    a.kind == b.kind
+        && a.hosts == b.hosts
+        && a.group == b.group
+        && a.reason == b.reason
+        && a.recovery_override == b.recovery_override
+}
+
+fn rules_of(conn: &Connection, host: &str, vmid: u32) -> Result<Vec<Rule>, StoreError> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {RULE_COLUMNS} FROM placement_rule
+         WHERE host = ?1 AND vmid = ?2 AND orphaned_at IS NULL ORDER BY id"
+    ))?;
+    let rows = st.query_map(params![host, vmid], rule_at)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn version_of(conn: &Connection, host: &str, vmid: u32) -> Result<u64, StoreError> {
+    let v: Option<i64> = conn
+        .query_row(
+            "SELECT rules_version FROM placement_guest WHERE host = ?1 AND vmid = ?2",
+            params![host, vmid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(v.map_or(0, secs))
+}
+
+/// The identity of the guest at the key, empty when it has not been seen.
+fn ident_of(conn: &Connection, host: &str, vmid: u32) -> Result<String, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT ident FROM placement_guest WHERE host = ?1 AND vmid = ?2",
+            params![host, vmid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn bump_version(conn: &Connection, host: &str, vmid: u32) -> Result<u64, StoreError> {
+    conn.execute(
+        "INSERT INTO placement_guest (host, vmid, ident, first_seen, rules_version)
+         VALUES (?1, ?2, '', ?3, 1)
+         ON CONFLICT (host, vmid) DO UPDATE SET rules_version = rules_version + 1",
+        params![host, vmid, int(now_secs())],
+    )?;
+    version_of(conn, host, vmid)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn put_rule(
+    conn: &Connection,
+    host: &str,
+    vmid: u32,
+    r: &Rule,
+    ident: &str,
+    orphaned_at: Option<u64>,
+) -> Result<(), StoreError> {
+    let hosts = serde_json::to_string(&r.hosts)
+        .map_err(|_| StoreError::Invalid("a host list is not JSON".into()))?;
+    conn.execute(
+        "INSERT INTO placement_rule (host, vmid, kind, hosts_json, anti_group, source, reason,
+           evidence, recovery_override, created_by, created_at, guest_ident, orphaned_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            host,
+            vmid,
+            r.kind.as_str(),
+            hosts,
+            r.group,
+            r.source.as_str(),
+            cut(&r.reason),
+            cut(&r.evidence),
+            i64::from(r.recovery_override),
+            r.created_by,
+            int(r.created_at),
+            ident,
+            orphaned_at.map(int)
+        ],
+    )?;
     Ok(())
 }
 

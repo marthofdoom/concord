@@ -371,6 +371,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-placement"
+version = "0.2.3"
+dependencies = [
+ "concord-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "concord-pve"
 version = "0.2.3"
 dependencies = [
@@ -407,6 +416,7 @@ dependencies = [
  "concord-harness",
  "concord-inventory",
  "concord-oci",
+ "concord-placement",
  "concord-pve",
  "concord-store",
  "getrandom 0.2.17",
@@ -436,6 +446,7 @@ name = "concord-store"
 version = "0.2.3"
 dependencies = [
  "concord-oci",
+ "concord-placement",
  "rusqlite",
  "serde",
  "serde_json",
