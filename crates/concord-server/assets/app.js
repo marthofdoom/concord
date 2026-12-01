@@ -503,7 +503,7 @@ function guestsView(initial) {
     h("label", {}, h("span", { text: "Host" }), host), h("label", {}, h("span", { text: "Kind" }), kind), h("label", {}, h("span", { text: "Status" }), status),
     h("button", { type: "button", class: "quiet", text: "Clear", onclick: () => { Object.assign(f, { q: "", host: "", kind: "", status: "" }); q.value = ""; sync(); render(); } }));
   // Placement rules whose guest is gone: shown here, since no guest page is left for them.
-  const orphans = createOrphanPanel({ h, replace, api, json, user: () => S.user, fmtAgo: (at) => fmtAgo(at, now()) });
+  const orphans = createOrphanPanel({ h, replace, api, json, user: () => S.user, fmtAgo: (at) => fmtAgo(at, now()), confirm: (t) => window.confirm(t) });
   return { title: "Guests", el: h("div", {}, h("h1", { text: "Guests" }), bar, count, tableBox, orphans.el), update() { render(); orphans.update(); } };
 }
 

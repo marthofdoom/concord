@@ -661,3 +661,32 @@ fn a_version_never_goes_back_so_a_stale_write_cannot_slip_in_after_an_orphaning(
     let e = s.set_user_placement("a", 100, &[], &event("pin", 2), v);
     assert!(matches!(e, Err(StoreError::Conflict)));
 }
+
+#[test]
+fn rules_and_version_are_read_together() {
+    use std::sync::Arc;
+    let s = Arc::new(Store::in_memory().unwrap());
+    let (r, v) = s.placement_rules_versioned("h1", 7).unwrap();
+    assert!(r.is_empty());
+    assert_eq!(v, s.placement_version("h1", 7).unwrap());
+    // The writer alternates one rule / none, so an odd version has exactly
+    // one rule: a reader that saw a version not belonging to its rules would
+    // trip the assertion.
+    let w = Arc::clone(&s);
+    let writer = std::thread::spawn(move || {
+        for i in 1..=200u64 {
+            let rules = if i % 2 == 1 {
+                vec![rule(RuleKind::Prefer, &["h1"], Source::User, "p")]
+            } else {
+                vec![]
+            };
+            w.set_user_placement("h1", 7, &rules, &event("pin", i), i - 1)
+                .unwrap();
+        }
+    });
+    while !writer.is_finished() {
+        let (r, v) = s.placement_rules_versioned("h1", 7).unwrap();
+        assert_eq!(r.len() as u64, v % 2, "version {v}");
+    }
+    writer.join().unwrap();
+}

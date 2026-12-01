@@ -550,12 +550,19 @@ impl Store {
     /// the guest's.
     pub fn placement_rules(&self, host: &str, vmid: u32) -> Result<Vec<Rule>, StoreError> {
         let conn = self.conn();
-        let mut st = conn.prepare(&format!(
-            "SELECT {RULE_COLUMNS} FROM placement_rule
-             WHERE host = ?1 AND vmid = ?2 AND orphaned_at IS NULL ORDER BY id"
-        ))?;
-        let rows = st.query_map(params![host, vmid], rule_at)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        rules_of(&conn, host, vmid)
+    }
+
+    /// The rules and their version, read under one hold of the store: the
+    /// version is exactly that of the rules returned, so a `PUT` quoting it
+    /// cannot overwrite a write that landed between two reads.
+    pub fn placement_rules_versioned(
+        &self,
+        host: &str,
+        vmid: u32,
+    ) -> Result<(Vec<Rule>, u64), StoreError> {
+        let conn = self.conn();
+        Ok((rules_of(&conn, host, vmid)?, version_of(&conn, host, vmid)?))
     }
 
     /// The version of the operator's rules of a guest: what a `PUT` must
@@ -1249,6 +1256,15 @@ fn same_user_rule(a: &Rule, b: &Rule) -> bool {
         && a.group == b.group
         && a.reason == b.reason
         && a.recovery_override == b.recovery_override
+}
+
+fn rules_of(conn: &Connection, host: &str, vmid: u32) -> Result<Vec<Rule>, StoreError> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {RULE_COLUMNS} FROM placement_rule
+         WHERE host = ?1 AND vmid = ?2 AND orphaned_at IS NULL ORDER BY id"
+    ))?;
+    let rows = st.query_map(params![host, vmid], rule_at)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn version_of(conn: &Connection, host: &str, vmid: u32) -> Result<u64, StoreError> {

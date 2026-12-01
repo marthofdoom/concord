@@ -281,10 +281,27 @@ test("orphaned rules are listed with a discard for admins only", async () => {
 test("discarding an orphaned set sends a DELETE and reloads the list", async () => {
   const o = { host: "h1", vmid: 101, orphaned_at: 50, rules: [{ kind: "anti", group: "dns" }] };
   const f = fakeDeps("admin", [[200, { orphans: [o] }], [200, { discarded: true }], [200, { orphans: [] }]]);
-  const panel = P.createOrphanPanel({ ...f.deps, fmtAgo: String });
+  const asked = [];
+  const panel = P.createOrphanPanel({ ...f.deps, fmtAgo: String, confirm: (t) => { asked.push(t); return true; } });
   await panel.update();
   await buttons(panel.el)[0].props.onclick();
+  assert.equal(asked.length, 1);
   assert.deepEqual(f.calls.map((c) => c.method + " " + c.path), [
     "GET /api/v1/placement/orphans", "DELETE /api/v1/placement/orphans/h1/101/50", "GET /api/v1/placement/orphans"]);
   assert.match(texts(panel.el), /Discarded/);
+});
+
+test("declining the confirmation discards nothing", async () => {
+  const o = { host: "h1", vmid: 101, orphaned_at: 50, rules: [{ kind: "hard", hosts: ["h1"], recovery_override: true }] };
+  const f = fakeDeps("admin", [[200, { orphans: [o] }]]);
+  const asked = [];
+  const panel = P.createOrphanPanel({ ...f.deps, fmtAgo: String, confirm: (t) => { asked.push(t); return false; } });
+  await panel.update();
+  await buttons(panel.el)[0].props.onclick();
+  assert.deepEqual(f.calls.map((c) => c.method + " " + c.path), ["GET /api/v1/placement/orphans"]);
+  assert.match(asked[0], /h1\/101/);
+  assert.match(asked[0], /hard h1/);
+  assert.match(asked[0], /hard pin/);
+  assert.match(asked[0], /recovery_override/);
+  assert.doesNotMatch(texts(panel.el), /Discarded/);
 });

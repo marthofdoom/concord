@@ -242,8 +242,7 @@ fn view(store: &Store, snap: &EstateSnapshot, host: &str, g: &Guest) -> Result<V
     let (p, auto) = derive(host, g);
     store.observe_guest(host, g.vmid, ctime(g), snap.taken_at)?;
     store.sync_auto_placement(host, g.vmid, &auto, snap.taken_at)?;
-    let rules = store.placement_rules(host, g.vmid)?;
-    let rules_version = store.placement_version(host, g.vmid)?;
+    let (rules, rules_version) = store.placement_rules_versioned(host, g.vmid)?;
     let groups: Vec<String> = rules.iter().filter_map(|r| r.group.clone()).collect();
     let occ = occupancy(store, (host, g.vmid), &groups)?;
     let prefers = rules

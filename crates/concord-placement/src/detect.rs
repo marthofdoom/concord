@@ -119,6 +119,15 @@ fn qemu_ties(cfg: &Map<String, Value>, out: &mut Vec<Tie>) {
             out.push(tie(k, "passes a host parallel device through"));
         } else if is_indexed(k, "virtiofs") {
             out.push(tie(k, "shares a directory of the host"));
+        } else if is_indexed(k, "rng") {
+            // `PVE::QemuServer::RNG`: only `/dev/hwrng` is the host's own
+            // device; the start is refused on a host without one.
+            if prop(v, "source", true) == Some("/dev/hwrng") {
+                out.push(tie(
+                    k,
+                    "passes the hardware random number generator of the host through",
+                ));
+            }
         } else if QEMU_DRIVES.iter().any(|f| is_indexed(k, f))
             && prop(v, "file", true).is_some_and(|f| f.starts_with('/'))
         {
@@ -130,6 +139,18 @@ fn qemu_ties(cfg: &Map<String, Value>, out: &mut Vec<Tie>) {
             // the host's own `/dev/cdrom`.
             out.push(tie(k, "uses the physical CD-ROM drive of the host"));
         }
+    }
+}
+
+/// `amd-sev` and `intel-tdx` are kept out of the inventory (only their names
+/// are listed), but their presence is what matters: they start only on a host
+/// with that CPU feature.
+fn qemu_cpu_feature_ties(omitted: &[String], out: &mut Vec<Tie>) {
+    for k in omitted
+        .iter()
+        .filter(|k| matches!(k.as_str(), "amd-sev" | "intel-tdx"))
+    {
+        out.push(tie(k, "requires a host CPU feature"));
     }
 }
 
@@ -192,6 +213,14 @@ fn opaque(f: &GuestFacts<'_>, out: &mut Vec<Tie>) {
             "a raw LXC setting whose effect on the host cannot be seen",
         ));
     }
+    if f.omitted.iter().any(|k| k == "(unrecognised)") {
+        // A key newer than this Concord knows: where a new passthrough family
+        // would turn up, so it must not read as movable.
+        out.push(tie(
+            "(unrecognised)",
+            "a setting this Concord version does not know",
+        ));
+    }
     for k in f.omitted.iter().filter(|k| match f.kind {
         GuestKind::Qemu => matches!(k.as_str(), "args" | "hookscript"),
         GuestKind::Lxc => k.as_str() == "hookscript",
@@ -215,6 +244,9 @@ pub fn profile(f: &GuestFacts<'_>) -> Profile {
         match f.kind {
             GuestKind::Qemu => qemu_ties(cfg, &mut ties),
             GuestKind::Lxc => lxc_ties(cfg, f.lxc_keys, &mut ties),
+        }
+        if f.kind == GuestKind::Qemu {
+            qemu_cpu_feature_ties(f.omitted, &mut ties);
         }
         opaque(f, &mut unknown);
     } else {

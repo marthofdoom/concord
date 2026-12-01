@@ -501,8 +501,16 @@ page of the console) and removed only when an admin discards them. A new guest
 that reuses a VMID never inherits them. Only a QEMU guest with a matching
 creation time that comes back takes its rules back; a container that vanished
 and returned is a new guest. A host that is down says nothing about its guests.
-Limit: a container deleted and recreated under the same VMID between two
-inventory cycles cannot be told from the original.
+Limits, both of which hand the old guest's rules to its replacement: (1) a
+container deleted and recreated under the same VMID while Concord is not
+observing it, that is between two inventory cycles and for as long as Concord
+is not running (a restart, an upgrade, an outage), is indistinguishable from
+the original; (2) a QEMU guest without `meta: ctime` (made before PVE wrote
+one) is identified like a container, by when it was first seen, so a new VM
+without `meta` that replaces it is taken as the same guest. A QEMU guest that
+has a creation time is not affected. A guest without `meta` already gets the
+container's first-seen identity (`observe_guest`), so there was no code to
+change for it.
 
 **Profile.** A guest is `Floating` (nothing ties it to a host),
 `HardwareTied { reasons }` or `Unknown { reasons }`. The detectors read the guest's config as the

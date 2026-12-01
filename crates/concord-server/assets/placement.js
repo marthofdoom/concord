@@ -273,7 +273,20 @@ export function orphanRow(o) {
   return { guest: o.host + "/" + o.vmid, rules: rules.join("; "), since: o.orphaned_at };
 }
 
-// deps: h, replace, api, json, user(), fmtAgo(epoch) -> text. Shown only when
+// What the operator is asked before an orphaned set is deleted for good: the
+// guest and every rule, with the ones that bind recovery called out.
+export function discardConfirmText(o) {
+  const v = orphanRow(o);
+  const hard = (o.rules || []).some((r) => r.kind === "hard");
+  const override = (o.rules || []).some((r) => r.recovery_override);
+  return "Discard the orphaned placement rules of " + v.guest + "?\n\nRules: " + (v.rules || "none") + "."
+    + (hard ? "\n\nThis includes a hard pin." : "")
+    + (override ? "\n\nThis includes a restore-elsewhere override (recovery_override)." : "")
+    + "\n\nNothing can bring them back.";
+}
+
+// deps: h, replace, api, json, user(), fmtAgo(epoch) -> text, confirm(text) ->
+// bool. Shown only when
 // there is something to show.
 export function createOrphanPanel(deps) {
   const { h, replace, api, json } = deps;
@@ -291,6 +304,7 @@ export function createOrphanPanel(deps) {
   }
 
   async function discard(o) {
+    if (!deps.confirm(discardConfirmText(o))) return;
     state.busy = true; state.notice = null; paint();
     try {
       const r = await api(orphanPath(o), { method: "DELETE" });

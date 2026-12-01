@@ -314,6 +314,60 @@ fn the_hosts_physical_cdrom_drive_is_a_tie() {
 }
 
 #[test]
+fn only_the_hardware_rng_is_a_tie() {
+    for (v, tied) in [
+        ("/dev/hwrng", true),
+        ("source=/dev/hwrng,max_bytes=0", true),
+        ("/dev/urandom", false),
+        ("source=/dev/random,period=100", false),
+    ] {
+        let p = prof(GuestKind::Qemu, json!({"rng0": v}));
+        assert_eq!(p.is_tied(), tied, "{v}");
+    }
+}
+
+#[test]
+fn sev_and_tdx_need_a_host_cpu_feature() {
+    for k in ["amd-sev", "intel-tdx"] {
+        let om = [k.to_string()];
+        let c = cfg(json!({"memory": "1024"}));
+        let p = profile(&GuestFacts {
+            kind: GuestKind::Qemu,
+            config: Some(&c),
+            lxc_keys: &[],
+            omitted: &om,
+            ha: false,
+            replicated: false,
+        });
+        assert_eq!(keys(&p), [k]);
+        assert!(p.is_tied());
+    }
+}
+
+#[test]
+fn an_unrecognised_key_makes_the_guest_unknown() {
+    for kind in [GuestKind::Qemu, GuestKind::Lxc] {
+        let om = ["(unrecognised)".to_string()];
+        let c = cfg(json!({"memory": "1024"}));
+        let p = profile(&GuestFacts {
+            kind,
+            config: Some(&c),
+            lxc_keys: &[],
+            omitted: &om,
+            ha: false,
+            replicated: false,
+        });
+        assert!(p.is_unknown(), "{kind:?}");
+        match p {
+            Profile::Unknown { reasons } => {
+                assert!(reasons[0].reason.contains("does not know"))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn unknown_is_denied_for_automatic_placement_and_open_to_a_preflight() {
     let p = Profile::Unknown {
         reasons: vec![Tie {
