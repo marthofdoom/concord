@@ -44,6 +44,8 @@ pub struct Store {
     pub cp: PathBuf,
     pub margin: u64,
     pub host: Box<dyn Host>,
+    /// How a bind's xattrs are read when it is listed or snapshotted.
+    pub(crate) read_xattrs: fsops::XattrReader,
     lock: Mutex<()>,
 }
 
@@ -165,6 +167,7 @@ impl Store {
             cp,
             margin,
             host,
+            read_xattrs: fsops::xattrs,
             lock: Mutex::new(()),
         }
     }
@@ -422,10 +425,12 @@ impl Store {
             let checked = fsops::check_bind_dir(&b.source, &self.root);
             let (refusal, bytes) = match checked {
                 Err(e) => (Some(e), None),
-                Ok(p) if size.contains(&b.index) => match fsops::manifest(&p) {
-                    Ok(m) => (None, Some(m.bytes())),
-                    Err(e) => (Some(e), None),
-                },
+                Ok(p) if size.contains(&b.index) => {
+                    match fsops::manifest_with(&p, self.read_xattrs) {
+                        Ok(m) => (None, Some(m.bytes())),
+                        Err(e) => (Some(e), None),
+                    }
+                }
                 Ok(_) => (None, None),
             };
             out.push(BindInfo {
@@ -482,7 +487,7 @@ impl Store {
         let mut need = 0u64;
         for m in &req.mounts {
             let p = self.bind_dir(&all, vmid, m.index, &m.source)?;
-            let man = fsops::manifest(&p).map_err(Refused)?;
+            let man = fsops::manifest_with(&p, self.read_xattrs).map_err(Refused)?;
             need = need.saturating_add(man.bytes());
             srcs.push((m, p));
         }
@@ -619,27 +624,36 @@ impl Store {
             }
             targets.push((m.index, src));
         }
+        // Every copy is made and checked before the first exchange, so a
+        // refusal leaves all the binds as they were.
+        let mut made: Vec<(u16, PathBuf, PathBuf, u64)> = Vec::new();
+        let drop_made = |made: &[(u16, PathBuf, PathBuf, u64)]| {
+            for (_, _, tmp, _) in made {
+                let _ = fs::remove_dir_all(tmp);
+            }
+        };
         for (index, src) in targets {
             let tmp = fsops::sibling(&src, "restore", id)
                 .ok_or_else(|| Internal("bind has no parent".into()))?;
             if fs::symlink_metadata(&tmp).is_ok() {
                 // Left by a restore cut short; after an exchange it holds
                 // the bind's previous content, so it is kept, not deleted.
-                self.set_aside(&mut meta, &src, &tmp)?;
-            }
-            let copy = self.snap_dir(vmid, id).join(format!("mp{index}"));
-            let want = self.stored_manifest(vmid, id, index)?;
-            fsops::copy_tree(&self.cp, &copy, &tmp).map_err(Internal)?;
-            match fsops::manifest(&tmp) {
-                Ok(got) if got == want => {}
-                other => {
-                    let _ = fs::remove_dir_all(&tmp);
-                    return Err(Internal(format!(
-                        "the restored copy of mp{index} does not match the snapshot ({})",
-                        other.err().unwrap_or_else(|| "content differs".into())
-                    )));
+                if let Err(e) = self.set_aside(&mut meta, &src, &tmp) {
+                    drop_made(&made);
+                    return Err(e);
                 }
             }
+            let checked = self.restored_copy(vmid, id, index, &src, &tmp);
+            match checked {
+                Ok(bytes) => made.push((index, src, tmp, bytes)),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp);
+                    drop_made(&made);
+                    return Err(e);
+                }
+            }
+        }
+        for (index, src, tmp, bytes) in made {
             fsops::exchange(&tmp, &src)
                 .map_err(|e| Internal(format!("exchanging {}: {e}", src.display())))?;
             let kept = self.set_aside(&mut meta, &src, &tmp)?;
@@ -648,7 +662,7 @@ impl Store {
                 id,
                 mount = index,
                 source = %src.display(),
-                bytes = want.bytes(),
+                bytes,
                 replaced = %kept.display(),
                 "bind restored"
             );
@@ -664,6 +678,52 @@ impl Store {
             )));
         }
         Ok(meta)
+    }
+
+    /// Copies the snapshot of mp`index` to `tmp`, beside the bind `src`, and
+    /// checks it: equal to the stored manifest, every entry with the
+    /// bcachefs options its directory passes down, and none weaker than the
+    /// source had. Returns the bytes copied.
+    fn restored_copy(
+        &self,
+        vmid: u32,
+        id: &str,
+        index: u16,
+        src: &Path,
+        tmp: &Path,
+    ) -> Result<u64, AgentError> {
+        let copy = self.snap_dir(vmid, id).join(format!("mp{index}"));
+        let want = self.stored_manifest(vmid, id, index)?;
+        fsops::copy_tree(&self.cp, &copy, tmp).map_err(Internal)?;
+        let got = fsops::manifest(tmp).and_then(|got| match want.difference(&got) {
+            Some(why) => Err(why),
+            None => Ok(got),
+        });
+        let got = got.map_err(|why| {
+            Internal(format!(
+                "the restored copy of mp{index} does not match the snapshot ({why})"
+            ))
+        })?;
+        fsops::check_inherited(tmp, &got)
+            .map_err(|e| Internal(format!("the restored copy of mp{index}: {e}")))?;
+        let parent = tmp
+            .parent()
+            .ok_or_else(|| Internal("bind has no parent".into()))?;
+        let fs_default = |name: &str| fsops::fs_option(parent, name);
+        let changes = fsops::option_changes(&want, &got, parent, &fs_default)
+            .map_err(|e| Refused(format!("mp{index} ({}): {e}", src.display())))?;
+        if !changes.is_empty() {
+            tracing::warn!(
+                vmid,
+                id,
+                mount = index,
+                source = %src.display(),
+                changed = changes.len(),
+                first = %changes[..changes.len().min(5)].join("; "),
+                "the restored bind takes other bcachefs options from the directory it is in"
+            );
+        }
+        Ok(want.bytes())
     }
 
     /// Removes the snapshot and what its restores set aside.

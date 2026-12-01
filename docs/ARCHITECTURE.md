@@ -107,17 +107,58 @@ because host paths cannot be read through the API. Its shape:
   store, a tree with another filesystem mounted inside, a running guest (asked of
   `pct status`, before and after the copy), and a store without room for a full
   copy plus a margin (1 GiB by default).
-- The copy is GNU `cp -dR --preserve=mode,ownership,timestamps,links,xattr
+- The copy is GNU `cp -dR --preserve=mode,ownership,timestamps,links
   --sparse=auto --reflink=auto`: on every PVE host, it keeps hardlinks, holes,
-  symlinks as symlinks, POSIX ACLs and xattrs, and reflinks where it can. The
-  attributes are named, not `-a`, because `--preserve=all` does not fail when an
-  xattr is lost. Then both trees are walked into a manifest (type, mode
-  including setuid/sticky, owner, size, file mtime, link target, device number,
-  every xattr, hardlink groups, SHA-256 of every file) and must be equal; the
-  manifest is stored with the copy.
-- A restore copies the snapshot to a sibling of the bind on its own filesystem,
-  checks it against the stored manifest, and swaps it in with one
-  `renameat2(RENAME_EXCHANGE)`, so the bind path never stops existing. What it
+  symlinks as symlinks, POSIX ACLs, and reflinks where it can. The attributes
+  are named, not `-a`, because `--preserve=all` does not fail when one is lost.
+  The agent then sets every other stored xattr itself, and removes any the new
+  entry inherited that the source lacks (a parent's default ACL). Xattrs a
+  filesystem synthesizes rather than stores are not copied or compared: today
+  that is bcachefs's `bcachefs_effective.*`, the options an inode inherits,
+  which bcachefs lists on whatever is created under a directory with options
+  and which `cp --preserve=xattr` failed to set on any other filesystem.
+  bcachefs's `bcachefs.*` (options set on that inode itself) are compared: only
+  an explicit set adds them, never creation, so a tree that has them can be
+  copied only to a bcachefs store. A new bcachefs inode takes its options from
+  its directory when it is created, and an option set on a directory later
+  does not reach what is already in it, so the agent creates every directory
+  of the copy itself, with its own options, before `cp` fills it. Then both
+  trees are walked into a manifest (type, mode including setuid/sticky, owner,
+  size, file mtime, link target, device number, every stored xattr, hardlink
+  groups, SHA-256 of every file) and must be equal; the manifest is stored with
+  the copy, and synthesized names in a manifest stored by 0.2.x are ignored
+  when it is compared. On bcachefs, every entry of the copy must also carry
+  the options its directory passes down (apart from its own), and the top
+  those of the directory it was made in. The effective values are not compared
+  with the source's: an entry keeps the values it was created with, so a
+  source older than its parent's options differs from any fresh copy of it.
+- A tree with an explicit `bcachefs.casefold` or `bcachefs.inodes_32bit` is
+  refused when it is sized (`list` with `size`) or snapshotted: bcachefs accepts them only on an
+  empty directory, and setting them can turn on an incompatible feature of the
+  store's filesystem.
+- A restore copies every bind of the snapshot to a sibling of the bind on its
+  own filesystem and checks each against the stored manifest before the first
+  is swapped in, each with one `renameat2(RENAME_EXCHANGE)`, so a refusal
+  leaves every bind as it was and the bind path never stops existing. The
+  restored copy takes its bcachefs options from the bind's parent as it is
+  now. The manifest records the source's effective options, and a restore that
+  would lower `data_replicas`, turn `data_checksum` to `none`, or turn
+  `nocow` or `erasure_code` on is refused, so a parent given fewer replicas
+  since the snapshot cannot silently weaken the bind. An option an entry does
+  not list follows the filesystem's own value, which the agent reads from
+  sysfs (the name `FS_IOC_GETFSSYSFSPATH` gives, then `options/<name>`), so a
+  bind left at the default under a parent raised since restores. Only what
+  the parent passes down is judged: an entry under a directory of the
+  snapshot that sets the option gets that directory's value (a hardlinked
+  file, created under whichever of its names `cp` reached first, counts as
+  that only if its value is what such a directory sets). The refusal
+  names the entry and the option and tells the owner to raise that option on
+  the bind's parent to a value that passes (the restored copy takes it from
+  there when it is created), one value per option that passes every refused
+  entry, or none if no value does; it never asks for a lower one. A changed
+  compression or target, a raise, another checksum type, or erasure coding
+  turned off (bcachefs sizes its parity from `data_replicas`, so as many
+  failures are survived) is logged. What it
   replaced stays beside the bind (`.<name>.concord-replaced-<id>-<n>`) until the
   snapshot is deleted. A bind that is itself a mount point is refused, since its
   parent is another filesystem. Snapshot ids are chosen by the caller and

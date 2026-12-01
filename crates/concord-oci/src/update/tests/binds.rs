@@ -410,6 +410,36 @@ async fn a_failed_bind_restore_stops_the_guest_and_can_be_finished() {
     assert!(b.guest_running());
 }
 
+/// After a refused bind restore someone started the guest again on the new
+/// image; once the agent is fixed, recover and rollback both shut it down
+/// before the restore, as a first rollback does.
+#[tokio::test]
+async fn a_failed_bind_restore_resumes_after_the_guest_was_started_again() {
+    for again in ["recover", "rollback"] {
+        let b = bworld();
+        b.run().await.unwrap();
+        b.new_image_writes();
+        b.agent.s().fail_restore = true;
+        let e = b.rollback().await.unwrap_err();
+        assert!(matches!(e, UpdateError::RollbackFailed { .. }), "{e}");
+        // As the owner's `pct start` would: PVE and the agent both see it.
+        b.w.s().guests.get_mut(&T).unwrap().running = true;
+        *b.running.lock().unwrap() = true;
+        b.agent.s().fail_restore = false;
+        let out = if again == "recover" {
+            b.recover().await
+        } else {
+            b.rollback().await
+        }
+        .unwrap();
+        assert!(matches!(out, Outcome::RolledBack(_)), "{again}: {out:?}");
+        assert_eq!(b.content(), "v1", "{again}");
+        assert_eq!(b.w.t()["rootfs"], json!(format!("{OLD_ROOT},size=4G")));
+        assert!(b.guest_running(), "{again}");
+        assert!(!b.w.journal(), "{again}: finished");
+    }
+}
+
 /// PVE keeps a bind source as typed, so the config may say `/x/` where the
 /// operator says `/x`, or the other way round; both are the same bind, and
 /// the journal and the agent get one spelling.

@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Host agent: a configuration bind on bcachefs, under a directory with
+  bcachefs options (compression and the like), could not be restored: the
+  restored copy reported the inherited options as `bcachefs_effective.*`
+  xattrs, which the snapshot did not have, and the rollback stopped with "the
+  restored copy of mpN does not match the snapshot". The same xattrs made `cp`
+  fail to snapshot such a bind into a store on another filesystem. The agent
+  now copies xattrs itself, leaves out the synthesized `bcachefs_effective.*`
+  when copying and comparing (including in manifests stored by 0.2.x), and
+  removes what a restored entry inherits that the snapshot lacks, such as a
+  parent's default ACL. A mismatch now names the first entry that differs.
+- Host agent, bcachefs: a file under a directory with its own options
+  (`data_replicas`, `compression`) kept, in the copy, the options of wherever
+  the copy was made, because the directory's options were set after its
+  contents were copied. The agent now creates each directory with its options
+  before filling it, checks that every copied entry carries the options its
+  directory passes down, and refuses a restore that would lower
+  `data_replicas`, drop `data_checksum` to `none`, turn `nocow` on or change
+  `erasure_code` because the bind's parent has other options than when the
+  snapshot was taken; the refusal says which option to raise on that parent.
+  An option the source left at the filesystem's default is compared with the
+  filesystem's own value, read from sysfs. A restore now checks every bind
+  before putting back any.
+- Host agent: a bind with an explicit `bcachefs.casefold` or
+  `bcachefs.inodes_32bit` anywhere in it is refused up front; bcachefs accepts
+  them only on an empty directory.
+- An update stuck at `rollback-failed` resumes with `concordctl oci recover`
+  (or `oci rollback`) once the agent is upgraded; a guest started again in
+  the meantime is shut down for the restore, as before.
+
 ## 0.2.2 (2026-11-30)
 
 Every OCI update now takes its own protected backup, `deploy.sh --enroll` sets
