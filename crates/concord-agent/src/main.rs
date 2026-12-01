@@ -144,10 +144,10 @@ async fn run(path: &Path) -> anyhow::Result<()> {
         facts: Arc::new(HostFactsSource::new(c.required_modules.clone())),
     });
     let listener = tokio::net::TcpListener::bind(c.listen).await?;
-    tracing::info!(version = concord_core::VERSION, listen = %c.listen, store = %c.store.display(), "concord-agent serving");
+    tracing::info!(version = concord_core::VERSION, listen = %c.listen, store = %c.store.display(), allow = ?c.allow, "concord-agent serving");
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        r = serve(listener, tokio_rustls::TlsAcceptor::from(Arc::new(tls)), app) => r,
+        r = serve(listener, tokio_rustls::TlsAcceptor::from(Arc::new(tls)), app, c.allow.clone()) => r,
         _ = term.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     }

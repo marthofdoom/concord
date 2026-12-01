@@ -48,7 +48,26 @@ openssl) case "$*" in
 	base64) cat >/dev/null; printf 'A%.0s' {1..43}; echo = ;;
 	*) cat ;;
 	esac ;;
-curl) read -r hdr; url=${*: -1}
+ip) case "$*" in
+	*'route get'*) [[ -n ${NOROUTE:-} ]] || echo "${*: -1} dev vmbr0 src 192.0.2.11 uid 0" ;;
+	*'addr show'*) printf '1: lo    inet 127.0.0.1/8 scope host lo\n2: vmbr0    inet 192.0.2.11/24 scope global vmbr0\n' ;;
+	esac ;;
+curl) url=${*: -1}
+	# The Concord server: the request is kept for the test to read, and the
+	# answer is what SRV says.
+	if [[ $url == https://192.0.2.20:8010/api/v1/enrol/* ]]; then
+		o=; prev=; for a in "$@"; do [[ $prev == -o ]] && o=$a; prev=$a; done
+		cat >"$T/srv-${url##*/}.json"
+		case ${SRV:-ok} in
+		ok) if [[ $url == */claim ]]; then echo '{"host":"pve1","updates_enabled":true,"source":"enrolled","replaced":false}'; else echo '{"host":"pve1","removed":true}'; fi >"$o"; printf 200 ;;
+		refuse) echo '{"error":"the server could not reach the host agent","code":"agent_unreachable"}' >"$o"; printf 422 ;;
+		busy) echo '{"error":"the update of guest 120 is in progress","code":"update_in_progress"}' >"$o"; printf 409 ;;
+		gone) echo '{"error":"no enrolment with this key","code":"bad_key"}' >"$o"; printf 401 ;;
+		down) exit 7 ;;
+		esac
+		exit 0
+	fi
+	read -r hdr
 	case $url in
 	*:8006/api2/json/version) [[ $hdr == "header = \"Authorization: $A=$UPD!update=$(cat "$D/secret" 2>/dev/null)\"" ]] && printf 200 || printf 401 ;;
 	*:8017/v1/binds/0) [[ $hdr == "header = \"Authorization: Bearer $(cat "$T/agenttok" 2>/dev/null)\"" ]] && printf 404 || printf 401 ;;
@@ -94,7 +113,7 @@ pveum) case "$*" in
 esac
 S
 chmod +x "$T/bin/stub"
-for c in id uname hostname systemd-detect-virt systemctl pct timeout getent runuser openssl curl pvesh pveum; do ln -s stub "$T/bin/$c"; done
+for c in id uname hostname systemd-detect-virt systemctl pct timeout getent runuser openssl curl pvesh pveum ip; do ln -s stub "$T/bin/$c"; done
 export PATH="$T/bin:$PATH"
 
 # The agent: prints its fingerprint, and a token when it has none or rotates.
@@ -118,7 +137,7 @@ release() { # a release directory as downloaded: no executable bits
 	sums
 }
 reset() {
-	rm -rf -- "${T:?}/db" "${T:?}/log" "${T:?}/root" "${T:?}/home/alice" "${T:?}/secrets" "${T:?}/agenttok"
+	rm -rf -- "${T:?}/db" "${T:?}/log" "${T:?}/root" "${T:?}/home/alice" "${T:?}/secrets" "${T:?}/agenttok" "${T:?}"/srv-*.json
 	mkdir -p "$T/db/users" "$T/db/roles" "$T/db/pools" "$T/root/etc/pve" "$T/home/alice"
 	: >"$T/db/acl"; printf '120 lxc node1\n121 lxc node1\n122 qemu node1\n123 lxc node1\n' >"$T/db/guests"
 	echo 'Sys.Audit,VM.Audit' >"$T/db/roles/PVEAuditor"
@@ -401,5 +420,112 @@ D --unenroll --updates || fail "unenroll --updates: $(cat "$T/err")"
 [[ -e $T/db/users/$MON ]] || fail "the container's user was touched"
 rm "$T/db/users/$MON"; nothing
 ok "with a Concord container's token here too, --unenroll asks which, and --updates leaves that token alone"
+
+# --enroll --server: the same enrolment, then the Concord server is told, once.
+S=https://192.0.2.20:8010
+CODE=abcde-fghjk-mnpqr-stvwx
+SV=(--server "$S" --server-fingerprint "$FP")
+reset
+D --enroll "${SV[@]}" --dry-run </dev/null || fail "server dry run: $(cat "$T/err")"
+nothing; [[ ! -e $T/srv-claim.json ]] || fail "a dry run sent something"
+grep -q 'listen on 192.0.2.11' "$T/out" && grep -q 'DRY-RUN: send the one-time code' "$T/out" || fail "dry run does not show the agent address and the send: $(cat "$T/out")"
+grep -q 'listen 192.0.2.11:8017, allow = \["192.0.2.20", "192.0.2.11"\]' "$T/out" || fail "dry run does not show the agent's new config: $(cat "$T/out")"
+D --enroll --server "$S" --server-fingerprint "$(printf 'CD:%.0s' {1..31})CD" <<<"$CODE" && fail "enrolled with a server that is not the one pinned"
+grep -q 'not the server meant' "$T/err" || fail "pin refusal: $(cat "$T/err")"
+nothing
+D --enroll "${SV[@]}" <<<"not a code" && fail "took a malformed code"
+grep -q 'not an enrolment code' "$T/err" || fail "code refusal: $(cat "$T/err")"
+nothing
+NOROUTE=1 D --enroll "${SV[@]}" <<<"$CODE" && fail "enrolled with no route to the server"
+grep -q 'no route to 192.0.2.20; pass --agent-address' "$T/err" || fail "route refusal: $(cat "$T/err")"
+D --enroll "${SV[@]}" --agent-address 198.51.100.7 <<<"$CODE" && fail "took an --agent-address this host does not have"
+nothing
+SRV=refuse D --enroll "${SV[@]}" --add-guest 120 <<<"$CODE" && fail "went on after the server refused"
+grep -q 'refused the enrolment (422 agent_unreachable): the server could not reach the host agent' "$T/err" || fail "server refusal not shown: $(cat "$T/err")"
+nothing; [[ ! -s $T/db/members-concord-update ]] || fail "guest left in the pool after the server refused"
+no_secret_shown
+ok "--server: a dry run sends nothing; a wrong pin, a bad code, no route or a refusal by the server changes nothing"
+
+reset
+D --enroll "${SV[@]}" --add-guest 120 <<<"$CODE" || fail "server enroll: $(cat "$T/err")"
+no_secret_shown
+j=$T/srv-claim.json
+v() { perl -MJSON::PP -e 'open my $f, "<", $ARGV[1] or die; local $/; my $d = decode_json(<$f>); print $d->{$ARGV[0]} // ""' "$1" "$j"; }
+[[ $(v code) == ABCDEFGHJKMNPQRSTVWX ]] || fail "code not normalised: $(v code)"
+[[ $(v update_secret) == "$(cat "$T/db/secret")" && $(v agent_token) == "$(cat "$T/agenttok")" ]] || fail "the secrets sent are not the host's"
+[[ $(v agent_url) == https://192.0.2.11:8017 && $(v agent_fingerprint) == "$FP" && $(v api_fingerprint) == "$FP" ]] || fail "agent or API identity: $(cat "$j" | tr -d '\n' | sed 's/"[a-z_]*\(secret\|token\|key\|code\)":"[^"]*"//g')"
+[[ $(v node) == node1 && $(v pool) == concord-update && $(v scratch_vmid_first) == 99990 && $(v backup_storage) == local && $(v token_id) == "$U!update" ]] || fail "update settings sent"
+grep -q '"scratch_vmid_first":99990' "$j" || fail "scratch range not sent as a number"
+[[ $(v key) =~ ^[0-9a-f]{64}$ && $(cat "$R/var/lib/concord-enroll/server.key") == "$(v key)" ]] || fail "removal key not kept"
+[[ $(stat -c %a "$R/var/lib/concord-enroll/server.key") == 600 ]] || fail "removal key not 0600"
+for l in "server=$S" "server_fp=$FP" 'server_host=pve1' 'guest=120'; do grep -qx -- "$l" "$R/var/lib/concord-enroll/state" || fail "state lacks $l"; done
+grep -q '^listen = "192.0.2.11:8017"$' "$R/etc/concord-agent/agent.toml" && grep -q '^allow = \["192.0.2.20", "192.0.2.11"\]$' "$R/etc/concord-agent/agent.toml" || fail "agent not on the server's route: $(cat "$R/etc/concord-agent/agent.toml")"
+grep -qxF 'agent_url = "https://192.0.2.11:8017"' "$C/node1.toml" || fail "client config not on the agent's new address"
+grep -q 'as host pve1' "$T/out" || fail "output does not name the host: $(cat "$T/out")"
+ok "--server: the code, secrets, settings and agent identity go to the pinned server once; the agent listens on the route to it and accepts only it and this host"
+
+rm "$T/srv-claim.json"
+D --enroll --add-guest 121 </dev/null || fail "add a guest to a server-enrolled host: $(cat "$T/err")"
+[[ ! -e $T/srv-claim.json ]] || fail "a plain rerun sent to the server"
+grep -qx "server=$S" "$R/var/lib/concord-enroll/state" || fail "a plain rerun dropped the server's record"
+D --enroll --rotate </dev/null && fail "rotated tokens the server would not get"
+grep -q "rerun with --server $S" "$T/err" || fail "rotate refusal: $(cat "$T/err")"
+D --enroll --server https://192.0.2.21:8010 --server-fingerprint "$FP" <<<"$CODE" && fail "moved to another server"
+grep -q 'enrolled with the Concord server https://192.0.2.20:8010' "$T/err" || fail "second server refusal: $(cat "$T/err")"
+D --enroll --server "$S" <<<"$CODE" || fail "re-enrol with the recorded pin: $(cat "$T/err")"
+[[ -e $T/srv-claim.json ]] || fail "re-enrol sent nothing"
+ok "--server: reruns keep the server's record; a rotation needs --server; another server needs --unenroll first"
+
+SRV=down D --unenroll --updates && fail "unenrolled while the server could not be told"
+grep -q 'could not reach https://192.0.2.20:8010' "$T/err" || fail "down refusal: $(cat "$T/err")"
+[[ -e $T/db/users/$U ]] || fail "removed the token although the server was not told"
+SRV=busy D --unenroll --updates && fail "unenrolled while the server has an update in flight"
+grep -q 'would not remove host pve1 (409 update_in_progress)' "$T/err" || fail "busy refusal: $(cat "$T/err")"
+D --unenroll --updates --dry-run || fail "dry unenroll: $(cat "$T/err")"
+grep -q 'DRY-RUN: remove host pve1 from the Concord server' "$T/out" || fail "dry unenroll does not show the server step"
+k=$(cat "$R/var/lib/concord-enroll/server.key")
+D --unenroll --updates || fail "server unenroll: $(cat "$T/err")"
+grep -q "\"key\":\"$k\"" "$T/srv-release.json" && grep -q '"host":"pve1"' "$T/srv-release.json" || fail "release did not send the kept key"
+grep -q '"force":false' "$T/srv-release.json" || fail "release asked for force"
+: >"$T/db/members-concord-update"; nothing
+no_secret_shown
+reset
+D --enroll "${SV[@]}" <<<"$CODE" || fail "enroll again: $(cat "$T/err")"
+SRV=gone D --unenroll --updates || fail "unenroll when the server holds nothing: $(cat "$T/err")"
+grep -q 'removed there already' "$T/out" || fail "gone message: $(cat "$T/out")"
+nothing
+reset
+D --enroll "${SV[@]}" <<<"$CODE" || fail "enroll again: $(cat "$T/err")"
+SRV=down D --unenroll --updates --force || fail "forced unenroll with the server down: $(cat "$T/err")"
+grep -q 'remove host pve1 in Concord' "$T/out" || fail "forced unenroll does not say what is left: $(cat "$T/out")"
+nothing
+ok "--unenroll --updates removes the server's record first, with the kept key; refuses while it cannot, unless --force"
+
+reset
+FAIL="node1.toml 600" D --enroll "${SV[@]}" <<<"$CODE" && fail "succeeded with the client config unwritable"
+[[ ! -e $T/srv-claim.json ]] || fail "told the server before the host was ready"
+nothing
+reset
+# A failure after the server has the host: the record is taken back.
+mkdir -p "$R/var/lib/concord-enroll/state.new"
+D --enroll "${SV[@]}" <<<"$CODE" && fail "succeeded with the state unwritable"
+[[ -e $T/srv-claim.json && -e $T/srv-release.json ]] || fail "the server's new record was not taken back"
+grep -q 'removed host pve1 from the Concord server again' "$T/err" || fail "the take-back is not reported: $(cat "$T/err")"
+k=$(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print decode_json(<$f>)->{key}' "$T/srv-claim.json")
+grep -q "\"key\":\"$k\"" "$T/srv-release.json" || fail "took it back with another key"
+rm -r "$R/var/lib/concord-enroll"
+nothing
+reset
+D --enroll </dev/null || fail "local enroll: $(cat "$T/err")"
+cp "$R/etc/concord-agent/agent.toml" "$T/agent.before"; rm -rf "$T/c.local"; cp -a "$C" "$T/c.local"
+SRV=refuse D --enroll "${SV[@]}" <<<"$CODE" && fail "went on after the server refused"
+cmp -s "$R/etc/concord-agent/agent.toml" "$T/agent.before" || fail "the agent was not put back on loopback: $(cat "$R/etc/concord-agent/agent.toml")"
+diff -r "$C" "$T/c.local" >/dev/null || fail "the client config was not put back: $(cat "$T/out" "$T/err")"
+[[ -e $T/db/users/$U ]] || fail "a refusal removed the earlier enrolment's token"
+D --enroll "${SV[@]}" <<<"$CODE" || fail "server enroll of a local enrolment: $(cat "$T/err")"
+grep -q 'the host agent listens on 192.0.2.11:8017 (was 127.0.0.1:8017)' "$T/out" || fail "move not reported: $(cat "$T/out")"
+[[ $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print decode_json(<$f>)->{update_secret}' "$T/srv-claim.json") == "$(cat "$T/db/secret")" ]] || fail "the kept secret was not sent"
+ok "--server: a local enrolment moves its agent to the server's route; a refusal puts it back"
+ok "--server: a failure undoes the run, the server's record included"
 
 echo "all host-enroll tests passed"

@@ -236,12 +236,12 @@ impl Oci {
                 Err(e) => End::failed(e),
             };
         }
-        let u: &Updater = match self.host(host).map(|h| &h.updates) {
+        let u: Arc<Updater> = match self.updates(host) {
             Some(Ok(u)) => u,
             Some(Err(why)) => return End::failed(format!("updates are off on {host}: {why}")),
             None => return End::failed(format!("no host {host}")),
         };
-        let mut o = match self.options(host, u, node, vmid) {
+        let mut o = match self.options(host, &u, node, vmid) {
             Ok(o) => o,
             Err(e) => return End::failed(e),
         };

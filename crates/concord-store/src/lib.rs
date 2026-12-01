@@ -25,6 +25,7 @@ use concord_oci::{DeployedImage, Digest, ImageRecords, RecordError};
 use concord_placement::{Rule, RuleKind, Source};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 pub use samples::{
     free_space, FsSpace, Pruned, Rollup, SampleStore, EVENT_KEEP_SECS, RAW_SECS, ROLLUP_KEEP_SECS,
@@ -132,6 +133,27 @@ const MIGRATIONS: &[&str] = &[
         first_seen INTEGER NOT NULL,
         rules_version INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (host, vmid)
+    );",
+    // 3: hosts enrolled for updates by `deploy.sh --enroll --server`. The
+    // update token's secret and the agent's token are kept here, in this
+    // 0600 file; the enrolment key only as its SHA-256.
+    "CREATE TABLE enrolments (
+        host TEXT PRIMARY KEY,
+        node TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        update_secret TEXT NOT NULL,
+        pool TEXT NOT NULL,
+        scratch_vmid_first INTEGER NOT NULL,
+        scratch_vmid_last INTEGER NOT NULL,
+        template_storage TEXT NOT NULL,
+        backup_storage TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        agent_url TEXT NOT NULL,
+        agent_fingerprint TEXT NOT NULL,
+        agent_token TEXT NOT NULL,
+        key_sha256 TEXT NOT NULL,
+        enrolled_at INTEGER NOT NULL,
+        enrolled_by TEXT NOT NULL
     );",
 ];
 
@@ -272,6 +294,42 @@ pub struct Job {
     pub error: Option<String>,
 }
 
+/// A host enrolled for updates: what `[hosts.updates]` would say, with the
+/// two secrets the secrets file would hold. Printing it shows no secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Enrolment {
+    pub host: String,
+    pub node: String,
+    pub token_id: String,
+    pub update_secret: Zeroizing<String>,
+    pub pool: String,
+    pub scratch_vmid_first: u32,
+    pub scratch_vmid_last: u32,
+    pub template_storage: String,
+    pub backup_storage: String,
+    pub platform: String,
+    pub agent_url: String,
+    pub agent_fingerprint: String,
+    pub agent_token: Zeroizing<String>,
+    /// Hex SHA-256 of the key the host keeps to remove its own enrolment.
+    pub key_sha256: String,
+    pub enrolled_at: u64,
+    /// Who made the code it was enrolled with.
+    pub enrolled_by: String,
+}
+
+impl std::fmt::Debug for Enrolment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Enrolment")
+            .field("host", &self.host)
+            .field("node", &self.node)
+            .field("token_id", &self.token_id)
+            .field("pool", &self.pool)
+            .field("agent_url", &self.agent_url)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What importing one record did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Imported {
@@ -333,6 +391,9 @@ fn limit(n: usize) -> i64 {
 const JOB_COLUMNS: &str = "id, kind, host, vmid, state, user, started_at, ended_at, result, error";
 const EVENT_COLUMNS: &str =
     "host, vmid, at, kind, result, detail, backup, parked, error, job, user";
+const ENROLMENT_COLUMNS: &str = "host, node, token_id, update_secret, pool, scratch_vmid_first, \
+    scratch_vmid_last, template_storage, backup_storage, platform, agent_url, agent_fingerprint, \
+    agent_token, key_sha256, enrolled_at, enrolled_by";
 const IMAGE_COLUMNS: &str =
     "reference, index_digest, platform_digest, config_digest, template_volid, recorded_at";
 
@@ -368,8 +429,11 @@ impl Store {
 
     fn init(path: &Path, mut conn: Connection) -> Result<Store, StoreError> {
         // FULL: a write the API answered for survives a power cut.
+        // secure_delete: a removed enrolment's secrets are overwritten, not
+        // left in a free page of the file.
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;
+             PRAGMA secure_delete = ON;",
         )?;
         migrate(path, &mut conn, MIGRATIONS)?;
         Ok(Store {
@@ -1163,6 +1227,65 @@ impl Store {
             .collect()
     }
 
+    // Enrolments.
+
+    /// Adds the host's enrolment, or replaces the one it has.
+    pub fn put_enrolment(&self, e: &Enrolment) -> Result<(), StoreError> {
+        self.conn().execute(
+            &format!(
+                "INSERT OR REPLACE INTO enrolments ({ENROLMENT_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+            ),
+            params![
+                e.host,
+                e.node,
+                e.token_id,
+                e.update_secret.as_str(),
+                e.pool,
+                e.scratch_vmid_first,
+                e.scratch_vmid_last,
+                e.template_storage,
+                e.backup_storage,
+                e.platform,
+                e.agent_url,
+                e.agent_fingerprint,
+                e.agent_token.as_str(),
+                e.key_sha256,
+                int(e.enrolled_at),
+                e.enrolled_by
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn enrolment(&self, host: &str) -> Result<Option<Enrolment>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {ENROLMENT_COLUMNS} FROM enrolments WHERE host = ?1"),
+                params![host],
+                enrolment_row,
+            )
+            .optional()?)
+    }
+
+    pub fn enrolments(&self) -> Result<Vec<Enrolment>, StoreError> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ENROLMENT_COLUMNS} FROM enrolments ORDER BY host"
+        ))?;
+        let rows = st.query_map([], enrolment_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether there was one to remove.
+    pub fn remove_enrolment(&self, host: &str) -> Result<bool, StoreError> {
+        let n = self
+            .conn()
+            .execute("DELETE FROM enrolments WHERE host = ?1", params![host])?;
+        Ok(n > 0)
+    }
+
     /// Jobs a previous run of the server left running: it stopped while they
     /// ran. Each is marked failed, with an event in its guest's history.
     pub fn fail_interrupted(&self, at: u64) -> Result<Vec<Job>, StoreError> {
@@ -1470,6 +1593,27 @@ fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         progress: Vec::new(),
         result: r.get(8)?,
         error: r.get(9)?,
+    })
+}
+
+fn enrolment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Enrolment> {
+    Ok(Enrolment {
+        host: r.get(0)?,
+        node: r.get(1)?,
+        token_id: r.get(2)?,
+        update_secret: Zeroizing::new(r.get(3)?),
+        pool: r.get(4)?,
+        scratch_vmid_first: vmid_of(r.get(5)?),
+        scratch_vmid_last: vmid_of(r.get(6)?),
+        template_storage: r.get(7)?,
+        backup_storage: r.get(8)?,
+        platform: r.get(9)?,
+        agent_url: r.get(10)?,
+        agent_fingerprint: r.get(11)?,
+        agent_token: Zeroizing::new(r.get(12)?),
+        key_sha256: r.get(13)?,
+        enrolled_at: secs(r.get(14)?),
+        enrolled_by: r.get(15)?,
     })
 }
 

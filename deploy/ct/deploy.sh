@@ -5,7 +5,8 @@
 unset SSLKEYLOGFILE
 # A variable the caller exported stays exported when it is assigned, and a local
 # one inherits that. These hold secrets or what comes with them.
-unset -v secret rec rest j out token_id tok old_tokens fp name api_address re BASH_REMATCH
+unset -v secret rec rest j out token_id tok old_tokens fp name api_address re BASH_REMATCH \
+	enrol_code srv_secret srv_agent srv_key
 # Create, upgrade or add hosts to a Concord container. Run as root on a Proxmox
 # host; see usage below and docs/DEPLOY.md.
 #
@@ -26,6 +27,7 @@ mode=create name= api_address= install=concord keep= rotate=0 replace=0 force=0
 creating=0 workdir= stage= snap=
 storages=() pool= tmpl_storage= node=
 install_given=0 for_user= add_guest= scratch= rotate_all=0 updates=0 backup_storage=
+server= server_fp= agent_address=
 
 die() { echo "error: $*" >&2; exit 1; }
 # In --enroll fd 1 is stderr by the time this is used; the record is on fd 3.
@@ -44,8 +46,10 @@ usage() {
 		'deploy.sh --upgrade N --template concord-X-amd64.tar.xz' \
 		'deploy.sh --enroll [--add-guest N] [--for-user USER] [--storage S]... [--template-storage T]' \
 		'    [--backup-storage S] [--pool NAME] [--scratch-vmids FIRST-LAST] [--rotate]' \
-		'    (OCI updates on this host, from a checked release directory; see docs/DEPLOY.md)' \
-		'deploy.sh --unenroll --updates [--force]   (undoes --enroll)' \
+		'    [--server https://ADDR[:PORT] [--server-fingerprint FP] [--agent-address ADDR]]' \
+		'    (OCI updates on this host, from a checked release directory; see docs/DEPLOY.md;' \
+		'    with --server, also run by that Concord server: the one-time code is read from stdin)' \
+		'deploy.sh --unenroll --updates [--force]   (undoes --enroll, and the server'"'"'s record of it)' \
 		'deploy.sh --enroll --name NAME --api-address ADDR [--install ID] [--rotate-token] [--force]' \
 		'deploy.sh --add-host N [--replace]   (reads the record of --enroll on stdin)' \
 		'deploy.sh --remove-host N NAME' \
@@ -88,6 +92,9 @@ while (($#)); do
 	--add-guest) add_guest=$2; shift 2 ;;
 	--scratch-vmids) scratch=$2; shift 2 ;;
 	--backup-storage) backup_storage=$2; shift 2 ;;
+	--server) server=$2; shift 2 ;;
+	--server-fingerprint) server_fp=$2; shift 2 ;;
+	--agent-address) agent_address=$2; shift 2 ;;
 	--rotate) rotate_all=1; shift ;;
 	--updates) updates=1; shift ;;
 	--keep) keep=$2; shift 2 ;;
@@ -110,6 +117,8 @@ if [[ $mode == enroll && -z $name$api_address ]]; then mode=host_enroll; fi
 [[ -z $scratch || $mode == host_enroll ]] || die "--scratch-vmids goes with --enroll"
 [[ -z $backup_storage || $mode == host_enroll ]] || die "--backup-storage goes with --enroll"
 [[ -z $for_user || $mode == host_enroll || $mode == unenroll ]] || die "--for-user goes with --enroll or --unenroll"
+[[ -z $server_fp$agent_address || -n $server ]] || die "--server-fingerprint and --agent-address go with --server"
+[[ -z $server || $mode == host_enroll || $mode == unenroll ]] || die "--server goes with --enroll (for OCI updates) or --unenroll --updates"
 if ((updates)); then
 	[[ $mode == unenroll ]] || die "--updates goes with --unenroll"
 	((!install_given)) || die "--updates and --install name different things; choose one"
@@ -128,13 +137,15 @@ host_enroll | host_unenroll) tools="pveum pvesh perl od paste curl timeout opens
 *) tools="pveum curl perl timeout openssl" ;;
 esac
 if [[ $mode == create && -z $config$secrets ]]; then tools+=" pveum perl timeout openssl ip lxc-info nsenter"; fi
+if [[ $mode == host_enroll && -n $server ]]; then tools+=" ip getent"; fi
 for t in $tools flock; do command -v "$t" >/dev/null || die "missing command: $t"; done
 case $mode in
 create | upgrade) [[ -n $template && -f $template ]] || die "--template FILE (built by build-template.sh) is required" ;;
 add | remove) [[ $vmid =~ ^[1-9][0-9]{2,8}$ ]] || die "bad VMID" ;;
 esac
-# Only the record reader needs stdin, and only --enroll's record is for stdout.
-[[ $mode == add || $mode == create || $mode == upgrade ]] || exec </dev/null
+# Only the record reader needs stdin, and --enroll --server's code (read and
+# closed first thing there); only --enroll's record is for stdout.
+[[ $mode == add || $mode == create || $mode == upgrade || ($mode == host_enroll && -n $server && $dry == 0) ]] || exec </dev/null
 if [[ $mode == enroll || $mode == update_token ]]; then exec 3>&1 1>&2; fi
 
 # ------------------------------------------------- PVE user, token, record
@@ -1111,25 +1122,42 @@ state_get() { # key -> values, one per line
 }
 
 # Run as the last thing done; nothing to undo once it is set.
-role_topup=0 enr_role_topped=0
+role_topup=0 enr_role_topped=0 enr_agent_reconf=0 enr_cfg_rewritten=0 agent_old_listen= agent_old_allow=
 enr_done=0 enr_agent_new=0 enr_ctl_new=0 enr_tok_new=0 enr_guest_new= enr_files=() enr_state_new=0 enr_jdir_new=0
 enroll_undo() {
 	trap '' HUP INT TERM PIPE
 	set +e
 	((enr_done)) && return 0
-	if ((upd_created_user || ${#upd_created_roles[@]} || enr_role_topped || enr_agent_new || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || ${#enr_files[@]})) ||
+	if ((upd_created_user || ${#upd_created_roles[@]} || enr_role_topped || enr_agent_new || enr_agent_reconf || enr_claimed || enr_cfg_rewritten || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || ${#enr_files[@]})) ||
 		[[ -n $upd_created_pool$enr_guest_new ]]; then
 		say "failed; undoing what this run did"
 	fi
 	if [[ -n $enr_guest_new && " $(pool_members "$pool" 2>/dev/null) " == *" $enr_guest_new "* ]]; then
 		pveum pool modify "$pool" --vms "$enr_guest_new" --delete 1 </dev/null >/dev/null 2>&1 || echo "could not take guest $enr_guest_new out of pool $pool" >&2
 	fi
+	# The server's record was the last thing made, so it is the first undone:
+	# with the key this run sent, which it has not stored yet.
+	if ((enr_claimed)); then
+		if [[ $srv_key =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$srv_key" >"$workdir/undo.key" &&
+			(ENR_KEY=$workdir/undo.key srv_release "$srv_name" 0 && [[ $srv_status == 200 ]]); then
+			echo "removed host $srv_name from the Concord server again" >&2
+		else
+			echo "could not remove host $srv_name from the Concord server $server: remove it there (Hosts, or concordctl enrol remove $srv_name)" >&2
+		fi
+	fi
 	((enr_state_new)) && rm -rf -- "$ENR_DIR"
 	if ((${#enr_files[@]})); then as_user rm -f -- "${enr_files[@]}" || echo "could not remove ${enr_files[*]}" >&2; fi
+	if ((enr_cfg_rewritten)); then
+		printf '%s\n' "$cfg_text" | user_write "$cfg" 600 || echo "could not put $cfg back as it was" >&2
+	fi
 	((enr_jdir_new)) && as_user rmdir -- "$jdir"
 	((enr_ctl_new)) && { rm -f -- "$CTL_BIN" || echo "could not remove $CTL_BIN" >&2; }
 	if ((enr_agent_new)); then
 		bash "$workdir/rel/concord-agent-install.sh" --remove >/dev/null 8>&- 9>&- || echo "could not remove the agent; run concord-agent-install.sh --remove" >&2
+	elif ((enr_agent_reconf)); then
+		bash "$workdir/rel/concord-agent-install.sh" --binary "$workdir/rel/concord-agent" --listen "$agent_old_listen" \
+			--allow "${agent_old_allow:-none}" >/dev/null 8>&- 9>&- ||
+			echo "could not put the agent back on $agent_old_listen; set listen in $AGENT_CONF and restart it" >&2
 	fi
 	if ((enr_role_topped)); then
 		pveum role modify "$UPD_ROLE" --privs "$UPD_PRIVS_OLD" </dev/null >/dev/null 2>&1 || echo "could not take Pool.Audit off role $UPD_ROLE" >&2
@@ -1151,6 +1179,99 @@ resolve_user() {
 	home=$(cut -d: -f6 <<<"$pw")
 	[[ $home =~ ^/[A-Za-z0-9._/-]+$ && -d $home ]] || die "$for_user's home ($home) is not a plain existing directory"
 	cfgdir=$home/.config/concord
+}
+
+# ---- the Concord server (--server). The host tells it, once, what its
+# [hosts.updates] and secrets file would hold, so nobody copies them; it is
+# pinned by its certificate's fingerprint, and the request is authorised by a
+# one-time code an admin made in Concord for this host. The host keeps a key
+# (root's, ENR_KEY) that lets it remove that record again, and nothing else.
+ENR_KEY=$ENR_DIR/server.key
+srv_host= srv_port= srv_ip= srv_status= srv_err= srv_name= enr_claimed=0
+srv_parse() { # URL -> srv_host, srv_port; server becomes https://HOST:PORT
+	local r=${1#https://}
+	[[ $1 == https://?* ]] || die "--server takes https://ADDRESS[:PORT] (the Concord server, as this host reaches it)"
+	r=${r%/}
+	if [[ $r == *:* ]]; then srv_host=${r%:*} srv_port=${r##*:}; else srv_host=$r srv_port=8010; fi
+	((${#srv_host} <= 253)) && [[ $srv_host =~ ^($IPV4_RE|$DNS_RE)$ ]] || die "--server: use an IPv4 address or a DNS name"
+	[[ $srv_port =~ ^[1-9][0-9]{0,4}$ ]] && ((srv_port <= 65535)) || die "--server: bad port"
+	server=https://$srv_host:$srv_port
+}
+ipv4_ok() { # address
+	local o
+	[[ $1 =~ ^$IPV4_RE$ ]] || return 1
+	for o in ${1//./ }; do ((10#$o <= 255)) && [[ $o == 0 || $o != 0* ]] || return 1; done
+}
+# The address the server's connections come from, as this host sees them: for
+# a server in a container on this host's bridge, or on the same LAN, its own.
+srv_resolve() {
+	if [[ $srv_host =~ ^[0-9.]+$ ]]; then
+		ipv4_ok "$srv_host" || die "--server: not an IPv4 address"
+		srv_ip=$srv_host
+	else
+		srv_ip=$(getent ahostsv4 "$srv_host" | awk 'NR == 1 { print $1 }')
+		ipv4_ok "$srv_ip" || die "--server: $srv_host has no IPv4 address"
+	fi
+}
+# The source address of this host's route to the server: the agent listens
+# there, on the network the server reaches the host through, and nowhere else.
+route_src() { # address
+	ip -4 -o route get "$1" 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n1
+}
+has_ipv4() { # address: whether this host has it
+	ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); print $4 }' | grep -Fqx -- "$1"
+}
+srv_pin() { # -> the fingerprint the server presents now
+	local pem
+	pem=$(served_cert "$srv_host:$srv_port") || return 1
+	printf '%s\n' "$pem" | cert_fp
+}
+# POSTs the JSON on stdin to the server, only if it still presents the pinned
+# certificate. Sets srv_status, the answer is in $workdir/srv.out; or returns 1
+# with srv_err. Nothing secret is an argument.
+srv_post() { # path
+	local pem got pin
+	srv_status= srv_err=
+	rm -f -- "$workdir/srv.out"
+	pem=$(served_cert "$srv_host:$srv_port") || { srv_err="no TLS certificate from $server"; return 1; }
+	got=$(printf '%s\n' "$pem" | cert_fp) || { srv_err="cannot read the certificate of $server"; return 1; }
+	[[ $got == "$server_fp" ]] || { srv_err="$server now presents certificate $got, not $server_fp, which it was pinned to; nothing was sent"; return 1; }
+	pin=$(printf '%s\n' "$pem" | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64) || pin=
+	[[ $pin =~ ^[A-Za-z0-9+/]{43}=$ ]] || { srv_err="cannot read the key of $server"; return 1; }
+	srv_status=$(curl -q -sS -o "$workdir/srv.out" -w '%{http_code}' --noproxy '*' --proto '=https' --max-time 60 \
+		-k --pinnedpubkey "sha256//$pin" -H 'Content-Type: application/json' --data-binary @- "$server$1" 8>&- 9>&-) ||
+		{ srv_status= srv_err="could not reach $server"; return 1; }
+	[[ $srv_status =~ ^[1-5][0-9][0-9]$ ]] || { srv_status= srv_err="no answer from $server"; return 1; }
+}
+# Removes this host's record from the server, with the key it kept.
+srv_release() { # name force -> srv_post's result
+	local k
+	k=$(cat -- "$ENR_KEY" 2>/dev/null) || k=
+	[[ $k =~ ^[0-9a-f]{64}$ ]] || { srv_err="$ENR_KEY, the key to the server's record, is missing"; return 1; }
+	printf '%s\n' "$k" | perl -MJSON::PP -e 'chomp(my $k = <STDIN>);
+		print JSON::PP->new->canonical->encode({ host => $ARGV[0], key => $k, force => ($ARGV[1] ? JSON::PP::true : JSON::PP::false) })' -- "$1" "$2" \
+		>"$workdir/release.json" || { srv_err="cannot write the request"; return 1; }
+	srv_post /api/v1/enrol/release <"$workdir/release.json"
+}
+# The server's words, printable and short: they are shown, never run.
+srv_said() {
+	json 'my $e = ref $d eq "HASH" ? ($d->{error} // "no message") : "no message";
+		$e =~ s/[^\x20-\x7e]/?/g; print substr($e, 0, 500)' <"$workdir/srv.out" 2>/dev/null || echo "an answer that is not JSON"
+}
+srv_code() { json 'print ref $d eq "HASH" ? ($d->{code} // "") : ""' <"$workdir/srv.out" 2>/dev/null | tr -cd 'a-z_'; }
+CODE_RE='^[0-9A-HJKMNP-TV-Z]{20}$'
+read_code() {
+	local c
+	if [[ -t 0 ]]; then
+		printf 'Enrolment code for this host, from Concord (input hidden): ' >&2
+		IFS= read -rs c || c=
+		echo >&2
+	else
+		IFS= read -r c || [[ -n $c ]] || c=
+	fi
+	c=${c//[[:space:]-]/} c=${c^^}
+	[[ $c =~ $CODE_RE ]] || die "that is not an enrolment code: make one in Concord for this host (20 letters and digits), and give it on stdin or when asked"
+	enrol_code=$c
 }
 
 if [[ $mode == unenroll ]] && ((!install_given)); then
@@ -1176,6 +1297,41 @@ fi
 if [[ $mode == host_enroll ]]; then
 	trap 'rc=$?; ((rc == 0)) || enroll_undo; rm -rf -- "$workdir"; exit $rc' EXIT
 	lock_pve
+	s_server=$(state_get server | head -n1)
+	if [[ -n $server ]]; then
+		# Before anything changes: which server, pinned how, and where the
+		# agent listens for it. Then the code, and stdin is closed.
+		srv_parse "$server"
+		[[ -z $s_server || $s_server == "$server" ]] ||
+			die "this host is enrolled with the Concord server $s_server; --unenroll --updates first to move it to $server"
+		srv_resolve
+		got=$(srv_pin) || die "no TLS certificate from $server: is that the Concord server, as this host reaches it?"
+		if [[ -n $server_fp ]]; then
+			server_fp=${server_fp^^}
+			[[ $server_fp =~ ^$FP_RE$ ]] || die "--server-fingerprint takes AA:BB:... (SHA-256), as Concord shows it"
+			[[ $got == "$server_fp" ]] || die "$server presents certificate $got, not $server_fp (--server-fingerprint): not the server meant, or something is in between"
+		elif [[ -n $s_server && $got == "$(state_get server_fp | head -n1)" ]]; then
+			server_fp=$got
+		elif { : </dev/tty; } 2>/dev/null; then
+			printf '%s presents the certificate\n  %s\nIs that the fingerprint Concord shows (with the code)? [y/N] ' "$server" "$got" >/dev/tty
+			IFS= read -r a </dev/tty || a=
+			[[ $a == [yY] || $a == [yY][eE][sS] ]] || die "not confirmed; nothing was changed"
+			server_fp=$got
+		else
+			die "no terminal to confirm $server's certificate $got on: pass --server-fingerprint FP, as Concord shows it with the code"
+		fi
+		if [[ -n $agent_address ]]; then
+			ipv4_ok "$agent_address" && has_ipv4 "$agent_address" || die "--agent-address $agent_address is not an IPv4 address of this host"
+		else
+			agent_address=$(route_src "$srv_ip")
+			ipv4_ok "$agent_address" || die "this host has no route to $srv_ip; pass --agent-address ADDR, its address on the network the server reaches it through"
+		fi
+		agent_allow=$srv_ip
+		[[ $agent_address == "$srv_ip" ]] || agent_allow+=,$agent_address
+		say "Concord server $server, certificate $server_fp; the host agent is to listen on $agent_address (this host's address on its route to the server; --agent-address changes it) and accept connections from ${agent_allow//,/ and } only"
+		((dry)) || read_code
+		exec </dev/null
+	fi
 	release_check
 	resolve_user
 	[[ -n $node ]] || node=$(uname -n) node=${node%%.*}
@@ -1255,6 +1411,10 @@ if [[ $mode == host_enroll ]]; then
 		for s in "${storages[@]}" "$tmpl_storage"; do [[ $s =~ ^$NAME_RE$ ]] || die "bad storage name $s"; done
 		check_update_grants
 		tok_state=new
+	fi
+	[[ -z $server || $tok_state != hand ]] || die "$UPD_USERID was enrolled by hand ($hand); the server needs the tokens --enroll keeps: rerun with --rotate to enrol it fully"
+	if [[ -n $s_server && -z $server ]] && ((rotate_all)); then
+		die "this host is enrolled with the Concord server $s_server: rerun with --server $s_server and a new code, so that the server gets the new tokens"
 	fi
 	if [[ $tok_state == hand ]]; then
 		[[ -f $AGENT_CONF ]] || die "$UPD_USERID was enrolled by hand ($hand), without the host agent; rerun with --rotate to enrol it fully (a new token, and a config written by --enroll)"
@@ -1358,7 +1518,22 @@ if [[ $mode == host_enroll ]]; then
 	# ---- the host agent, installed from the checked copy
 	agent_token=
 	iargs=(--binary "$workdir/rel/concord-agent")
-	((agent_present)) || iargs+=(--listen 127.0.0.1:8017)
+	agent_old_listen= agent_old_allow= enr_agent_reconf=0
+	if ((agent_present)); then
+		agent_old_listen=$(sed -n 's/^listen = "\(.*\)"$/\1/p' "$AGENT_CONF")
+		agent_old_allow=$(sed -n 's/^allow = \[\(.*\)\]$/\1/p' "$AGENT_CONF" | tr -d '" ')
+	fi
+	if [[ -n $server ]]; then
+		aport=8017
+		[[ ${agent_old_listen##*:} =~ ^[0-9]{1,5}$ ]] && aport=${agent_old_listen##*:}
+		iargs+=(--listen "$agent_address:$aport" --allow "$agent_allow")
+		if ((agent_present)) && [[ $agent_old_listen != "$agent_address:$aport" || $agent_old_allow != "$agent_allow" ]]; then
+			((dry)) || enr_agent_reconf=1
+			changes+=("the host agent listens on $agent_address:$aport (was ${agent_old_listen:-?}) and accepts only ${agent_allow//,/ and }")
+		fi
+	elif ((!agent_present)); then
+		iargs+=(--listen 127.0.0.1:8017)
+	fi
 	((agent_rotate)) && iargs+=(--rotate-token)
 	((dry)) && iargs+=(--dry-run)
 	agent_was=absent
@@ -1390,6 +1565,8 @@ if [[ $mode == host_enroll ]]; then
 	if ((!agent_present)) && [[ -z $agent_token ]] && ((!dry)); then die "the new agent gave no token"; fi
 	listen=127.0.0.1:8017
 	[[ ! -f $AGENT_CONF ]] || listen=$(sed -n 's/^listen = "\(.*\)"$/\1/p' "$AGENT_CONF")
+	# A dry run changed nothing; what it would write names the new address.
+	if ((dry)) && [[ -n $server ]]; then listen=$agent_address:$aport; fi
 	ahost=${listen%:*} aport=${listen##*:}
 	[[ $aport =~ ^[0-9]{1,5}$ ]] || die "cannot read the agent's port from $AGENT_CONF"
 	case $ahost in 0.0.0.0 | "[::]" | "::" | "") ahost=127.0.0.1 ;; esac
@@ -1418,6 +1595,17 @@ if [[ $mode == host_enroll ]]; then
 		ctl_hash=
 	elif [[ -z $s_ctl ]]; then
 		ctl_hash=
+	fi
+
+	# ---- what the server is sent: the secrets as they are now, before the
+	# client config's writing clears them
+	if [[ -n $server ]] && ((!dry)); then
+		srv_secret=$secret
+		[[ -n $srv_secret ]] || srv_secret=$(as_user cat -- "$sec_file") || die "cannot read $sec_file"
+		[[ $srv_secret =~ ^$UUID_RE$ ]] || die "$sec_file does not hold a token secret; rerun with --rotate"
+		srv_agent=$agent_token
+		[[ -n $srv_agent ]] || srv_agent=$(as_user cat -- "$tok_file") || die "cannot read $tok_file"
+		[[ $srv_agent =~ $AGENT_TOKEN_RE ]] || die "$tok_file does not hold an agent token; rerun with --rotate"
 	fi
 
 	# ---- the client config and its secrets, written as the user
@@ -1458,6 +1646,7 @@ if [[ $mode == host_enroll ]]; then
 				printf '%s\n' "$new_cfg" | sed 's/^/DRY-RUN:   /'
 			else
 				((cfg_ours)) || enr_files+=("$cfg")
+				((!cfg_ours)) || enr_cfg_rewritten=1
 				printf '%s\n' "$new_cfg" | user_write "$cfg" 600 || die "could not write $cfg"
 			fi
 			((cfg_ours)) && changes+=("updated $cfg") || changes+=("wrote $cfg")
@@ -1494,13 +1683,49 @@ if [[ $mode == host_enroll ]]; then
 		fi
 	fi
 
-	if [[ $new_state != "$(cat "$ENR_STATE" 2>/dev/null)" ]]; then
+	# ---- the Concord server: told last, once everything here is in place
+	if [[ -n $server ]]; then
+		if ((dry)); then
+			echo "DRY-RUN: send the one-time code (read from stdin), the update settings above, the update token's secret, the agent's URL $agent_url, fingerprint and token, and a new removal key to $server"
+		else
+			srv_key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+			[[ $srv_key =~ ^[0-9a-f]{64}$ ]] || die "no randomness"
+			printf '%s\n' "$enrol_code" "$srv_secret" "$srv_agent" "$srv_key" | perl -MJSON::PP -e '
+				chomp(my @s = <STDIN>); my %a = @ARGV;
+				$a{$_} += 0 for qw(scratch_vmid_first scratch_vmid_last);
+				@a{qw(code update_secret agent_token key)} = @s;
+				print JSON::PP->new->canonical->encode(\%a)' -- \
+				node "$node" api_fingerprint "$fp" token_id "$UPD_USERID!$UPD_TOKEN" pool "$pool" \
+				scratch_vmid_first "$s_first" scratch_vmid_last "$s_last" template_storage "$tmpl_storage" \
+				backup_storage "$backup_storage" platform "$platform" agent_url "$agent_url" agent_fingerprint "$agent_fp" \
+				>"$workdir/claim.json" || die "cannot write the request"
+			enrol_code= srv_secret= srv_agent=
+			srv_post /api/v1/enrol/claim <"$workdir/claim.json" || { rm -f -- "$workdir/claim.json"; die "$srv_err"; }
+			rm -f -- "$workdir/claim.json"
+			[[ $srv_status == 200 ]] || die "the Concord server refused the enrolment ($srv_status $(srv_code)): $(srv_said)"
+			srv_name=$(json 'print $d->{host} // ""' <"$workdir/srv.out") || srv_name=
+			[[ $srv_name =~ ^$NAME_RE$ ]] || die "the Concord server's answer names no host"
+			enr_claimed=1
+			changes+=("enrolled with the Concord server $server as host $srv_name, which runs its updates from now on")
+		fi
+	fi
+	# The server's record, as this run left it or as it was.
+	if [[ -n $server ]]; then
+		new_state+=$'\n'"server=$server"$'\n'"server_fp=$server_fp"$'\n'"server_host=${srv_name:-HOST}"
+	elif [[ -n $s_server ]]; then
+		new_state+=$'\n'"server=$s_server"$'\n'"server_fp=$(state_get server_fp | head -n1)"$'\n'"server_host=$(state_get server_host | head -n1)"
+	fi
+	if [[ $new_state != "$(cat "$ENR_STATE" 2>/dev/null)" ]] || ((enr_claimed)); then
 		if ((dry)); then
 			echo "DRY-RUN: record the enrolment in $ENR_STATE"
 		else
 			[[ -d $ENR_DIR ]] || enr_state_new=1
 			install -d -m 0700 "$ENR_DIR" && printf '%s\n' "$new_state" >"$ENR_STATE.new" && mv -f -- "$ENR_STATE.new" "$ENR_STATE" ||
 				die "could not write $ENR_STATE"
+			if ((enr_claimed)); then
+				printf '%s\n' "$srv_key" >"$ENR_KEY.new" && mv -f -- "$ENR_KEY.new" "$ENR_KEY" || die "could not write $ENR_KEY"
+				srv_key=
+			fi
 		fi
 	fi
 	if ((dry)); then echo "DRY-RUN: nothing was changed"; exit 0; fi
@@ -1519,6 +1744,19 @@ if [[ $mode == host_enroll ]]; then
   token    $UPD_USERID!$UPD_TOKEN on pool $pool, storages ${storages[*]}, templates on $tmpl_storage
   agent    $agent_url
   config   $t (and its secret files, 0600, $for_user's)
+NEXT
+	if [[ -n $server ]]; then
+		cat <<NEXT
+  server   $server runs this host's updates as host $srv_name (agent $agent_url, accepting only ${agent_allow//,/ and })
+
+Next, put a guest in the pool (root, once per guest), then adopt and update it in Concord:
+  sudo bash $rel/deploy.sh --enroll --add-guest VMID
+Undo all of it, the server's record included:
+  sudo bash $rel/deploy.sh --unenroll --updates
+NEXT
+		exit 0
+	fi
+	cat <<NEXT
 
 Next, as $for_user: put a guest in the pool (root, once per guest), then adopt it:
   sudo bash $rel/deploy.sh --enroll --add-guest VMID
@@ -1587,6 +1825,34 @@ if [[ $mode == host_unenroll ]]; then
 		fi
 	fi
 
+	# The Concord server's record goes first: while it stands, the server
+	# would go on using the token and agent this removes. It refuses while it
+	# has an update of this host in flight, as the checks above do here.
+	s_server=$(state_get server | head -n1)
+	if [[ -n $server ]]; then
+		srv_parse "$server"
+		[[ $server == "$s_server" ]] || die "this host is not enrolled with $server${s_server:+ (it is with $s_server)}"
+	fi
+	if [[ -n $s_server ]]; then
+		s_sname=$(state_get server_host | head -n1) server_fp=$(state_get server_fp | head -n1)
+		srv_parse "$s_server"
+		[[ $s_sname =~ ^$NAME_RE$ && $server_fp =~ ^$FP_RE$ ]] || die "$ENR_STATE does not say which host this is on $server"
+		if ((dry)); then
+			echo "DRY-RUN: remove host $s_sname from the Concord server $server"
+		elif srv_release "$s_sname" "$force"; then
+			case $srv_status in
+			200) say "removed host $s_sname from the Concord server $server" ;;
+			401) say "the Concord server $server holds no record of $s_sname made with this host's key (removed there already); going on" ;;
+			*)
+				((force)) || die "the Concord server would not remove host $s_sname ($srv_status $(srv_code)): $(srv_said)"
+				say "the Concord server would not remove host $s_sname ($srv_status $(srv_code)): $(srv_said); going on (--force): remove it there" ;;
+			esac
+		else
+			((force)) || die "$srv_err; the server still has host $s_sname. Try again, or pass --force and remove it in Concord (Hosts, or concordctl enrol remove $s_sname)"
+			say "$srv_err; going on (--force): remove host $s_sname in Concord"
+		fi
+	fi
+
 	for p in $pools; do
 		m=$(pool_members "$p") || die "cannot read pool $p"
 		if [[ $(pool_state "$p") == ours ]]; then
@@ -1648,6 +1914,7 @@ enroll)
 	exit 0
 	;;
 prune | unenroll)
+	[[ -z $server ]] || die "--server goes with --unenroll --updates (the OCI update enrolment)"
 	lock_pve
 	state=$(user_state) || die "cannot list users with pveum"
 	case $state in

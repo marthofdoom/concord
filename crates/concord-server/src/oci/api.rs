@@ -46,6 +46,7 @@ pub fn routes(oci: Arc<Oci>) -> Router {
         .route("/api/v1/oci/{host}/{vmid}/{action}", post(action))
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/jobs/{id}", get(job))
+        .merge(super::enrol::routes())
         .with_state(oci)
 }
 
@@ -88,7 +89,7 @@ fn body<T: DeserializeOwned + Default>(b: &Bytes) -> Result<T, Rej> {
 }
 
 fn guest_path(oci: &Oci, host: &str, vmid: &str) -> Result<u32, Rej> {
-    if oci.host(host).is_none() {
+    if !oci.knows(host) {
         return Err(Box::new(error(StatusCode::NOT_FOUND, "no such host")));
     }
     vmid.parse::<u32>()
@@ -97,8 +98,8 @@ fn guest_path(oci: &Oci, host: &str, vmid: &str) -> Result<u32, Rej> {
         .ok_or_else(|| Box::new(error(StatusCode::BAD_REQUEST, "the VMID must be a number")))
 }
 
-fn updater<'a>(oci: &'a Oci, host: &str) -> Result<&'a Updater, Rej> {
-    match oci.host(host).map(|h| &h.updates) {
+fn updater(oci: &Oci, host: &str) -> Result<Arc<Updater>, Rej> {
+    match oci.updates(host) {
         Some(Ok(u)) => Ok(u),
         Some(Err(why)) => Err(Box::new(coded(
             StatusCode::CONFLICT,
@@ -301,11 +302,11 @@ async fn adopt(
         Err(j) => return busy(&j),
     };
     if u.check_pool {
-        if let Err(why) = require_in_pool(u, vmid).await {
+        if let Err(why) = require_in_pool(&u, vmid).await {
             return coded(StatusCode::CONFLICT, "refused", why);
         }
     }
-    let o = match oci.options(&host, u, &node, vmid) {
+    let o = match oci.options(&host, &u, &node, vmid) {
         Ok(o) => o,
         Err(why) => return coded(StatusCode::CONFLICT, "refused", why),
     };
@@ -386,7 +387,7 @@ async fn binds(
     };
     // What the guest mounts now, read with the update token where there is
     // one: the inventory's copy may be a poll old, or withheld.
-    let config = match oci.host(&host).map(|h| &h.updates) {
+    let config = match oci.updates(&host) {
         Some(Ok(u)) => match read_config(u.api.as_ref(), &node, vmid).await {
             Ok(c) => Some(c),
             Err(e) => {
@@ -496,7 +497,7 @@ async fn plan(
     let u = tri!(updater(&oci, &host));
     let node = tri!(node(&oci, &host, vmid));
     let refused = |r: Vec<String>| Json(json!({ "ok": false, "refusals": r, "steps": [] }));
-    let mut o = match oci.options(&host, u, &node, vmid) {
+    let mut o = match oci.options(&host, &u, &node, vmid) {
         Ok(o) => o,
         Err(why) => return refused(vec![why]).into_response(),
     };
@@ -642,7 +643,7 @@ async fn action(
         }
         // A guest inside the scratch range is refused by the job itself.
         if kind == Kind::Update && !u.scratch.contains(&vmid) {
-            match elsewhere(u, &node, vmid).await {
+            match elsewhere(&u, &node, vmid).await {
                 Ok(None) => {}
                 Ok(Some(why)) => return coded(StatusCode::CONFLICT, "busy_elsewhere", why),
                 Err(e) => {

@@ -852,7 +852,13 @@ members (the guard confines every write to the pool anyway). A run: a
 "concord-scratch"`, a scratch range inside 9180-9189, both storages
 `concord-scratch`, and no `"<host>/update"` secret; then adopt, plan, update,
 rollback, update, commit and discard-parked a scratch OCI container through the
-API (curl) and `concordctl --host`.
+API (curl) and `concordctl --host`. A host enrolled with `deploy.sh --enroll --server` is
+treated the same way: the harness's host gets `Confined` with the agent it
+enrolled (its pool, scratch range and storages must lie inside the harness's,
+so enrol it with `--pool concord-scratch --storage concord-scratch
+--template-storage concord-scratch --scratch-vmids 9180-9183`), and every other
+enrolled host stays off. The server still checks the enrolled update token
+against PVE (a read) before it keeps the enrolment.
 
 ## Tear down and rebuild
 

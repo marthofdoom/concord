@@ -444,7 +444,9 @@ function kv(pairs) {
 
 function hostView(name) {
   const box = h("div");
-  return { title: "Host " + name, el: h("div", {}, h("p", { class: "crumb" }, link("#/hosts", "Hosts"), " / ", name), h("h1", { text: name }), box), update() {
+  const enrol = enrolCard(name);
+  return { title: "Host " + name, el: h("div", {}, h("p", { class: "crumb" }, link("#/hosts", "Hosts"), " / ", name), h("h1", { text: name }), box, enrol.el), update() {
+    enrol.update();
     const e = S.estate;
     if (!e) { replace(box, waitingView("the host")); return; }
     const x = e.hosts.find((y) => y.name === name);
@@ -473,6 +475,68 @@ function pressureSection(host) {
   const card = pressureCard(h, ctx, (w) => { S.pressureWindow = w; S.pressure = null; refresh(true); paint(); }, when);
   // The last good data stays on screen with its error beside it.
   return p && p.data && p.error ? h("div", {}, h("p", { class: "banner warn" }, "Pressure history could not be refreshed: " + p.error + ". What follows is the last answer."), card) : card;
+}
+
+// ---- OCI updates enrolment of one host (GET /api/v1/enrol) ----
+// Kept apart from the views above: it has its own fetch and its own state, and
+// the code it shows must survive the host view's repaint.
+const ENROL_REFRESH_S = 15;
+function enrolCard(name) {
+  const body = h("div");
+  const el = h("section", { class: "card", "aria-labelledby": "enrol-h" }, h("h2", { id: "enrol-h", text: "OCI updates" }), body);
+  let fetchedAt = 0, busy = false, data = null, err = null, made = null, makeErr = null;
+  async function load() {
+    busy = true;
+    try {
+      const r = await api("/api/v1/enrol");
+      const b = await json(r);
+      if (r.ok && b && Array.isArray(b.hosts)) { data = b; err = null; } else err = (b && b.error) || "HTTP " + r.status;
+    } catch (e) { if (e instanceof Unauthorized) return; err = "no answer from the controller"; }
+    finally { busy = false; fetchedAt = now(); }
+    render();
+  }
+  async function makeCode() {
+    makeErr = null; made = null; render();
+    try {
+      const r = await api("/api/v1/enrol/codes", { method: "POST", body: JSON.stringify({ host: name }) });
+      const b = await json(r);
+      if (r.status === 201 && b && typeof b.code === "string") made = b; else makeErr = (b && b.error) || "HTTP " + r.status;
+    } catch (e) { if (e instanceof Unauthorized) return; makeErr = "no answer from the controller"; }
+    render(); load();
+  }
+  function render() {
+    const x = data && data.hosts.find((y) => y.host === name);
+    if (!x) { replace(body, h("p", { class: err ? "err" : "muted", text: err ? "Cannot read enrolments: " + err : "Loading…" })); return; }
+    const e = x.enrolment;
+    const from = { config: "the configuration file", enrolled: "enrolment from the host", none: "not set up" }[x.source] || String(x.source);
+    const rows = [
+      ["Updates", x.updates_enabled ? badge({ cls: "ok", glyph: "●", text: "on" }) : h("span", {}, badge({ cls: "warn", glyph: "▲", text: "off" }), " ", String(x.reason || ""))],
+      ["Set up by", from],
+    ];
+    if (e) {
+      rows.push(["Node", String(e.node)], ["Pool", String(e.pool)], ["Scratch VMIDs", e.scratch_vmid_first + "–" + e.scratch_vmid_last],
+        ["Storages", "templates " + e.template_storage + ", backups " + e.backup_storage],
+        ["Host agent", h("span", { class: "mono", text: String(e.agent_url) + " " + String(e.agent_fingerprint) })],
+        ["Enrolled", fmtAgo(e.enrolled_at, now()) + " with a code from " + e.enrolled_by]);
+    }
+    const admin = S.user && S.user.role === "admin";
+    const parts = [kv(rows)];
+    if (x.configured_in_file) parts.push(h("p", { class: "muted small", text: "Its [hosts.updates] in the configuration file sets updates up here; an enrolment would be ignored." }));
+    else if (admin) {
+      parts.push(h("p", {}, h("button", { type: "button", onclick: makeCode }, e ? "Make a code to enrol it again" : "Make an enrolment code")));
+      if (makeErr) parts.push(h("p", { class: "err", text: "No code: " + makeErr }));
+      if (made) {
+        parts.push(h("div", { class: "banner warn" },
+          h("p", {}, "One-time code for ", h("strong", { text: name }), ", valid until " + new Date(made.expires_at * 1000).toLocaleTimeString() + ", once:"),
+          h("p", { class: "mono", text: String(made.code) }),
+          h("p", {}, "On the host, as root, in the release directory (correct the address if the host reaches this server at another one), run, and give the code when asked:"),
+          h("p", { class: "mono", text: String(made.command) }),
+          h("p", { class: "muted small", text: "Server certificate " + String(made.server_fingerprint || "(plain HTTP: none)") + ". The code is shown here only." })));
+      }
+    }
+    replace(body, parts);
+  }
+  return { el, update() { if (!busy && now() - fetchedAt >= ENROL_REFRESH_S) load(); } };
 }
 
 // ---- guests table ----

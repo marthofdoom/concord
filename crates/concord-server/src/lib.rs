@@ -64,6 +64,12 @@ pub fn router(state: AppState, auth: Arc<Auth>) -> Router {
 /// asks for, and what is public is the short list merged outside it. `/api` has
 /// a catch-all inside, so a path that does not exist is refused like any other.
 pub fn router_with(state: AppState, auth: Arc<Auth>, extra: Router) -> Router {
+    router_full(state, auth, extra, Router::new())
+}
+
+/// [`router_with`], and `public` routes that are not behind the gate: each
+/// authenticates its caller itself (host enrolment, with a one-time code).
+pub fn router_full(state: AppState, auth: Arc<Auth>, extra: Router, public: Router) -> Router {
     let gated = api_routes(state)
         .merge(extra)
         .route(
@@ -77,6 +83,7 @@ pub fn router_with(state: AppState, auth: Arc<Auth>, extra: Router) -> Router {
     let app = Router::new()
         .route("/healthz", get(healthz))
         .merge(ui::routes())
+        .merge(public)
         .merge(gated)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn(time_limit));

@@ -271,6 +271,11 @@ That is the whole setup. The run:
 5. prints what it did, the commands to adopt and update a guest, and the one
    command that undoes all of it.
 
+**With a Concord server** add `--server https://ADDRESS:8010` (the server's
+address as this host reaches it) to the same command, and the server runs this
+host's updates from then on. Nothing else is set up by hand: see [Through the
+Concord server](#through-the-concord-server).
+
 `--dry-run` shows every step and changes nothing. A run that fails part-way
 undoes what it made. Running it again is safe: on a host that is enrolled and
 matches, it says `already enrolled; nothing changed`. With a newer release it
@@ -336,9 +341,63 @@ token).
 
 ### Through the Concord server
 
-The setup below is by hand, and is a stopgap: one-step enrolment
-(`deploy.sh --enroll`) does not write the server's side yet. Making it do so
-is the next step, so that nobody copies tokens or reinstalls the agent by hand.
+**Enrol the host from the host.** The host must be one the server watches (a
+`[[hosts]]` entry: its own host from [Deploy](#deploy), others from [Add
+another host](#add-another-host)). Then:
+
+1. In Concord, as an admin, make a one-time code for the host: on the host's
+   page in the console (**Make an enrolment code**), or
+   `concordctl ... enrol code --host pve1`. It shows the code, the server's
+   certificate fingerprint, and the command to run.
+2. On the host, as root, in the release directory whose files passed
+   `sha256sum -c SHA256SUMS`:
+
+       sudo bash ./deploy.sh --enroll --server https://192.0.2.20:8010 \
+           --server-fingerprint AA:BB:...
+
+   and give the code when asked (or on stdin: `... <<<CODE`). The code is
+   never an argument, where other users of the host could read it.
+
+That is all. The run does everything `--enroll` does, and also:
+
+- pins the server by the fingerprint given (or, without
+  `--server-fingerprint`, shows the one the server presents and asks on the
+  terminal), before anything changes;
+- installs the host agent, or moves an installed one, onto the address of
+  this host's route to the server (`ip route get`), shown before anything
+  changes; `--agent-address ADDR` names another of this host's addresses. The
+  agent accepts connections from the server's address and the host's own only
+  (`allow` in `agent.toml`); every other connection is closed before TLS;
+- sends the server the code, the node, this host's API fingerprint, the update
+  token with its secret, the pool, scratch range, storages and platform, the
+  agent's URL, fingerprint and token, and a new key the host keeps (root-only,
+  in `/var/lib/concord-enroll/server.key`) to remove that record later.
+
+The code works once, for 15 minutes, and only for the host it was made for.
+The server checks that the host's API certificate is the one it pins for that
+host and the node is the one the inventory reports, then, from its own network,
+that PVE accepts the update token and that the agent answers with its token. It
+keeps nothing unless all of that holds; a refusal leaves the code usable for a
+corrected run, and the host's run undoes what it made. It keeps the secrets in
+its state store (`concord.db`, 0600), never in an answer or a log, and turns
+the host's updates on at once: the Updates page and `GET /api/v1/oci` show the
+host enabled, `source: "enrolled"`. A rerun of `--enroll` without `--server`
+(to add a guest, or upgrade) keeps the server's record; `--rotate` needs
+`--server` and a new code, so the server gets the new tokens. A host is
+enrolled with one server; moving it takes `--unenroll --updates` first.
+
+**Undo**, on the host: `sudo bash ./deploy.sh --unenroll --updates`. It removes
+the server's record first, with the key it kept, and stops if it cannot (the
+server is unreachable, or it has an update of the host in flight), unless
+`--force`. An admin can also remove a record in Concord (`concordctl enrol
+remove --host pve1`), which turns the host's updates off and leaves the token
+and agent on the host. `concordctl enrol status` lists every host, where its
+updates come from, its enrolment (never its secrets) and the unused codes.
+
+**By hand**, instead, the server's configuration file can name the host's
+updates itself, as below. A host with `[hosts.updates]` in the file is never
+enrolled: the file wins, codes for it are refused, and an enrolment kept from
+before is reported in the log and not used.
 
 **One Concord instance per host's updates.** Until one Concord instance is
 active and the others dormant (leases, state sync and roles: CON-16 to CON-18,
@@ -385,13 +444,14 @@ and in the secrets file (mode 0600):
 `CONCORD_UPDATE_TOKEN_<NAME>` and `CONCORD_AGENT_TOKEN_<NAME>` override the
 last two, as `CONCORD_TOKEN_<NAME>` does the first. These are the values of the
 target config `deploy.sh --enroll` writes for `concordctl`
-(`~/.config/concord/NODE.toml` and its two secret files): copy them over. That
-config reaches the API and the agent on the host's loopback; the server, in its
-own container, needs the host's address for both, and an agent listening on
-the address of the bridge the container reaches the host through
-(`concord-agent-install.sh --listen BRIDGE_ADDR:8017`, the host's address on
-that bridge). Do not let it listen on every interface: the agent runs as root
-and reads and writes host paths, and only the container needs to reach it. A host without `[hosts.updates]`, or whose
+(`~/.config/concord/NODE.toml` and its two secret files). That config reaches
+the API and the agent on the host's loopback; the server, in its own
+container, needs the host's address for both, and an agent listening on the
+address of the bridge the container reaches the host through
+(`concord-agent-install.sh --listen BRIDGE_ADDR:8017 --allow
+SERVER_ADDR,BRIDGE_ADDR`). Do not let it listen on every interface: the agent
+runs as root and reads and writes host paths, and only the server needs to
+reach it. A host without `[hosts.updates]` or an enrolment, or whose
 secrets are missing, shows `updates_enabled: false` and the reason, and the
 rest of Concord runs as before. `oci_check_interval_secs` (top level, default
 21600, 300 to 604800) is how often every adopted guest's reference is resolved
@@ -462,6 +522,13 @@ The API (every write needs an admin; each is in the audit log):
   (`busy_elsewhere`).
 - `GET /api/v1/jobs/ID`, `GET /api/v1/jobs?active=1`.
 - `POST /api/v1/oci/import` with a `concordctl` record file as its body.
+- `GET /api/v1/enrol`: each host's updates and enrolment, and (for admins)
+  the unused codes. `POST /api/v1/enrol/codes` `{"host"}`: a one-time code
+  (201 `{"code", "expires_at", "server_fingerprint", "command"}`).
+  `DELETE /api/v1/enrol/hosts/HOST[?force=1]`. Not behind the login, each
+  authorised by what it carries: `POST /api/v1/enrol/claim` (the code) and
+  `POST /api/v1/enrol/release` (the host's key), which `deploy.sh` sends.
+  Twenty wrong codes or keys in a minute pause both for the rest of it.
 
 With `concordctl`, name the host as the server's configuration does instead of
 giving `--target`:
@@ -791,7 +858,8 @@ and run `deploy/agent/install.sh --binary PATH` the same way.
 
 It installs `/usr/local/sbin/concord-agent` and `concord-agent.service`, writes
 `/etc/concord-agent/agent.toml` (0600; listen `0.0.0.0:8017` and store
-`/var/lib/concord-agent` by default; the store needs room for a full copy of the
+`/var/lib/concord-agent` by default; `--allow ADDR[,ADDR]` lists the only
+addresses it accepts connections from; the store needs room for a full copy of the
 configuration binds plus 1 GiB), makes the certificate and token, and starts the
 service. It prints the certificate fingerprint every run, and the token **once**:
 store it in a 0600 file for `concordctl --agent-token-file`; it is kept on the
@@ -802,8 +870,10 @@ To upgrade the agent, rerun the new release's installer the same way (or
 `deploy.sh --enroll` from the new release). It replaces the binary and restarts the service, and
 keeps the rest: the token (not shown again; the token file you stored stays
 valid), the certificate and so the fingerprint callers pin, `agent.toml`
-(`--listen` and `--store` are ignored once it exists), and the store with its
-bind snapshots. Upgrade the agent together with `concordctl`: a newer
+(`--store` is ignored once it exists), and the store with its bind snapshots.
+Given to an installed agent, `--listen` and `--allow` (`none`: any address)
+change its address and allow list in place, and restart it. Upgrade the agent
+together with `concordctl`: a newer
 `concordctl` may need the newer agent.
 
 ### Using the agent

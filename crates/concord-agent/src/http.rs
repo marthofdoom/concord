@@ -198,12 +198,31 @@ pub fn router(app: App) -> Router {
         .with_state(app)
 }
 
-/// Accepts TLS connections until the process is told to stop.
-pub async fn serve(listener: TcpListener, tls: TlsAcceptor, app: Router) -> anyhow::Result<()> {
+/// Whether a connection from `peer` is let in; an empty list lets in any.
+pub fn allowed(allow: &[std::net::IpAddr], peer: std::net::IpAddr) -> bool {
+    allow.is_empty()
+        || allow
+            .iter()
+            .any(|a| a.to_canonical() == peer.to_canonical())
+}
+
+/// Accepts TLS connections until the process is told to stop. A connection
+/// from an address `allow` does not list is closed before the handshake.
+pub async fn serve(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    app: Router,
+    allow: Vec<std::net::IpAddr>,
+) -> anyhow::Result<()> {
     // Callers are a handful of Concord instances; this only bounds a flood.
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         let (tcp, peer) = listener.accept().await?;
+        if !allowed(&allow, peer.ip()) {
+            tracing::info!(peer = %peer.ip(), "connection refused: not an allowed address");
+            drop(tcp);
+            continue;
+        }
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
         };
@@ -236,4 +255,21 @@ pub async fn serve(listener: TcpListener, tls: TlsAcceptor, app: Router) -> anyh
 pub fn test_peer(r: &mut Request, ip: &str) {
     r.extensions_mut()
         .insert(Peer(SocketAddr::new(ip.parse().unwrap(), 1)));
+}
+
+#[cfg(test)]
+mod allow_tests {
+    use super::allowed;
+
+    #[test]
+    fn only_listed_addresses_get_in_and_an_empty_list_lets_in_any() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let list = [ip("192.0.2.20"), ip("192.0.2.11")];
+        assert!(allowed(&list, ip("192.0.2.20")));
+        let mapped = std::net::Ipv4Addr::new(192, 0, 2, 11).to_ipv6_mapped();
+        assert!(allowed(&list, std::net::IpAddr::V6(mapped)));
+        assert!(!allowed(&list, ip("192.0.2.21")));
+        assert!(!allowed(&list, ip("127.0.0.1")));
+        assert!(allowed(&[], ip("198.51.100.1")));
+    }
 }

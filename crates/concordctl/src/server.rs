@@ -8,7 +8,8 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 use super::{
-    escape_json, request, sanitize, sanitize_lines, table, Cli, CtlError, OciCommand, UpdateArgs,
+    escape_json, request, sanitize, sanitize_lines, table, Cli, CtlError, EnrolCommand, OciCommand,
+    UpdateArgs,
 };
 
 /// How often a followed job is asked for its progress.
@@ -422,5 +423,118 @@ fn status_table(v: &Value) -> String {
         &["GUEST", "NAME", "REFERENCE", "STATE", "UPDATE"],
         rows,
     ));
+    out
+}
+
+fn when(v: &Value) -> String {
+    v.as_u64().map_or("-".into(), |t| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if t > now {
+            format!("in {}m", (t - now).div_ceil(60))
+        } else {
+            format!("{}m ago", (now - t) / 60)
+        }
+    })
+}
+
+/// `enrol` commands: the server's record of hosts enrolled from the host.
+pub(super) async fn enrol(cli: &Cli, cmd: &EnrolCommand) -> Result<String, CtlError> {
+    match cmd {
+        EnrolCommand::Status => {
+            let v = request(cli, Method::GET, "/api/v1/enrol", &[], None).await?;
+            if cli.json {
+                return pretty(&v);
+            }
+            Ok(enrol_text(&v))
+        }
+        EnrolCommand::Code { host } => {
+            let body = json!({ "host": host });
+            let v = request(cli, Method::POST, "/api/v1/enrol/codes", &[], Some(&body)).await?;
+            if cli.json {
+                return pretty(&v);
+            }
+            Ok(sanitize_lines(&[
+                format!("code      {}", str_of(&v, "code")),
+                format!("host      {}", str_of(&v, "host")),
+                format!("expires   {} (once used, it is spent)", when(&v["expires_at"])),
+                format!("server    fingerprint {}", str_of(&v, "server_fingerprint")),
+                String::new(),
+                "On that host, as root, in the release directory, run the command below and give the code when asked:".into(),
+                format!("  {}", str_of(&v, "command")),
+                "(The address is the one you reached the server at; use the one the host reaches it at.)".into(),
+            ]))
+        }
+        EnrolCommand::Remove { host, force } => {
+            let q: &[(&str, &str)] = if *force { &[("force", "1")] } else { &[] };
+            let v = request(
+                cli,
+                Method::DELETE,
+                &format!("/api/v1/enrol/hosts/{}", seg(host)),
+                q,
+                None,
+            )
+            .await?;
+            if cli.json {
+                return pretty(&v);
+            }
+            Ok(format!(
+                "removed the enrolment of {}; its updates are off. Its token and agent stay on the host: run deploy.sh --unenroll --updates there",
+                sanitize(host)
+            ))
+        }
+    }
+}
+
+fn enrol_text(v: &Value) -> String {
+    let rows = v["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let e = &h["enrolment"];
+            let updates = if h["updates_enabled"].as_bool() == Some(true) {
+                "on".to_string()
+            } else {
+                format!("off: {}", str_of(h, "reason"))
+            };
+            vec![
+                sanitize(&str_of(h, "host")),
+                sanitize(&str_of(h, "source")),
+                sanitize(&updates),
+                if e.is_object() {
+                    sanitize(&format!(
+                        "node {}, pool {}, agent {}, enrolled {} by {}",
+                        str_of(e, "node"),
+                        str_of(e, "pool"),
+                        str_of(e, "agent_url"),
+                        when(&e["enrolled_at"]),
+                        str_of(e, "enrolled_by")
+                    ))
+                } else {
+                    "-".into()
+                },
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut out = table(&["HOST", "FROM", "UPDATES", "ENROLMENT"], rows);
+    for u in v["unknown_hosts"].as_array().into_iter().flatten() {
+        out.push('\n');
+        out.push_str(&sanitize(&format!(
+            "enrolled but not in the configuration: {} (concordctl enrol remove --host {})",
+            str_of(u, "host"),
+            str_of(u, "host")
+        )));
+    }
+    for c in v["codes"].as_array().into_iter().flatten() {
+        out.push('\n');
+        out.push_str(&sanitize(&format!(
+            "unused code for {}, made by {}, expires {}",
+            str_of(c, "host"),
+            str_of(c, "created_by"),
+            when(&c["expires_at"])
+        )));
+    }
     out
 }

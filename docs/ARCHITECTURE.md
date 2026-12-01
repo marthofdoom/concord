@@ -792,7 +792,16 @@ its read-only one. What Concord must remember lives in a SQLite state store in
 the state directory (CON-14, the part updates need): image records, bind
 classes (keyed by the bind's host path, so a bind is asked about once and a
 changed source is asked about again), the last registry check, every guest's
-history, and jobs with their progress. Schema changes are numbered migrations,
+history, and jobs with their progress. A host can instead be enrolled from the
+host itself (`deploy.sh --enroll --server`): an admin makes a one-time code for
+that host in Concord, and the host sends what `[hosts.updates]` and the secrets
+file would hold to the server, pinned by its certificate. A code, not an admin's
+password typed on the host: it can do one thing, for one host, once, for
+minutes. The server checks the update token and reaches the host agent from its
+own network before it keeps them, keeps them in the store, and switches the
+host's updates on while it runs; the configuration file wins over an
+enrolment. The agent then listens on the host's address on its route to the
+server and accepts connections from the server and the host only. Schema changes are numbered migrations,
 each applied in one transaction with the version it reaches; a store newer
 than the binary is refused. The journals stay files in a journal directory
 beside it, because the crash safety above is built on them: each is fsynced

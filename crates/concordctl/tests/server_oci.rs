@@ -91,7 +91,17 @@ async fn start() -> Server {
                 check_pool: true,
             }),
         }],
-        Settings::new(dir.path().join("journal"), Duration::from_secs(3600)),
+        {
+            let mut s = Settings::new(dir.path().join("journal"), Duration::from_secs(3600));
+            // h1 can be enrolled from its host.
+            s.enrol.hosts = concord_config::Config::parse(&format!(
+                "[[hosts]]\nname = \"h1\"\napi_url = \"https://127.0.0.1:1\"\nfingerprint = \"{}\"\ntoken_id = \"user1@pve!token-1\"\n",
+                ["AB"; 32].join(":")
+            ))
+            .expect("config")
+            .hosts;
+            s
+        },
     )
     .expect("oci");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -263,4 +273,42 @@ fn host_mode_and_local_mode_take_different_options() {
     assert!(p(&["status"]).is_ok());
     assert!(p(&["status", "--record", "r"]).is_ok());
     assert!(p(&["import", "--record", "r"]).is_ok());
+}
+
+#[tokio::test]
+async fn enrol_commands_make_a_code_show_the_hosts_and_remove_an_enrolment() {
+    let s = start().await;
+    let (r, out) = ctl(&s, &["enrol", "code", "--host", "h1"]).await;
+    assert!(r.is_ok(), "{r:?}");
+    let code = out
+        .lines()
+        .find_map(|l| l.strip_prefix("code      "))
+        .expect("a code line");
+    assert_eq!(code.len(), 23, "{out}");
+    assert!(
+        out.contains("deploy.sh --enroll --server https://"),
+        "{out}"
+    );
+    let (r, out) = ctl(&s, &["enrol", "status"]).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(
+        out.contains("HOST") && out.contains("h1") && out.contains("config"),
+        "{out}"
+    );
+    assert!(
+        out.contains("unused code for h1") && !out.contains(code),
+        "{out}"
+    );
+    let (r, out) = ctl(&s, &["--json", "enrol", "status"]).await;
+    assert!(r.is_ok() && out.contains("\"codes\""), "{out}");
+    let (r, _) = ctl(&s, &["enrol", "code", "--host", "h9"]).await;
+    assert!(
+        matches!(r, Err(CtlError::Server { status: 404, .. })),
+        "{r:?}"
+    );
+    let (r, _) = ctl(&s, &["enrol", "remove", "--host", "h1"]).await;
+    assert!(
+        matches!(r, Err(CtlError::Server { status: 404, ref message }) if message.contains("not enrolled")),
+        "{r:?}"
+    );
 }

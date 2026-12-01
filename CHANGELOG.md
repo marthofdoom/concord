@@ -71,6 +71,23 @@ OCI updates run from the Concord server, through its API, so the web UI and
   NAME` goes through the server and follows the job; `oci status` without
   `--record` asks the server; `oci import --record FILE` and `oci job ID`.
   `--target` and `--harness` work as before.
+- One-step enrolment into the server: `deploy.sh --enroll --server
+  https://ADDR:8010` on the host does what `--enroll` does, moves the host
+  agent onto the address of the host's route to the server (accepting only the
+  server and the host), and sends the server, pinned by its certificate, what
+  `[hosts.updates]` and the secrets file would hold. It is authorised by a
+  one-time code an admin makes for that host (`concordctl enrol code`, the host
+  page in the console, or `POST /api/v1/enrol/codes`): 15 minutes, used once,
+  read from stdin, never an argument. The server checks the update token
+  against PVE and reaches the agent before it keeps anything, keeps both
+  secrets in its state store, and turns the host's updates on without a
+  restart. `[hosts.updates]` in the configuration file wins. `--unenroll
+  --updates` removes the server's record first, with a key only the host has.
+  `concordctl enrol status|code|remove`, `GET /api/v1/enrol`, `DELETE
+  /api/v1/enrol/hosts/{host}`.
+- Host agent: `allow` in `agent.toml` lists the only addresses it accepts
+  connections from (others are closed before the TLS handshake). The installer's
+  `--listen` and new `--allow` now also change an installed agent.
 
 ### Changed
 
@@ -79,6 +96,8 @@ OCI updates run from the Concord server, through its API, so the web UI and
 - `concord-oci`: image records are read and written through the
   `ImageRecords` trait; `concordctl`'s JSON file is one implementation, the
   server's store another.
+- `GET /api/v1/oci` says for each host where its updates were set up
+  (`source`: `config`, `enrolled` or `none`).
 
 ## 0.2.3 (2026-11-30)
 

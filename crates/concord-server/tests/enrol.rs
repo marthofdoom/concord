@@ -1,0 +1,688 @@
+//! Enrolling a host from the host itself: codes, the claim the host sends,
+//! the checks the server makes against a fake PVE API and a fake host agent
+//! (both over real TLS, pinned), the hot switch of the host's updates, and
+//! removal by the host's key or by an admin.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use concord_config::Config;
+use concord_core::agent::{CpuFacts, HostFacts, Pressure};
+use concord_inventory::{InventoryConfig, Poller};
+use concord_oci::{ImageConfig, ImageRef, ImageResolver, OciError, Platform, Resolved};
+use concord_pve::{Fingerprint, FixtureSet, PveApi};
+use concord_server::oci::{self, EnrolSetup, Oci, OciHost, Settings};
+use concord_server::users::{Role, Users};
+use concord_server::{router_full, AppState, Auth, AuthConfig};
+use concord_store::Store;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+// Shaped as PVE makes them; in pieces, so no scanner takes it for a real one.
+const UPDATE_SECRET: &str = concat!("0d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+const AGENT_TOKEN: &str = "a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8";
+const KEY: &str = "5f4e3d2c1b0a99887766554433221100ffeeddccbbaa00112233445566778899";
+const D1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+struct Registry;
+
+#[async_trait::async_trait]
+impl ImageResolver for Registry {
+    async fn resolve(&self, image: &ImageRef, platform: &Platform) -> Result<Resolved, OciError> {
+        Ok(Resolved {
+            reference: image.clone(),
+            index_digest: None,
+            platform_digest: D1.parse().expect("digest"),
+            config_digest: D1.parse().expect("digest"),
+            platform: platform.clone(),
+            config: ImageConfig::default(),
+        })
+    }
+}
+
+/// An HTTPS endpoint with its own self-signed certificate, answering each
+/// request with what `answer` makes of its head.
+async fn fake(answer: fn(&str) -> (u16, String)) -> (SocketAddr, Fingerprint) {
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
+    let der = ck.cert.der().clone();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key.into())
+        .expect("cert");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head = loop {
+                    let Ok(n @ 1..) = tls.read(&mut buf).await else {
+                        return;
+                    };
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some((h, _)) = text.split_once("\r\n\r\n") {
+                        break h.to_string();
+                    }
+                };
+                let (status, body) = answer(&head);
+                let resp = format!(
+                    "HTTP/1.1 {status} x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (addr, Fingerprint::of_der(der.as_ref()))
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines()
+        .filter_map(|l| l.split_once(": "))
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
+fn pve(head: &str) -> (u16, String) {
+    // The scheme is spelled in two parts so no scanner takes it for a credential.
+    let want = format!(
+        "{}=user2@pve!token-2={UPDATE_SECRET}",
+        concat!("PVEAPI", "Token")
+    );
+    if head.starts_with("GET /api2/json/version ") && header(head, "authorization") == Some(&want) {
+        (
+            200,
+            r#"{"data":{"version":"9.2.28","release":"9.2"}}"#.into(),
+        )
+    } else {
+        (401, "{}".into())
+    }
+}
+
+fn agent(head: &str) -> (u16, String) {
+    let want = format!("Bearer {AGENT_TOKEN}");
+    if !head.starts_with("GET /v1/host/report ") || header(head, "authorization") != Some(&want) {
+        return (
+            401,
+            r#"{"error":"a valid bearer token is required"}"#.into(),
+        );
+    }
+    let facts = HostFacts {
+        pressure: Pressure {
+            cpu: None,
+            memory: None,
+            io: None,
+        },
+        mem_total_bytes: None,
+        mem_available_bytes: None,
+        ksm_pages_shared: None,
+        zfs_arc: None,
+        cpu: CpuFacts {
+            model: None,
+            flags: Vec::new(),
+            threads: 1,
+        },
+        io_cost_supported: false,
+        block_devices: Vec::new(),
+        nics: Vec::new(),
+        uptime_secs: None,
+        boot_id: None,
+        storage_module_ok: true,
+        missing_modules: Vec::new(),
+    };
+    (200, serde_json::to_string(&facts).expect("json"))
+}
+
+struct App {
+    router: axum::Router,
+    oci: Arc<Oci>,
+    admin: String,
+    reader: String,
+    agent_url: String,
+    agent_fp: Fingerprint,
+    pve_fp: Fingerprint,
+}
+
+struct Env {
+    dir: tempfile::TempDir,
+    admin: String,
+    reader: String,
+    pve: (SocketAddr, Fingerprint),
+    agent: (SocketAddr, Fingerprint),
+}
+
+impl Env {
+    async fn new() -> Env {
+        let dir = tempfile::tempdir().expect("tmp");
+        let users = dir.path().join("users.toml");
+        let admin = Users::add_token(&users, "admin1", Role::Admin)
+            .expect("token")
+            .to_string();
+        let reader = Users::add_token(&users, "reader1", Role::ReadOnly)
+            .expect("token")
+            .to_string();
+        Env {
+            dir,
+            admin,
+            reader,
+            pve: fake(pve).await,
+            agent: fake(agent).await,
+        }
+    }
+
+    fn journal_dir(&self) -> std::path::PathBuf {
+        self.dir.path().join("journal")
+    }
+
+    /// The server as it starts over this env's store: h1 can be enrolled,
+    /// h2 has `[hosts.updates]` in its file.
+    async fn start(&self) -> App {
+        let config = Config::parse(&format!(
+            r#"
+            [[hosts]]
+            name = "h1"
+            api_url = "https://{}"
+            fingerprint = "{}"
+            token_id = "user1@pve!token-1"
+
+            [[hosts]]
+            name = "h2"
+            api_url = "https://127.0.0.1:1"
+            fingerprint = "{}"
+            token_id = "user1@pve!token-1"
+            [hosts.updates]
+            token_id = "user2@pve!token-2"
+            pool = "pool1"
+            scratch_vmid_first = 9180
+            scratch_vmid_last = 9189
+            template_storage = "local"
+            backup_storage = "local"
+            platform = "linux/amd64"
+            "#,
+            self.pve.0, self.pve.1, self.pve.1
+        ))
+        .expect("config");
+        let users = self.dir.path().join("users.toml");
+        let auth = Auth::new(AuthConfig::new(users, false)).expect("auth");
+        let set = FixtureSet::committed("9.2.28").expect("fixture");
+        let client: Arc<dyn PveApi> = Arc::new(set.mock());
+        let (mut poller, inventory) =
+            Poller::new(vec![("h1".into(), client)], InventoryConfig::default());
+        poller.run_cycle().await;
+        let store = Arc::new(Store::open(&self.dir.path().join("concord.db")).expect("store"));
+        let hosts = vec![
+            OciHost {
+                name: "h1".into(),
+                updates: Err("no [hosts.updates] in the configuration for this host".into()),
+            },
+            OciHost {
+                name: "h2".into(),
+                updates: Err("no update token secret".into()),
+            },
+        ];
+        let mut settings = Settings::new(self.journal_dir(), Duration::from_secs(3600));
+        settings.enrol = EnrolSetup {
+            hosts: config.hosts.clone(),
+            harness: None,
+            server_fingerprint: Some(self.pve.1),
+        };
+        let oci = Oci::new(
+            store,
+            inventory.clone(),
+            Arc::new(Registry),
+            hosts,
+            settings,
+        )
+        .expect("oci");
+        oci.load_enrolments().await.expect("enrolments");
+        App {
+            router: router_full(
+                AppState { inventory },
+                auth,
+                oci::routes(oci.clone()),
+                oci::public_routes(oci.clone()),
+            ),
+            oci,
+            admin: self.admin.clone(),
+            reader: self.reader.clone(),
+            agent_url: format!("https://{}", self.agent.0),
+            agent_fp: self.agent.1,
+            pve_fp: self.pve.1,
+        }
+    }
+}
+
+async fn call(
+    app: &App,
+    token: Option<&str>,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value, String) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "192.0.2.20:8010")
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let req = req
+        .body(match body {
+            Some(b) => Body::from(b.to_string()),
+            None => Body::empty(),
+        })
+        .expect("req");
+    let resp = app.router.clone().oneshot(req).await.expect("resp");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v, text)
+}
+
+async fn code(app: &App, host: &str) -> String {
+    let (s, v, _) = call(
+        app,
+        Some(&app.admin),
+        "POST",
+        "/api/v1/enrol/codes",
+        Some(json!({ "host": host })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    v["code"].as_str().expect("code").to_string()
+}
+
+fn claim(app: &App, code: &str) -> Value {
+    json!({
+        "code": code,
+        "node": "node1",
+        "api_fingerprint": app.pve_fp.to_string(),
+        "token_id": "user2@pve!token-2",
+        "update_secret": UPDATE_SECRET,
+        "pool": "pool1",
+        "scratch_vmid_first": 9180,
+        "scratch_vmid_last": 9183,
+        "template_storage": "local",
+        "backup_storage": "local",
+        "platform": "linux/amd64",
+        "agent_url": app.agent_url,
+        "agent_fingerprint": app.agent_fp.to_string(),
+        "agent_token": AGENT_TOKEN,
+        "key": KEY,
+    })
+}
+
+async fn send(app: &App, path: &str, body: Value) -> (StatusCode, Value, String) {
+    call(app, None, "POST", path, Some(body)).await
+}
+
+async fn host_view(app: &App, host: &str) -> Value {
+    let (s, v, _) = call(app, Some(&app.reader), "GET", "/api/v1/oci", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["hosts"]
+        .as_array()
+        .expect("hosts")
+        .iter()
+        .find(|h| h["host"] == host)
+        .cloned()
+        .expect("host")
+}
+
+fn no_secret(text: &str) {
+    for s in [UPDATE_SECRET, AGENT_TOKEN, KEY] {
+        assert!(!text.contains(s), "a secret in {text}");
+    }
+}
+
+#[tokio::test]
+async fn codes_are_admin_only_for_configured_hosts_the_file_does_not_already_set_up() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let body = Some(json!({ "host": "h1" }));
+    let (s, _, _) = call(
+        &app,
+        Some(&app.reader),
+        "POST",
+        "/api/v1/enrol/codes",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = call(&app, None, "POST", "/api/v1/enrol/codes", body).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(
+        &app,
+        Some(&app.admin),
+        "POST",
+        "/api/v1/enrol/codes",
+        Some(json!({ "host": "h9" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v, _) = call(
+        &app,
+        Some(&app.admin),
+        "POST",
+        "/api/v1/enrol/codes",
+        Some(json!({ "host": "h2" })),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("configured_in_file"))
+    );
+    let (s, v, _) = call(
+        &app,
+        Some(&app.admin),
+        "POST",
+        "/api/v1/enrol/codes",
+        Some(json!({ "host": "h1" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let c = v["code"].as_str().expect("code");
+    assert_eq!(c.len(), 23, "{c}");
+    let fp = app.pve_fp.to_string();
+    assert_eq!(v["server_fingerprint"], fp.as_str());
+    assert_eq!(
+        v["command"],
+        format!("sudo bash ./deploy.sh --enroll --server https://192.0.2.20:8010 --server-fingerprint {fp}")
+    );
+    // Listed for admins, without the code; not for readers.
+    let (_, v, text) = call(&app, Some(&app.admin), "GET", "/api/v1/enrol", None).await;
+    assert_eq!(v["codes"][0]["host"], "h1");
+    assert!(!text.contains(&c.replace('-', "")) && !text.contains(c));
+    let (_, v, _) = call(&app, Some(&app.reader), "GET", "/api/v1/enrol", None).await;
+    assert_eq!(v["codes"], json!([]));
+}
+
+#[tokio::test]
+async fn a_claim_is_checked_against_pve_and_the_agent_before_anything_is_kept() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h1").await;
+
+    let (s, v, _) = send(
+        &app,
+        "/api/v1/enrol/claim",
+        claim(&app, "00000-00000-00000-00000"),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("bad_code"))
+    );
+
+    let mut b = claim(&app, &c);
+    b["api_fingerprint"] = json!(app.agent_fp.to_string());
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("fingerprint_mismatch")),
+        "{v}"
+    );
+
+    let mut b = claim(&app, &c);
+    b["node"] = json!("node9");
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("node_mismatch")),
+        "{v}"
+    );
+
+    let mut b = claim(&app, &c);
+    b["update_secret"] = json!(concat!("11111111", "-2222-3333-4444-", "555555555555"));
+    let (s, v, text) = send(&app, "/api/v1/enrol/claim", b).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("token_refused")),
+        "{v}"
+    );
+    assert!(!text.contains("11111111-2222"), "{text}");
+
+    let mut b = claim(&app, &c);
+    b["agent_token"] = json!("f".repeat(64));
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("agent_unreachable")),
+        "{v}"
+    );
+
+    for (k, bad) in [
+        ("pool", json!("a b")),
+        ("update_secret", json!("not-a-uuid")),
+        ("scratch_vmid_last", json!(9500)),
+        ("key", json!("short")),
+        ("agent_url", json!("http://127.0.0.1:8017")),
+        ("token_id", json!("nobang")),
+    ] {
+        let mut b = claim(&app, &c);
+        b[k] = bad;
+        let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{k}: {v}");
+    }
+    assert!(app.oci.store().enrolments().expect("store").is_empty());
+    assert_eq!(host_view(&app, "h1").await["updates_enabled"], false);
+
+    // Every refusal above left the code usable, for a corrected run.
+    let (s, v, text) = send(&app, "/api/v1/enrol/claim", claim(&app, &c.to_lowercase())).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    no_secret(&text);
+    assert_eq!(v["host"], "h1");
+    let h = host_view(&app, "h1").await;
+    assert_eq!(
+        (h["updates_enabled"].as_bool(), h["source"].as_str()),
+        (Some(true), Some("enrolled")),
+        "{h}"
+    );
+    // Used once.
+    let (s, _, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (_, v, text) = call(&app, Some(&app.reader), "GET", "/api/v1/enrol", None).await;
+    no_secret(&text);
+    let h1 = &v["hosts"][0];
+    assert_eq!(h1["enrolment"]["pool"], "pool1");
+    assert_eq!(h1["enrolment"]["enrolled_by"], "admin1");
+    assert_eq!(v["hosts"][1]["configured_in_file"], true);
+
+    // Kept: a restarted server has the host's updates on again.
+    drop(app);
+    let app = env.start().await;
+    assert_eq!(host_view(&app, "h1").await["updates_enabled"], true);
+}
+
+#[tokio::test]
+async fn the_host_removes_its_enrolment_with_its_key_and_an_admin_without() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h1").await;
+    let (s, _, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, v, _) = send(
+        &app,
+        "/api/v1/enrol/release",
+        json!({ "host": "h1", "key": "0".repeat(64) }),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("bad_key"))
+    );
+    let (s, _, _) = send(
+        &app,
+        "/api/v1/enrol/release",
+        json!({ "host": "h2", "key": KEY }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(host_view(&app, "h1").await["updates_enabled"], true);
+
+    // An update in flight on the host's node holds the enrolment in place.
+    std::fs::create_dir_all(env.journal_dir()).expect("dir");
+    let journal = env.journal_dir().join("update-node1-120.json");
+    std::fs::write(&journal, "{}").expect("journal");
+    let (s, v, _) = send(
+        &app,
+        "/api/v1/enrol/release",
+        json!({ "host": "h1", "key": KEY }),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("update_in_progress")),
+        "{v}"
+    );
+    let c2 = code(&app, "h1").await;
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c2)).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("update_in_progress")),
+        "{v}"
+    );
+    std::fs::remove_file(&journal).expect("rm");
+
+    let (s, v, _) = send(
+        &app,
+        "/api/v1/enrol/release",
+        json!({ "host": "h1", "key": KEY }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let h = host_view(&app, "h1").await;
+    assert_eq!(
+        (h["updates_enabled"].as_bool(), h["source"].as_str()),
+        (Some(false), Some("none"))
+    );
+    assert!(app.oci.store().enrolments().expect("store").is_empty());
+
+    // Enrolled again with the code the refusal gave back, then removed by an
+    // admin; a reader cannot.
+    let (s, _, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c2)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = call(
+        &app,
+        Some(&app.reader),
+        "DELETE",
+        "/api/v1/enrol/hosts/h1",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    std::fs::write(&journal, "{}").expect("journal");
+    let (s, _, _) = call(
+        &app,
+        Some(&app.admin),
+        "DELETE",
+        "/api/v1/enrol/hosts/h1",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _, _) = call(
+        &app,
+        Some(&app.admin),
+        "DELETE",
+        "/api/v1/enrol/hosts/h1?force=1",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(host_view(&app, "h1").await["updates_enabled"], false);
+    let (s, _, _) = call(
+        &app,
+        Some(&app.admin),
+        "DELETE",
+        "/api/v1/enrol/hosts/h1",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn wrong_codes_pause_the_public_endpoints() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    for _ in 0..20 {
+        let (s, _, _) = send(
+            &app,
+            "/api/v1/enrol/claim",
+            claim(&app, "00000-00000-00000-00000"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let c = code(&app, "h1").await;
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("throttled"))
+    );
+    let (s, _, _) = send(
+        &app,
+        "/api/v1/enrol/release",
+        json!({ "host": "h1", "key": KEY }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn the_file_wins_over_a_stored_enrolment() {
+    let env = Env::new().await;
+    // An enrolment of h2 kept from before its [hosts.updates] was written.
+    let store = Store::open(&env.dir.path().join("concord.db")).expect("store");
+    store
+        .put_enrolment(&concord_store::Enrolment {
+            host: "h2".into(),
+            node: "node2".into(),
+            token_id: "user2@pve!token-2".into(),
+            update_secret: UPDATE_SECRET.to_string().into(),
+            pool: "pool1".into(),
+            scratch_vmid_first: 9180,
+            scratch_vmid_last: 9183,
+            template_storage: "local".into(),
+            backup_storage: "local".into(),
+            platform: "linux/amd64".into(),
+            agent_url: "https://127.0.0.1:8017".into(),
+            agent_fingerprint: env.agent.1.to_string(),
+            agent_token: AGENT_TOKEN.to_string().into(),
+            key_sha256: "00".repeat(32),
+            enrolled_at: 1,
+            enrolled_by: "admin1".into(),
+        })
+        .expect("put");
+    drop(store);
+    let app = env.start().await;
+    let h = host_view(&app, "h2").await;
+    assert_eq!(
+        (h["updates_enabled"].as_bool(), h["source"].as_str()),
+        (Some(false), Some("config")),
+        "{h}"
+    );
+    assert_eq!(h["reason"], "no update token secret");
+}

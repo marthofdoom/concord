@@ -337,8 +337,8 @@ async fn the_list_covers_oci_containers_and_says_why_a_host_has_no_updates() {
     assert_eq!(
         v["hosts"],
         json!([
-            {"host": "h1", "updates_enabled": true, "reason": null},
-            {"host": "h2", "updates_enabled": false, "reason": "no [hosts.updates] in the configuration for this host"},
+            {"host": "h1", "updates_enabled": true, "reason": null, "source": "config"},
+            {"host": "h2", "updates_enabled": false, "reason": "no [hosts.updates] in the configuration for this host", "source": "none"},
         ])
     );
     let g = guest(&v, 120);

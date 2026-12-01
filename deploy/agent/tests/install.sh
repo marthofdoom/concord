@@ -68,6 +68,24 @@ grep -q "^fingerprint: $FP$" "$T/out" || fail "no fingerprint on rerun"
 grep -q '^listen = "192.0.2.10:8017"$' "$R/etc/concord-agent/agent.toml" || fail "rerun rewrote the config"
 ok "rerun is idempotent: no token, no restart, config kept"
 
+C=$R/etc/concord-agent/agent.toml
+run --binary "$T/agent" --listen 192.0.2.11:8017 --allow 192.0.2.20,192.0.2.11 --dry-run || fail "listen dry run"
+grep -q '^listen = "192.0.2.10:8017"$' "$C" && ! grep -q '^allow' "$C" || fail "dry run changed the config"
+run --binary "$T/agent" --listen 192.0.2.11:8017 --allow 192.0.2.20,192.0.2.11 || fail "listen change: $(cat "$T/err")"
+grep -q '^listen = "192.0.2.11:8017"$' "$C" && grep -q '^allow = \["192.0.2.20", "192.0.2.11"\]$' "$C" || fail "listen and allow not set: $(cat "$C")"
+grep -q '^store = ' "$C" && [[ $(grep -c '^listen' "$C") == 1 && $(stat -c %a "$C") == 600 ]] || fail "rewrite lost or doubled lines"
+grep -q 'restart' "$T/log" && ! grep -q '^token' "$T/out" || fail "a listen change must restart and keep the token"
+run --binary "$T/agent" --listen 192.0.2.11:8017 --allow 192.0.2.20,192.0.2.11 || fail "listen rerun"
+! grep -q 'restart' "$T/log" || fail "the same listen and allow restarted"
+run --binary "$T/agent" --allow none || fail "allow none"
+! grep -q '^allow' "$C" && grep -q '^listen = "192.0.2.11:8017"$' "$C" || fail "--allow none"
+for bad in '192.0.2.1"x' 'host1' '192.0.2.1,'; do
+	run --binary "$T/agent" --allow "$bad" && fail "--allow $bad accepted"
+done
+run --binary "$T/agent" --listen 'x" ; y = "' && fail "a quoted --listen accepted"
+run --binary "$T/agent" --listen 192.0.2.10:8017 || fail "listen back"
+ok "--listen and --allow change an installed agent in place, plain addresses only"
+
 run --binary "$T/agent" --rotate-token || fail "rotate"
 grep -q 'tok2$' "$T/out" && grep -q 'restart' "$T/log" || fail "rotation did not print a new token and restart"
 ok "--rotate-token prints a new token once and restarts"
