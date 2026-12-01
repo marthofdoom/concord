@@ -932,8 +932,12 @@ async fn verify(h: &HostConfig, e: &Enrolment, storages: &[String]) -> Result<()
             ),
         )
     })?;
-    // Which guests and storages hold the pool's grant, as PVE counts them:
-    // read with the token itself, which has Pool.Audit on its pool.
+    // Which guests hold the pool's grant, as PVE counts them, read with the
+    // token. Whether that needs Pool.Audit on the pool depends on the PVE
+    // release: API2/Pool.pm index checks it with noerr and ignores the result
+    // in pve-manager 9.2.21 (line 97), and refuses without it in 9.2.28
+    // (line 97, no noerr). The update role holds it, so a 403 is a role
+    // short of it.
     let members = match pve
         .request(
             concord_pve::Method::Get,
@@ -942,7 +946,7 @@ async fn verify(h: &HostConfig, e: &Enrolment, storages: &[String]) -> Result<()
         )
         .await
     {
-        Ok(v) => pool_members(&v, &e.pool),
+        Ok(v) => pool_vms(&v, &e.pool),
         Err(concord_pve::PveError::Http { status: 403, .. }) => {
             return Err(Box::new(refused(
                 "token_lacks_privileges",
@@ -993,16 +997,11 @@ fn token_is_concords(token_id: &str) -> Result<(), String> {
     }
 }
 
-/// What a pool holds, as `GET /pools?poolid=P` lists it (API2/Pool.pm
-/// index): guests by `vmid`, storages as `type: "storage"` by `storage`.
-#[derive(Debug, Default)]
-struct PoolMembers {
-    vms: HashSet<u64>,
-    storages: HashSet<String>,
-}
-
-fn pool_members(v: &serde_json::Value, pool: &str) -> PoolMembers {
-    let mut m = PoolMembers::default();
+/// The guests a pool holds, as `GET /pools?poolid=P` lists them
+/// (API2/Pool.pm index): by `vmid`; its storages (`type: "storage"`) are
+/// not needed, see [`check_privileges`].
+fn pool_vms(v: &serde_json::Value, pool: &str) -> HashSet<u64> {
+    let mut m = HashSet::new();
     for x in v
         .as_array()
         .into_iter()
@@ -1012,11 +1011,10 @@ fn pool_members(v: &serde_json::Value, pool: &str) -> PoolMembers {
         .flatten()
     {
         if x.get("type").and_then(|t| t.as_str()) == Some("storage") {
-            if let Some(s) = x.get("storage").and_then(|s| s.as_str()) {
-                m.storages.insert(s.to_string());
-            }
-        } else if let Some(n) = x.get("vmid").and_then(|n| n.as_u64()) {
-            m.vms.insert(n);
+            continue;
+        }
+        if let Some(n) = x.get("vmid").and_then(|n| n.as_u64()) {
+            m.insert(n);
         }
     }
     m
@@ -1032,16 +1030,23 @@ fn pool_members(v: &serde_json::Value, pool: &str) -> PoolMembers {
 /// each member's path). Too few would fail in the middle of a first update;
 /// more would be used for writes without anyone noticing.
 ///
-/// The pool role reported on a member storage grants nothing there (PVE
-/// checks `VM.*` on `/vms/N` and `Pool.Audit` on `/pool/P`); refusing it
-/// would refuse every token whose pool holds a storage. A member PVE no
-/// longer lists (a guest or storage gone, still named in the pool) reads as
-/// a grant outside the pool, and is refused.
+/// The pool role is allowed on any `/storage/S`: it grants nothing on a
+/// storage path, where PVE 9.2 checks only `Datastore.*` (and
+/// `Permissions.Modify`, RPCEnvironment.pm `check_perm_modify`), never
+/// `VM.*` or `Pool.Audit`. So a pool that holds a storage passes, and so
+/// does one that names a storage PVE does not have, which `GET /pools`
+/// leaves out (API2/Pool.pm:120-122) but the pool's grant still reaches
+/// (RPCEnvironment.pm:52-53): `pveum pool modify` takes any storage ID
+/// (Pool.pm:359-371), and only removing a storage through the API drops it
+/// from pools (API2/Storage/Config.pm:462, AccessControl.pm
+/// `remove_storage_access`). On `/vms/N` the pool role is allowed for listed
+/// members only, since there it grants everything; a guest the pool names
+/// but PVE does not have is refused, with the command that drops it.
 fn check_privileges(
     p: &Permissions,
     e: &Enrolment,
     storages: &[String],
-    members: &PoolMembers,
+    members: &HashSet<u64>,
 ) -> Result<(), (&'static str, String)> {
     let pool = format!("/pool/{}", e.pool);
     let node = format!("/nodes/{}", e.node);
@@ -1065,17 +1070,27 @@ fn check_privileges(
         );
     }
     let mut extra = Vec::new();
+    // Guests outside the listed members that hold no more than the pool role:
+    // a hand ACL, or a guest gone that the pool still names.
+    let mut stale_vms = Vec::new();
+    let mut acl_only = false;
     for (path, privs) in &p.0 {
         let mut allowed: Vec<&[&str]> = Vec::new();
+        let mut stale = None;
         if *path == pool {
             allowed.push(POOL_PRIVS);
         } else if *path == node {
             allowed.push(NODE_PRIVS);
         } else if let Some(v) = path.strip_prefix("/vms/") {
-            if v.parse::<u64>()
-                .is_ok_and(|n| n.to_string() == v && members.vms.contains(&n))
-            {
-                allowed.push(POOL_PRIVS);
+            match v.parse::<u64>() {
+                Ok(n) if n.to_string() == v && members.contains(&n) => allowed.push(POOL_PRIVS),
+                Ok(n)
+                    if n.to_string() == v
+                        && privs.keys().all(|k| POOL_PRIVS.contains(&k.as_str())) =>
+                {
+                    stale = Some(n)
+                }
+                _ => {}
             }
         } else if let Some(s) = path.strip_prefix("/storage/") {
             if storages.iter().any(|x| x == s) {
@@ -1084,16 +1099,21 @@ fn check_privileges(
             if s == e.template_storage {
                 allowed.push(TMPL_PRIVS);
             }
-            if members.storages.contains(s) {
-                allowed.push(POOL_PRIVS);
-            }
+            allowed.push(POOL_PRIVS);
         }
+        let before = extra.len();
         extra.extend(
             privs
                 .keys()
                 .filter(|p2| !allowed.iter().any(|a| a.contains(&p2.as_str())))
                 .map(|p2| format!("{p2} on {path}")),
         );
+        if extra.len() > before {
+            match stale {
+                Some(n) => stale_vms.push(n.to_string()),
+                None => acl_only = true,
+            }
+        }
     }
     let list = |v: Vec<String>| {
         let n = v.len();
@@ -1107,10 +1127,31 @@ fn check_privileges(
         format!("{}{more}", v.join(", "))
     };
     if !extra.is_empty() {
+        let acl = format!(
+            "an ACL for {UPDATE_USER} or a group it is in, besides the ones on its pool, storages and node (deploy.sh --enroll grants none of that): remove it"
+        );
+        // The pool role on a guest the pool does not list is either a hand
+        // ACL or the pool naming a guest PVE does not have (`pveum pool
+        // modify` takes any VMID; destroying a guest drops it from its pool).
+        // Both are named, as nothing the token can read tells them apart.
+        let why = if stale_vms.is_empty() {
+            format!("it comes from {acl}")
+        } else {
+            let pool = &e.pool;
+            let ids = stale_vms.join(",");
+            let stale = format!(
+                "the pool role on guest {ids}, which pool {pool} does not list, comes from {acl}; or pool {pool} names a guest PVE does not have: drop it as root with pveum pool modify {pool} --delete 1 --vms {ids}"
+            );
+            if acl_only {
+                format!("the rest comes from {acl}; {stale}")
+            } else {
+                stale
+            }
+        };
         return Err((
             "token_too_wide",
             format!(
-                "the update token holds more than updates need ({}); deploy.sh --enroll grants none of that, so it comes from an ACL for {UPDATE_USER} or a group it is in, besides the ones on its pool, storages and node: remove it, then enrol again",
+                "the update token holds more than updates need ({}); {why}; then enrol again",
                 list(extra)
             ),
         ));
@@ -1292,16 +1333,13 @@ mod tests {
         vec!["local-lvm".into(), "local".into()]
     }
 
-    /// Guest 120 in the pool, and the given storages.
-    fn members(stores: &[&str]) -> PoolMembers {
-        PoolMembers {
-            vms: [120].into(),
-            storages: stores.iter().map(|s| (*s).to_string()).collect(),
-        }
+    /// Guest 120 in the pool.
+    fn members() -> HashSet<u64> {
+        [120].into()
     }
 
     fn chk(g: serde_json::Value, e: &Enrolment) -> Result<(), (&'static str, String)> {
-        check_privileges(&perms(g), e, &storages(), &members(&[]))
+        check_privileges(&perms(g), e, &storages(), &members())
     }
 
     #[test]
@@ -1354,63 +1392,79 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_role_is_allowed_on_the_pools_members_only() {
+    fn the_pool_role_is_allowed_on_storages_and_on_the_pools_guests_only() {
         let e = enrolment();
         let pool_role = || granted()["/pool/pool1"].clone();
-        let check = |g: serde_json::Value, stores: &[&str]| {
-            check_privileges(&perms(g), &e, &storages(), &members(stores))
-        };
+        let check = |g: serde_json::Value| chk(g, &e);
 
-        // A storage in the pool: PVE reports the pool role on it too, with
-        // or without the storage role besides.
+        // A storage in the pool, or one the pool still names that PVE no
+        // longer has (GET /pools leaves it out): PVE reports the pool role on
+        // it, with or without the storage role besides, and it grants nothing
+        // there.
         let mut g = granted();
         g["/storage/tank"] = pool_role();
-        assert_eq!(check(g.clone(), &["tank"]), Ok(()));
-        let (code, why) = check(g, &[]).unwrap_err();
-        assert_eq!(code, "token_too_wide");
-        assert!(why.contains("VM.Allocate on /storage/tank"), "{why}");
+        g["/storage/gone"] = pool_role();
+        assert_eq!(check(g), Ok(()));
         let mut g = granted();
         for (k, v) in pool_role().as_object().unwrap() {
             g["/storage/local-lvm"][k] = v.clone();
         }
-        assert_eq!(check(g.clone(), &["local-lvm"]), Ok(()));
-        assert_eq!(check(g, &[]).unwrap_err().0, "token_too_wide");
+        assert_eq!(check(g), Ok(()));
 
-        // A guest outside the pool with the pool role (an ACL by hand, or
-        // another pool's grant): refused, though the privileges are the
-        // pool role's.
+        // A guest the pool does not list with the pool role (an ACL by hand,
+        // another pool's grant, or the pool naming a guest PVE does not
+        // have): refused, though the privileges are the pool role's, and
+        // both causes are named.
         let mut g = granted();
         g["/vms/130"] = pool_role();
-        let (code, why) = check(g, &[]).unwrap_err();
+        let (code, why) = check(g).unwrap_err();
         assert_eq!(code, "token_too_wide");
         assert!(why.contains("on /vms/130"), "{why}");
+        assert!(
+            why.contains("pveum pool modify pool1 --delete 1 --vms 130")
+                && why.contains("an ACL for"),
+            "{why}"
+        );
+        assert!(!why.contains("the rest comes"), "{why}");
+        // More than the pool role there is an ACL, never a stale member.
+        let mut g = granted();
+        g["/vms/130"] = pool_role();
+        g["/vms/130"]["Sys.Console"] = json!(1);
+        let (_, why) = check(g).unwrap_err();
+        assert!(!why.contains("pveum pool modify"), "{why}");
+        // Both at once: each named for what it is.
+        let mut g = granted();
+        g["/vms/130"] = pool_role();
+        g["/"] = json!({ "Sys.Modify": 1 });
+        let (_, why) = check(g).unwrap_err();
+        assert!(
+            why.contains("the rest comes from an ACL") && why.contains("--vms 130"),
+            "{why}"
+        );
         // Not a VMID as PVE writes one.
         let mut g = granted();
         g["/vms/0120"] = pool_role();
-        assert_eq!(check(g, &[]).unwrap_err().0, "token_too_wide");
+        assert_eq!(check(g).unwrap_err().0, "token_too_wide");
 
         // Storage privileges only on the storages the host names, the
         // template role only on the template storage.
         let mut g = granted();
         g["/storage/other"] = json!({ "Datastore.AllocateSpace": 1 });
-        let (code, why) = check(g, &[]).unwrap_err();
+        let (code, why) = check(g).unwrap_err();
         assert_eq!(code, "token_too_wide");
         assert!(
             why.contains("Datastore.AllocateSpace on /storage/other"),
             "{why}"
         );
+        assert!(!why.contains("pveum pool modify"), "{why}");
         let mut g = granted();
         g["/storage/local-lvm"]["Datastore.AllocateTemplate"] = json!(1);
-        assert_eq!(check(g, &[]).unwrap_err().0, "token_too_wide");
-        // A member storage carries the pool role, never the storage role.
-        let mut g = granted();
-        g["/storage/tank"] = json!({ "Datastore.AllocateSpace": 1 });
-        assert_eq!(check(g, &["tank"]).unwrap_err().0, "token_too_wide");
+        assert_eq!(check(g).unwrap_err().0, "token_too_wide");
 
         // Every storage named needs the storage role.
         let mut g = granted();
         g.as_object_mut().unwrap().remove("/storage/local-lvm");
-        let (code, why) = check(g, &[]).unwrap_err();
+        let (code, why) = check(g).unwrap_err();
         assert_eq!(code, "token_lacks_privileges");
         assert!(why.contains("on /storage/local-lvm"), "{why}");
     }
@@ -1430,10 +1484,7 @@ mod tests {
             "poolid": "other",
             "members": [{"id": "qemu/130", "vmid": 130, "type": "qemu"}]
         }]);
-        let m = pool_members(&v, "pool1");
-        assert_eq!(m.vms, [120].into());
-        assert_eq!(m.storages, ["tank".to_string()].into());
-        let m = pool_members(&json!([]), "pool1");
-        assert!(m.vms.is_empty() && m.storages.is_empty());
+        assert_eq!(pool_vms(&v, "pool1"), [120].into());
+        assert!(pool_vms(&json!([]), "pool1").is_empty());
     }
 }

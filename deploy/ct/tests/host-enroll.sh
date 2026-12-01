@@ -87,7 +87,7 @@ pvesh) case "$2" in
 	/cluster/resources) o=; while read -r v t n; do p=$(pool_of "$v"); o+=",{\"vmid\":$v,\"type\":\"$t\",\"node\":\"$n\"${p:+,\"pool\":\"$p\"}}"; done <"$D/guests"; echo "[${o#,}]" ;;
 	/pools/*) p=${2#/pools/}; o=; while read -r v; do [[ -n $v ]] && o+=",{\"vmid\":$v,\"type\":\"$(awk -v v="$v" '$1 == v { print $2 }' "$D/guests")\",\"node\":\"node1\"}"; done < <(cat "$D/members-$p" 2>/dev/null); echo "{\"members\":[${o#,}]}" ;;
 	/nodes/node1/lxc/*/config) v=${2#/nodes/node1/lxc/}; v=${v%/config}
-		printf '{"hostname":"ct%s","description":"%s","lock":"%s"}\n' "$v" "$(cat "$D/desc-$v" 2>/dev/null)" "$(cat "$D/lock-$v" 2>/dev/null)" ;;
+		printf '{"hostname":"ct%s","description":"%s","lock":"%s"%s}\n' "$v" "$(cat "$D/desc-$v" 2>/dev/null)" "$(cat "$D/lock-$v" 2>/dev/null)" "$(cat "$D/unused-$v" 2>/dev/null)" ;;
 	esac ;;
 pveum) case "$*" in
 	'user list'*) list "$D/users" userid comment ;;
@@ -659,6 +659,55 @@ for how in local server; do
 	no_secret_shown
 done
 ok "--rotate during an update keeps the old tokens working, with or without --server; --retire-old retires them only once no update runs"
+
+# An update run from elsewhere (a server, or concordctl on another machine)
+# leaves nothing on this host after its swap but the old root parked as an
+# unusedN volume until commit: that counts as running.
+reset
+D --enroll --add-guest 120 </dev/null || fail "enroll: $(cat "$T/err")"
+printf ',"unused1":"local-lvm:vm-120-disk-1","unused0":"local-lvm:vm-120-disk-0"' >"$T/db/unused-120"
+D --enroll --rotate </dev/null || fail "rotate while awaiting commit elsewhere: $(cat "$T/err")"
+grep -q 'guest 120 of pool concord-update has the unused volumes unused0, unused1 (the root volume an update parks' "$T/err" || fail "the parked volume is not named: $(cat "$T/err")"
+[[ -e $T/db/secret.update && -e $T/db/secret.update2 ]] || fail "retired while an update elsewhere awaits commit: $(ls "$T/db")"
+D --retire-old && fail "retired while a parked volume is there"
+grep -q 'discard-parked' "$T/err" || fail "retire refusal names no way out: $(cat "$T/err")"
+rm "$T/db/unused-120"
+D --retire-old || fail "retire once the volume is gone: $(cat "$T/err")"
+[[ ! -e $T/db/secret.update && -e $T/db/secret.update2 ]] || fail "not retired once idle: $(ls "$T/db")"
+ok "an unusedN volume on a pool guest (an update awaiting commit, run from elsewhere) keeps the old tokens"
+
+# The retirement is the recorded user's: another --for-user is refused, as its
+# config and journals are not the ones to check.
+reset
+D --enroll --add-guest 120 </dev/null || fail "enroll: $(cat "$T/err")"
+echo backup >"$T/db/lock-120"
+D --enroll --rotate </dev/null || fail "rotate during an update: $(cat "$T/err")"
+rm "$T/db/lock-120"
+D --retire-old --for-user bob && fail "retired for another user"
+grep -q 'made for alice' "$T/err" || fail "--for-user refusal: $(cat "$T/err")"
+[[ -e $T/db/secret.update ]] || fail "--for-user bob retired something"
+D --retire-old --for-user alice --dry-run || fail "--for-user alice: $(cat "$T/err")"
+# A recorded config outside the user's ~/.config/concord cannot be checked:
+# refused, never skipped.
+cp "$R/var/lib/concord-enroll/state" "$T/state.keep"
+sed -i 's|^config=.*|config=/elsewhere/node1.toml|' "$R/var/lib/concord-enroll/state"
+D --retire-old && fail "retired without checking the recorded config"
+grep -q 'cannot check that it does not use' "$T/err" || fail "unchecked config refusal: $(cat "$T/err")"
+cp "$T/state.keep" "$R/var/lib/concord-enroll/state"
+
+# The agent's tokens replaced since (install.sh --rotate-token): the token the
+# rotation added is gone, the old one with it. --retire-old says so, retires
+# the PVE token and forgets the lines, instead of failing on every run.
+new_tok=$(cat "$T/agenttok")
+bash "$T/agent" init --rotate-token >/dev/null
+! grep -qxF "$new_tok" "$T/agenttoks" || fail "the stub did not rotate"
+D --retire-old || fail "retire after the agent was rotated: $(cat "$T/err")"
+grep -q 'no longer holds the token this rotation gave it, so its tokens were changed since' "$T/out" || fail "not said: $(cat "$T/out")"
+! grep -q -- '--keep-token' "$T/log" || fail "asked the agent to keep a token it does not have"
+[[ ! -e $T/db/secret.update && -e $T/db/secret.update2 ]] || fail "the PVE half was not retired: $(ls "$T/db")"
+! grep -q '^retire_' "$R/var/lib/concord-enroll/state" || fail "the retirement is still recorded"
+D --enroll --rotate </dev/null || fail "rotate after that: $(cat "$T/err")"
+ok "--retire-old: refuses another --for-user; an agent rotated since does not block it"
 
 # The pool's storages are sent too: the server allows the storage role there only.
 reset

@@ -84,7 +84,11 @@ OCI updates run from the Concord server, through its API, so the web UI and
   it keeps both secrets in its state store, and turns the host's updates on
   without a restart, while no job can start on the host. `--rotate` with
   `--server` makes the new tokens beside the old ones and retires the old ones
-  only after the server has the new: a refusal leaves everything working. `[hosts.updates]` in the configuration file wins. `--unenroll
+  only after the server has the new: a refusal leaves everything working. Any
+  `--rotate` keeps the old ones working while an update shows on the host (a
+  lock, Concord's scratch container or an `unusedN` volume on a pool guest, the
+  agent's bind snapshots, an update journal, a running `concordctl`);
+  `deploy.sh --retire-old` retires them once none does. `[hosts.updates]` in the configuration file wins. `--unenroll
   --updates` removes the server's record first, with a key only the host has.
   `concordctl enrol status|code|remove`, `GET /api/v1/enrol`, `DELETE
   /api/v1/enrol/hosts/{host}`.

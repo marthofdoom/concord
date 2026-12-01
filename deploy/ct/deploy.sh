@@ -1100,10 +1100,17 @@ SCRATCH_RE='^([1-9][0-9]{2,8})-([1-9][0-9]{2,8})$'
 AGENT_TOKEN_RE='^[A-Za-z0-9._~+/=-]{16,256}$'
 
 # What shows that an update is running, read from PVE itself, one reason per
-# line. concord-oci creates its scratch container in the pool with its marker
-# as the description, and keeps it there until the swap; a lock on a member is
-# a backup or create in progress. Values from PVE are compared in perl, never
-# in bash arithmetic.
+# line, whoever runs it: this is all a host sees of an update run from
+# elsewhere (a Concord server, or concordctl on another machine). A lock on a
+# member is its backup (or another task) in progress; concord-oci then creates
+# its scratch container in the pool with its marker as the description, and
+# keeps it there until the new volume is moved to the guest as an unusedN
+# volume; the swap parks the old root as an unusedN volume, which stays until
+# commit, and a rollback parks the new one the same way until discard-parked.
+# So any unusedN volume on an lxc member counts: one that is not an update's
+# only delays a retirement until it is freed. Not seen: an update still in its
+# checks or downloading its template, which has changed no guest yet. Values
+# from PVE are compared in perl, never in bash arithmetic.
 SCRATCH_MARK_RE='\A\s*concord-oci-update scratch for '
 running_updates() { # first last pool...; first and last may be empty
 	local first=$1 last=$2 p j v t n c
@@ -1125,7 +1132,10 @@ running_updates() { # first last pool...; first and last may be empty
 				c=$(pvesh get "/nodes/$n/lxc/$v/config" --output-format json </dev/null) || { echo "cannot read the config of guest $v of pool $p"; continue; }
 				printf '%s' "$c" | json '
 					print "guest $ARGV[0] of pool $ARGV[1] is the scratch container of a Concord update\n" if ($d->{description} // "") =~ /$ARGV[2]/;
-					print "guest $ARGV[0] of pool $ARGV[1] is locked ($1)\n" if ($d->{lock} // "") =~ /\A([a-z-]{1,32})\z/' "$v" "$p" "$SCRATCH_MARK_RE" || return 1 ;;
+					print "guest $ARGV[0] of pool $ARGV[1] is locked ($1)\n" if ($d->{lock} // "") =~ /\A([a-z-]{1,32})\z/;
+					my @u = sort { substr($a, 6) <=> substr($b, 6) } grep { /\Aunused[0-9]{1,3}\z/ } keys %$d;
+					print "guest $ARGV[0] of pool $ARGV[1] has the unused volume", (@u > 1 ? "s " : " "), join(", ", @u),
+						" (the root volume an update parks until it is committed, or a rollback until discard-parked; it may be run from another machine or a Concord server)\n" if @u' "$v" "$p" "$SCRATCH_MARK_RE" || return 1 ;;
 			esac
 		done <<<"$j"
 	done
@@ -1941,11 +1951,17 @@ if [[ $mode == retire_old ]]; then
 	[[ -z $r_agent || $r_agent =~ ^[0-9a-f]{64}$ ]] || die "$ENR_STATE does not hold an agent token hash"
 	s_user=$(state_get user | head -n1) s_cfg=$(state_get config | head -n1) s_pool=$(state_get pool | head -n1)
 	[[ $s_pool =~ ^$NAME_RE$ ]] || die "$ENR_STATE names no pool"
+	# The checks are of the recorded user's config and journals: another user
+	# would turn them off without a word.
+	[[ -z $for_user || -z $s_user || $for_user == "$s_user" ]] ||
+		die "the enrolment was made for $s_user, whose client config and update journals are what is checked; not --for-user $for_user (leave it out)"
 	for_user=${for_user:-$s_user} cfgdir= home=
 	if [[ -n $for_user ]]; then
 		resolve_user
 		# The token the client config uses is never the one retired.
-		if [[ -n $r_tok && $s_cfg == "$cfgdir"/*.toml ]] && user_has "$s_cfg"; then
+		[[ -z $r_tok || -z $s_cfg || $s_cfg == "$cfgdir"/*.toml ]] ||
+			die "$ENR_STATE names the client config $s_cfg, which is not in $for_user's $cfgdir; cannot check that it does not use $UPD_USERID!$r_tok, so nothing retired"
+		if [[ -n $r_tok && -n $s_cfg ]] && user_has "$s_cfg"; then
 			t=$(as_user cat -- "$s_cfg") || die "cannot read $s_cfg"
 			[[ $(conf_get token_id "$t") != "$UPD_USERID!$r_tok" ]] || die "$s_cfg uses $UPD_USERID!$r_tok; not retiring it"
 			t=
@@ -1958,7 +1974,7 @@ if [[ $mode == retire_old ]]; then
 	busy=$(updates_busy "$s_first" "$s_last" "$s_pool") || die "cannot read the pool's guests from PVE; nothing retired"
 	if [[ -n $busy ]]; then
 		printf '%s\n' "$busy" | sed 's/^/  /' >&2
-		die "an update is in progress or awaiting commit, and may hold the old tokens; nothing retired. Run this again once it is committed or rolled back"
+		die "an update is in progress or awaiting commit, and may hold the old tokens; nothing retired. Run this again once it is committed or rolled back (a new volume a rollback left parked is freed by concordctl oci discard-parked)"
 	fi
 	if [[ -n $r_tok ]]; then
 		names=$(upd_token_names) || die "cannot list the update user's tokens with pveum"
@@ -1973,7 +1989,31 @@ if [[ $mode == retire_old ]]; then
 			say "the old update token $UPD_USERID!$r_tok is gone already"
 		fi
 	fi
-	if [[ -n $r_agent && -f $AGENT_BIN && -f $AGENT_CONF ]]; then
+	# The agent's half is the hash of the token the rotation added. When the
+	# agent no longer holds it, its tokens were changed since, as by
+	# `concord-agent init --rotate-token` (install.sh --rotate-token), which
+	# replaces them all, the rotation's old one included. Asking the agent to
+	# keep a token it does not have would refuse on every run and hold up
+	# every later --rotate, so nothing is retired on the agent; what it still
+	# accepts is said. Read from the agent's own file; one it cannot read is
+	# left to the agent, whose refusal names the repair.
+	r_agent_gone=0
+	if [[ -n $r_agent && -f $AGENT_CONF ]]; then
+		hf=$(sed -n 's/^token_hash = "\(\/[^"]*\)"$/\1/p' "$AGENT_CONF" | head -n1)
+		hf=$HR${hf:-/etc/concord-agent/token.sha256}
+		if [[ -f $hf && -r $hf ]] && have=$(tr 'A-F' 'a-f' <"$hf") && [[ -n $have ]] &&
+			! grep -qvE '^[[:space:]]*([0-9a-f]{64})?[[:space:]]*$' <<<"$have"; then
+			if ! grep -qE "^[[:space:]]*$r_agent[[:space:]]*\$" <<<"$have"; then
+				r_agent_gone=1
+				n=$(grep -cE '[0-9a-f]{64}' <<<"$have")
+				say "the agent no longer holds the token this rotation gave it, so its tokens were changed since (install.sh --rotate-token replaces them all, the rotation's old one included); nothing retired on the agent"
+				((n < 2)) || say "the agent accepts $n tokens; if one is the rotation's old one or otherwise unused, keep only the one in use: $AGENT_BIN --config $AGENT_CONF init --keep-token SHA256 (the SHA-256 of the token in your client file)"
+			fi
+		fi
+	fi
+	if ((r_agent_gone)); then
+		:
+	elif [[ -n $r_agent && -f $AGENT_BIN && -f $AGENT_CONF ]]; then
 		if ((dry)); then
 			echo "DRY-RUN: $AGENT_BIN init --keep-token $r_agent"
 		else

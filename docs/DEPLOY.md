@@ -292,18 +292,36 @@ names `--rotate`. It never replaces a secret without `--rotate`.
 beside the old one (under the other of the names `update` and `update2`) and
 the agent is given a second token beside its first; the client config (and
 the Concord server, with `--server`) gets the new ones, and only then are the
-old ones retired, and only if no update is running on the host, whoever runs
-it: a `concordctl` started before the rotation, or a server that has this host
-in its own file, read the old ones when it started and would lose PVE and the
-agent mid-way, its rollback included. "Running" is what `--unenroll` checks
-too: a guest of the pool locked or in the scratch range, Concord's scratch
-container, bind snapshots held by the agent, an update journal in the user's
-`~/.config/concord` (an update not yet committed or rolled back), or a
-`concordctl` process. If any is there, both tokens are kept working, the run
-names what it found, and once the update is committed or rolled back,
-`sudo bash ./deploy.sh --retire-old` retires the old ones; it checks the same
-things again and retires nothing while any is there. A further `--rotate`
-waits for that.
+old ones retired, and only if no update shows on the host: a `concordctl`
+started before the rotation, or a server that has this host in its own file,
+read the old ones when it started and would lose PVE and the agent mid-way,
+its rollback included. What counts is what `--unenroll` checks too:
+
+- on PVE, a guest of the pool that is locked (a backup or another task), in the
+  scratch range, Concord's scratch container, or that has an `unusedN` volume
+  (an update parks the old root volume there from its swap until it is
+  committed, and a rollback parks the new one there until `concordctl oci
+  discard-parked`);
+- on the host, bind snapshots held by the agent, an update journal in the
+  user's `~/.config/concord` (an update not yet committed or rolled back), or a
+  running `concordctl`.
+
+An update run from another machine or a Concord server is seen only through
+PVE: from its backup on, until it is committed, and longer when a rollback
+left a volume parked. Not seen are its checks before the backup and the
+download of its template between the backup and the scratch container; a token
+retired then stops it before it has changed the guest. An `unusedN` volume that
+is no update's holds the retirement up until it is freed.
+
+If any is there, both tokens are kept working, the run names what it found,
+and once the update is committed or rolled back, `sudo bash ./deploy.sh
+--retire-old` retires the old ones; it checks the same things again, for the
+user the enrolment was made for (another `--for-user` is refused), and retires
+nothing while any is there. If the agent no longer holds the token the
+rotation gave it, its tokens were changed in the meantime (`install.sh
+--rotate-token` replaces them all, the rotation's old one included):
+`--retire-old` then retires nothing on the agent, says so (and how many tokens
+it still accepts), retires the old update token and forgets the rest. A further `--rotate` waits for `--retire-old`.
 
 A token made before the update role carried `Pool.Audit` (by `--update-token`
 of 0.2.x, or by hand) cannot read its pool's members, and `concordctl oci
@@ -404,10 +422,15 @@ answers with its token. The privileges are read with the token itself, from
 compared path by path: the pool role on the pool, the storage role on each
 storage the host names, the template role on the template storage and the
 node role on the node are all required; the pool role is also allowed on the
-pool's own members (PVE reports a pool grant on each guest and storage in the
-pool, so a pool that holds a storage is fine); nothing else is allowed
-anywhere, so a token with too little, or with any grant made by hand, through
-a group or through another pool, is refused. It keeps nothing unless all of that holds; a
+guests PVE lists as the pool's members and on any storage (PVE reports a pool
+grant on each guest and storage the pool names, and on a storage it grants
+nothing, so a pool that holds a storage, or still names one PVE no longer has,
+is fine); nothing else is allowed anywhere, so a token with too little, or
+with any grant made by hand, through a group or through another pool, is
+refused. A pool that names a guest PVE does not have is refused too, as it
+looks the same as a hand grant on that guest; the refusal names both causes
+and the command that drops the guest from the pool (`pveum pool modify P
+--delete 1 --vms N`). It keeps nothing unless all of that holds; a
 refusal leaves the code usable for a corrected run, and the host's run undoes
 what it made. While a host's enrolment changes, no job starts on it (409
 `busy`), and a change is refused while one runs or an update awaits commit. It keeps the secrets in

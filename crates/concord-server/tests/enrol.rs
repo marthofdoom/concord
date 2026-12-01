@@ -139,11 +139,12 @@ fn pve(head: &str) -> (u16, String) {
     let got = header(head, "authorization").unwrap_or("");
     let pool_role = r#"{"Pool.Audit":1,"VM.Allocate":1,"VM.Audit":1,"VM.Backup":1,"VM.Config.Disk":1,
         "VM.Config.Network":1,"VM.Config.Options":1,"VM.PowerMgmt":1}"#;
-    let with = |path: &str| {
-        GRANTED.replace(
-            r#""/": {}"#,
-            &format!(r#""/": {{}}, "{path}": {pool_role}"#),
-        )
+    let with = |paths: &[&str]| {
+        let more: String = paths
+            .iter()
+            .map(|p| format!(r#", "{p}": {pool_role}"#))
+            .collect();
+        GRANTED.replace(r#""/": {}"#, &format!(r#""/": {{}}{more}"#))
     };
     let (perms, store_member) = if got == auth(UPDATE_SECRET) {
         (GRANTED.to_string(), false)
@@ -155,16 +156,21 @@ fn pve(head: &str) -> (u16, String) {
     } else if got == auth(BARE_SECRET) {
         (r#"{"/": {}}"#.into(), false)
     } else if got == auth(POOL_STORE_SECRET) {
-        (with("/storage/tank"), true)
+        // A storage in the pool, and one the pool still names that PVE no
+        // longer has: the pool role reaches both, GET /pools lists only tank.
+        (with(&["/storage/tank", "/storage/gone"]), true)
     } else if got == auth(STRAY_SECRET) {
-        (with("/vms/130"), false)
+        (with(&["/vms/130"]), false)
     } else {
         return (401, "{}".into());
     };
     if head.starts_with("GET /api2/json/access/permissions ") {
         return (200, format!(r#"{{"data":{perms}}}"#));
     }
-    // GET /pools?poolid=pool1 as API2/Pool.pm answers it: Pool.Audit needed.
+    // GET /pools?poolid=pool1 as API2/Pool.pm of pve-manager 9.2.28 answers
+    // it: 403 without Pool.Audit on the pool (line 97; 9.2.21 checks it with
+    // noerr and answers anyway), and a storage PVE no longer has left out
+    // (lines 120-122).
     if head.starts_with("GET /api2/json/pools?poolid=pool1 ") {
         if got == auth(BARE_SECRET) {
             return (403, r#"{"data":null}"#.into());
@@ -203,6 +209,7 @@ fn agent(head: &str) -> (u16, String) {
         mem_total_bytes: None,
         mem_available_bytes: None,
         ksm_pages_shared: None,
+        ksm_saved_bytes: None,
         zfs_arc: None,
         cpu: CpuFacts {
             model: None,
@@ -576,6 +583,19 @@ async fn a_claim_is_checked_against_pve_and_the_agent_before_anything_is_kept() 
             .is_some_and(|e| e.contains("Sys.Modify on /")),
         "{v}"
     );
+    // The pool role on a guest the pool does not list: a hand ACL, or the
+    // pool naming a guest PVE does not have; the command for the second.
+    let (_, v, _) = {
+        let mut b = claim(&app, &c);
+        b["update_secret"] = json!(STRAY_SECRET);
+        send(&app, "/api/v1/enrol/claim", b).await
+    };
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("pveum pool modify pool1 --delete 1 --vms 130")),
+        "{v}"
+    );
 
     let mut b = claim(&app, &c);
     b["agent_token"] = json!("f".repeat(64));
@@ -794,9 +814,10 @@ async fn a_host_the_inventory_has_no_node_for_is_not_enrolled() {
     assert!(app.oci.store().enrolments().expect("store").is_empty());
 }
 
-/// `deploy.sh` takes a pool that exists already, which may hold a storage:
-/// PVE then reports the pool role on that storage, which the check allows
-/// for the pool's members only (the STRAY case above is the other side).
+/// `deploy.sh` takes a pool that exists already, which may hold a storage, or
+/// still name one PVE no longer has: PVE then reports the pool role on that
+/// storage, which grants nothing there and is allowed. (On a guest the pool
+/// does not list it is refused: the STRAY case above.)
 #[tokio::test]
 async fn a_pool_that_holds_a_storage_passes_the_privilege_check() {
     let env = Env::new().await;

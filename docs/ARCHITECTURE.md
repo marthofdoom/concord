@@ -802,8 +802,11 @@ makes, with exactly the update roles' privileges) and reaches the host agent
 from its own network before it keeps them, keeps them in the store, and
 switches the host's updates on while it runs, with new jobs on the host held
 off until the switch is made; a rotation hands the new tokens over before the
-old ones are retired, so the server never holds dead credentials, and the old ones stay until no update
-runs on the host, whoever runs it (`deploy.sh --retire-old` retires them then); the configuration file wins over an
+old ones are retired, so the server never holds dead credentials, and the old ones stay while an update
+shows on the host (`deploy.sh --retire-old` retires them then). An update run from elsewhere shows only through
+PVE: a lock on the guest, the scratch container, and an `unusedN` volume on the guest from the move of the new
+root volume until commit (or, after a rollback, until discard-parked); its checks and template download before
+the scratch container do not show, and a token retired then stops it before the guest changes. The configuration file wins over an
 enrolment. The agent then listens on the host's address on its route to the
 server and accepts connections from the server and the host only. Schema changes are numbered migrations,
 each applied in one transaction with the version it reaches; a store newer
