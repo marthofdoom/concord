@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-01)
+
+Two fixes to the web console (its periodic refresh, and the placement panel's
+reason for an unknown configuration), and the types and documentation for the
+appliance API. No change to how the server or the host agent behave
+otherwise, and nothing to do when upgrading from 0.3.0 beyond `deploy.sh
+--upgrade` with the 0.3.1 template.
 
 ### Added
 
