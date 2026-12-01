@@ -655,10 +655,12 @@ per resource, by nearest rank (no interpolation).
 
 - **Sustained** is entered only when pressure lasted the whole long window:
   every one of the six 5-minute sub-windows of the last 30 minutes has its
-  median (p50) above 25%, that is a majority of the slice is hot, **and** the window was observed (samples span at least 90% of it,
-  and no gap, including at the window's edges, is longer than 2 minutes; the
-  interval is therefore capped at 60 seconds). A periodic load
-  therefore needs more than half duty, and one hot sample per slice (a spike a
+  median (p50) above 25%, that is a majority of the slice is hot, **and**
+  the window was observed (samples span at least 90% of it, and no gap,
+  including at the window's edges, is longer than 2 minutes; the interval is
+  therefore capped at 60 seconds). A periodic load therefore needs more than
+  half duty at 5 to 30 s sampling (about 40% at 60 s, when in step with the
+  ticks), and one hot sample per slice (a spike a
   tick happened to land on) counts for nothing at any interval. The shortest
   burst that can fill all six is about 25 minutes (four whole slices and half
   of each end slice); anything shorter is never sustained, however hard it hits.

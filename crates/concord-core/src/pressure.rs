@@ -8,10 +8,11 @@
 //! only entered when the long window was observed end to end (at least 90% of
 //! it, with no sampling gap over two minutes) **and** every 5-minute
 //! sub-window of it has its p50 over the enter line, that is a majority of
-//! the slice is hot. A periodic load needs more than half duty to count, and
-//! a burst shorter than about 25 minutes cannot make every sub-window hot,
-//! however hard it hits (the two end slices need half of themselves each);
-//! both hold at any sampling interval. Once
+//! the slice is hot. A periodic load needs more than half duty at the default
+//! 15 s (5 to 30 s); at 60 s each sample stands for a minute, so a load in
+//! step with the ticks can count from about 40% duty. A burst shorter than
+//! about 25 minutes cannot make every sub-window hot, however hard it hits
+//! (the two end slices need half of themselves each), at any interval. Once
 //! entered the state is kept until the 30-minute p90 falls to the lower exit
 //! line, so a reading that hovers at the line does not flap.
 

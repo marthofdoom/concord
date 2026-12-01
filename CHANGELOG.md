@@ -34,8 +34,9 @@ OCI updates run from the Concord server, through its API, so the web UI and
   without an agent has no host PSI and says why. Pressure is called sustained
   only when it lasted the whole 30-minute window: every 5-minute sub-window has
   its median over 25% (a majority of the slice; the shortest burst is about 25
-  minutes, and a periodic load needs over half duty), with the window observed end to end (90% covered, no gap over
-  2 minutes), until the 30-minute p90 is back under 10%; a burst is a spike and
+  minutes, and a periodic load needs over half duty at 5 to 30 s sampling,
+  about 40% at 60 s when in step with the ticks), with the window observed
+  end to end (90% covered, no gap over 2 minutes), until the 30-minute p90 is back under 10%; a burst is a spike and
   counts for nothing. Verdicts are always judged over the same six hours,
   whatever window was asked for. `GET /api/v1/hosts/{host}/pressure` and
   `GET /api/v1/guests/{host}/{vmid}/pressure` (`?window=5m|30m|24h`),
