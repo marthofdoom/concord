@@ -11,7 +11,7 @@ import { createLeasePanel, leaseText } from "/ui/leases.js";
 import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 import { DEFAULT_WINDOW, pressureCard, pressureOutcome } from "/ui/pressure.js";
 import { createMovePanel } from "/ui/migrate.js";
-import { listen, mount, onSettled, patch, paused, rendered } from "/ui/dom.js";
+import { assign, listen, mount, onSettled, patch, paused, rendered } from "/ui/dom.js";
 
 const REFRESH_MS = 5000;
 const root = document.getElementById("app");
@@ -45,7 +45,7 @@ function h(tag, props, ...kids) {
     if (k === "class") el.className = v;
     else if (k === "text") el.textContent = v;
     else if (k.startsWith("on")) listen(el, k.slice(2), v);
-    else if (k in el && k !== "list") el[k] = v;
+    else if (k in el && k !== "list") assign(el, k, v);
     else el.setAttribute(k, v);
   }
   for (const kid of kids.flat()) {
@@ -838,7 +838,7 @@ function jobBox(job) {
   if (!job) return null;
   const b = job.state === "running" ? { cls: "warn", glyph: "◆", text: "running" } : job.state === "done" ? { cls: "ok", glyph: "●", text: "done" }
     : job.state === "unknown" ? { cls: "warn", glyph: "?", text: "state unknown" } : { cls: "bad", glyph: "✕", text: "failed" };
-  return h("section", { class: "card", "aria-live": "polite" }, h("h2", { text: "Job: " + job.action }),
+  return h("section", { class: "card", "data-key": "job", "aria-live": "polite" }, h("h2", { text: "Job: " + job.action }),
     h("p", {}, badge(b), h("span", { class: "muted small", text: "job " + job.id }), job.state === "running" && job.note ? h("span", { class: "warn small", text: " " + job.note }) : null),
     job.error ? h("p", { class: "err", role: "alert", text: job.error }) : null,
     job.result ? h("pre", { class: "mono small", text: job.result }) : null,
@@ -848,7 +848,7 @@ function jobBox(job) {
 // What an adopt recorded, what it replaced, and what the engine warns about.
 function adoptNote(a) {
   if (!a) return null;
-  return h("section", { class: "card", "aria-live": "polite" }, h("h2", { text: "Adopted" }),
+  return h("section", { class: "card", "data-key": "adopted", "aria-live": "polite" }, h("h2", { text: "Adopted" }),
     h("p", {}, a.recorded ? "Recorded " : "Already recorded as ", h("span", { class: "mono", text: a.reference }), " at ", shortD(a.platform_digest), "."),
     a.replaces ? h("p", {}, "This replaces the earlier record at ", shortD(a.replaces), ".") : null,
     (a.warnings || []).length ? h("div", {}, h("h3", { text: "Warnings" }), h("ul", {}, a.warnings.map((w) => h("li", { class: "warn", text: w })))) : null);
@@ -912,8 +912,8 @@ function ociGuestView(host, vmid) {
     const sel = (b) => {
       // The handler runs on the live select (dom.js), not on `s`: read e.target.
       const s = h("select", { "aria-label": "Class for " + b.mp, disabled: !admin, title: admin ? "" : "Read-only users cannot change this.", onchange: (e) => { chosen[b.mp] = e.target.value; sig = ""; paint(); } },
-        h("option", { value: "", text: "choose…" }), h("option", { value: "config", text: "config (backed up with the guest)" }), h("option", { value: "bulk", text: "bulk (large data, not copied)" }));
-      s.value = chosen[b.mp] || "";
+        h("option", { value: "", text: "choose…" }), h("option", { value: "config", selected: chosen[b.mp] === "config", text: "config (backed up with the guest)" }),
+        h("option", { value: "bulk", selected: chosen[b.mp] === "bulk", text: "bulk (large data, not copied)" }));
       return s;
     };
     const body = bindsBody(g, chosen);
@@ -934,9 +934,15 @@ function ociGuestView(host, vmid) {
     const busy = !!S.job && S.job.key === key && S.job.state === "running";
     const p = S.plan && S.plan.key === planKey(g) ? S.plan : null;
     const acts = Object.fromEntries(ociActions(g, { admin: isAdmin(), planOk, busy, stale: !!(S.ociGuest && S.ociGuest.stale), pending }).map((a) => [a.id, a]));
-    const btn = (id, label, onclick, quiet) => h("button", { type: "button", class: quiet ? "quiet" : "", text: label, disabled: !acts[id].enabled, title: acts[id].why, onclick });
+    const btn = (id, label, onclick, quiet, domId) => h("button", { type: "button", id: domId, class: quiet ? "quiet" : "", text: label, disabled: !acts[id].enabled, title: acts[id].why, onclick });
+    // Adopting swaps the Adopt form for the "Re-adopt as" fields. The blocks
+    // here, like the page's sections (one comes and goes above this one), are
+    // keyed so none is taken for another, and the fields keep their ids across
+    // the swap, as Re-adopt takes the Adopt button's once that is gone, so the
+    // focus passes from the form that goes to what replaces it (dom.js,
+    // passFocus).
     return h("div", {},
-      g.state === "unmanaged" ? h("form", { class: "filters", onsubmit: (e) => {
+      g.state === "unmanaged" ? h("form", { class: "filters", "data-key": "adopt", onsubmit: (e) => {
         e.preventDefault();
         const b = adoptBody(typed.ref, typed.dig);
         if (!b) { setErr("Enter an image reference with no spaces."); return; }
@@ -944,11 +950,11 @@ function ociGuestView(host, vmid) {
       } },
         h("label", { class: "grow" }, h("span", { text: "Image reference" }), refField()),
         h("label", { class: "grow" }, h("span", { text: "Digest (optional)" }), digField()),
-        h("button", { type: "submit", text: "Adopt", disabled: !acts.adopt.enabled, title: acts.adopt.why })) : null,
-      g.state !== "unmanaged" && isAdmin() ? h("div", { class: "filters" },
+        h("button", { type: "submit", id: "aa", text: "Adopt", disabled: !acts.adopt.enabled, title: acts.adopt.why })) : null,
+      g.state !== "unmanaged" && isAdmin() ? h("div", { class: "filters", "data-key": "readopt" },
         h("label", { class: "grow" }, h("span", { text: "Re-adopt as: image reference" }), refField()),
         h("label", { class: "grow" }, h("span", { text: "Digest (optional)" }), digField())) : null,
-      h("div", { class: "filters" },
+      h("div", { class: "filters", "data-key": "bar" },
         btn("check", "Check now", () => run("check", g), true),
         btn("plan", "Plan update", () => {
           const o = planOptions({ to: typed.to, hours: typed.hours, accept: typed.accept });
@@ -960,7 +966,7 @@ function ociGuestView(host, vmid) {
           const b = adoptBody(typed.ref, typed.dig);
           if (!b) { setErr("Enter the image reference to re-adopt as, with no spaces."); return; }
           run("readopt", g, b);
-        }, true),
+        }, true, g.state === "unmanaged" ? null : "aa"),
         btn("commit", "Commit…", () => run("commit", g)),
         btn("rollback", "Roll back…", () => run("rollback", g), true),
         btn("recover", "Recover…", () => run("recover", g), true),
@@ -1016,11 +1022,11 @@ function ociGuestView(host, vmid) {
           ["Result", lastUpdateText(g.last, t)], ["When", g.last ? when(g.last.at) : "never"],
           ["Backup", g.last && g.last.backup ? h("span", { class: "mono", text: g.last.backup }) : "none"],
           ["Parked volumes", (g.parked || []).length ? h("span", { class: "mono", text: g.parked.join(", ") }) : "none"]]))),
-      h("section", { class: "card" }, h("h2", { text: "Actions" }), actions(g)),
-      h("section", { class: "card" }, h("h2", { text: "Plan" }), plan(g)),
+      h("section", { class: "card", "data-key": "actions" }, h("h2", { text: "Actions" }), actions(g)),
+      h("section", { class: "card", "data-key": "plan" }, h("h2", { text: "Plan" }), plan(g)),
       jobBox(S.job && S.job.key === key ? S.job : null),
-      h("section", { class: "card" }, h("h2", { text: "Bind mounts" }), binds(g, isAdmin())),
-      h("section", { class: "card" }, h("h2", { text: "History" }),
+      h("section", { class: "card", "data-key": "binds" }, h("h2", { text: "Bind mounts" }), binds(g, isAdmin())),
+      h("section", { class: "card", "data-key": "history" }, h("h2", { text: "History" }),
         (g.history || []).length ? h("div", { class: "tablewrap" }, h("table", { class: "dense" },
           h("thead", {}, h("tr", {}, ["When", "Kind", "Result", "Detail"].map((x) => h("th", { scope: "col", text: x })))),
           h("tbody", {}, g.history.map((e) => h("tr", {}, h("td", { text: when(e.at) }), h("td", { text: e.kind }),

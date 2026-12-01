@@ -4,14 +4,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Element, installDom, makeTimers } from "./support/dom-shim.mjs";
-import { inUse, listen, patch, rendered } from "../assets/dom.js";
+import { assign, inUse, listen, patch, rendered } from "../assets/dom.js";
 
 function h(tag, props = {}, ...kids) {
   const el = new Element(tag);
   for (const [k, v] of Object.entries(props)) {
     if (k === "text") el.textContent = v;
     else if (k.startsWith("on")) listen(el, k.slice(2), v);
-    else if (k in el) el[k] = v;
+    else if (k in el) assign(el, k, v);
     else el.setAttribute(k, v);
   }
   for (const kid of kids.flat()) if (kid !== null && kid !== false) el.append(typeof kid === "string" ? document.createTextNode(kid) : kid);

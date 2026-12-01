@@ -60,6 +60,8 @@ table.dense { border-collapse: collapse; width: 100%; }
 .dense .num { text-align: right; font-variant-numeric: tabular-nums; }
 .dense tbody tr:hover { background: var(--bg); }
 .stale-row td { font-style: italic; }
+/* What the page has dropped but the person is still in (dom.js): shown as not live until they leave it. */
+.retired { opacity: .55; }
 .sort { all: unset; cursor: pointer; font-weight: 600; color: var(--muted); }
 .sort:focus-visible { outline: 3px solid var(--focus); }
 .tag { margin-left: 6px; font-size: 11px; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; color: var(--muted); }

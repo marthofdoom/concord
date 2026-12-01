@@ -167,6 +167,61 @@ try {
   check(await run(`${panel}.querySelectorAll('form').length === 1 && document.activeElement === window.__reason && window.__reason.isConnected && window.__reason.value === ''`), "a save keeps one form, the focus in Reason, and clears the draft");
   check(/anti\s+group db\s+split/.test(await run(`${panel}.innerText`)), "the saved rule is shown");
 
+  // dom.js against a real DOM, where an <option>'s and a <meter>'s value are attributes and focus is the
+  // browser's: options that shift under a select (unfocused, and focused as the guests filter patches it),
+  // a meter, a retired form, and the focus passing to a successor with its caret.
+  const r = JSON.parse(await run(`(async () => {
+    const { assign, listen, patch, rendered } = await import('/ui/dom.js');
+    const h = (tag, props = {}, ...kids) => {
+      const el = document.createElement(tag);
+      for (const [k, v] of Object.entries(props)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'text') el.textContent = v; else if (k.startsWith('on')) listen(el, k.slice(2), v); else if (k in el) assign(el, k, v); else el.setAttribute(k, v);
+      }
+      for (const kid of kids.flat()) if (kid) el.append(kid);
+      rendered(el);
+      return el;
+    };
+    const root = document.createElement('div');
+    document.getElementById('main').append(root);
+    const out = {};
+    const opts = (vals) => vals.map((v) => h('option', { value: v, text: v || 'All' }));
+    const pairs = (sel) => [...sel.options].map((o) => o.value + '=' + o.textContent).join(' ') + ' chosen ' + sel.value + '=' + sel.selectedOptions[0].textContent;
+    patch(root, h('select', {}, opts(['', 'a', 'c'])), h('meter', { min: 0, max: 100, value: 10 }));
+    const sel = root.querySelector('select');
+    sel.value = 'c';
+    patch(root, h('select', {}, opts(['', 'a', 'b', 'c'])), h('meter', { min: 0, max: 100, value: 80 }));
+    out.unfocused = pairs(sel);
+    out.meter = root.querySelector('meter').value;
+    sel.focus();
+    patch(sel, opts(['', 'a', 'a2', 'b', 'c']));
+    out.focused = pairs(sel) + (document.activeElement === sel ? ' focused' : ' blurred');
+    const form = (on) => [on ? h('form', { 'data-key': 'old' }, h('input', { id: 'x1', type: 'text' }), h('input', { id: 'x2', type: 'text' }), h('button', { type: 'submit', text: 'Go' })) : null, h('p', { text: 'after' })];
+    patch(root, form(true));
+    const x2 = root.querySelector('#x2'), f = root.querySelector('form');
+    x2.focus();
+    patch(root, form(false));
+    out.retired = [document.activeElement === x2, f.isConnected, f.querySelector('button').disabled, f.querySelectorAll('[id]').length, f.getAttribute('aria-disabled'), getComputedStyle(f).opacity].join(' ');
+    x2.blur();
+    patch(root, form(false));
+    out.gone = !f.isConnected;
+    const swap = (old) => [old ? h('form', { 'data-key': 'adopt' }, h('input', { id: 'sw', type: 'text', value: 'hello' })) : h('div', { 'data-key': 'readopt' }, h('input', { id: 'sw', type: 'text', value: 'hello' }))];
+    patch(root, swap(true));
+    const from = root.querySelector('#sw');
+    from.focus(); from.setSelectionRange(2, 2);
+    patch(root, swap(false));
+    const to = root.querySelector('#sw');
+    out.passed = [to !== from, document.activeElement === to, to.selectionStart, root.querySelectorAll('form').length, root.querySelectorAll('.retired').length].join(' ');
+    document.activeElement.blur();
+    root.remove();
+    return JSON.stringify(out);
+  })()`));
+  check(r.unfocused === "=All a=a b=b c=c chosen c=c", "options shifting under a select keep value with label, and the choice by value: " + r.unfocused);
+  check(r.focused === "=All a=a a2=a2 b=b c=c chosen c=c focused", "the same under a focused select patched directly: " + r.focused);
+  check(r.meter === 80, "a meter follows the page: " + r.meter);
+  check(r.retired === "true true true 0 true 0.55" && r.gone === true, "a retired form keeps the focus, is dimmed and off, has no ids, and goes on blur: " + r.retired);
+  check(r.passed === "true true 2 0 0", "the focus passes to the successor with the same id, caret included, and nothing is retired: " + r.passed);
+
   // Read-only: no import panel, actions off.
   role = "readonly";
   await open("/updates");
