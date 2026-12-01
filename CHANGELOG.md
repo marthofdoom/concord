@@ -77,15 +77,14 @@ agent facts. Nothing here moves a guest yet: the preflight only reads.
   across majors), bind and device mounts, keys only root@pam may set, cicustom
   snippets, tags, the token's privileges on both hosts, memory headroom, locks,
   HA, replication, snapshots, linked clones, VMID availability, and the guest's
-  pins. It never fails as a whole: a read that
-  fails is a failed check with its reason. Containers with bind or device
-  mount points fail until the agent re-bind path exists (not built yet).
-  The checks read from the server's inventory token and, for privileges
-  (and to re-read a withheld config or cicustom, and the tags check), from a
-  per-host `[hosts.migrate]` token; without it every guest reports as unable to
-  move (`token_id`; secret under
-  `"<host>/migrate"` or `CONCORD_MIGRATE_TOKEN_<HOST>`). Nothing is stored and
-  nothing moves.
+  pins. It never fails as a whole: a read that fails is a failed check with
+  its reason. Containers with bind or device mount points fail until the
+  agent re-bind path exists (not built yet). The checks read from the
+  server's inventory token and, for privileges (and to re-read a withheld
+  config or cicustom, and the tags check), from a per-host `[hosts.migrate]`
+  token (`token_id`; secret under `"<host>/migrate"` or
+  `CONCORD_MIGRATE_TOKEN_<HOST>`); without it every guest reports as unable to
+  move. Nothing is stored and nothing moves.
 - Host agent: `GET /v1/host/report` (PSI, memory, KSM, ZFS ARC, CPU model and
   flags, per-disk scheduler, per-NIC speed and state, uptime, boot id, and
   whether the modules named by the new `required_modules` key in `agent.toml`
