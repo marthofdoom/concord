@@ -7,6 +7,10 @@ fn gen(start: u64, n: usize, f: impl Fn(usize) -> f64) -> Vec<(u64, f64)> {
     (0..n).map(|i| (start + i as u64 * IV, f(i))).collect()
 }
 
+fn gen_at(step: u64, n: usize, f: impl Fn(usize) -> f64) -> Vec<(u64, f64)> {
+    (0..n).map(|i| (i as u64 * step, f(i))).collect()
+}
+
 fn at(series: &[(u64, f64)]) -> u64 {
     series.last().map_or(0, |s| s.0)
 }
@@ -106,9 +110,9 @@ fn a_synthetic_spike_is_a_spike_and_never_sustained() {
 fn a_burst_shorter_than_the_window_is_never_sustained() {
     // 30 minutes of 1% with a pinned 95% burst at the end: from 3 minutes up
     // to 20, it is never sustained, at the end of the burst or at any later
-    // point while it stays in the window. (A sub-window counts as hot when
-    // more than a tenth of it is, so the shortest burst that can fill all six
-    // is about 21.5 minutes: four whole slices and 45 s at each end.)
+    // point while it stays in the window. (A sub-window counts as hot when a
+    // majority of it is, so the shortest burst that can fill all six is about
+    // 25 minutes: four whole slices and half of each end slice.)
     for burst in [13usize, 14, 40, 80] {
         let s = gen(0, 121 + burst, |i| if i >= 121 { 95.0 } else { 1.0 });
         for upto in [121 + burst, 121 + burst + 30, 121 + burst + 60] {
@@ -117,6 +121,58 @@ fn a_burst_shorter_than_the_window_is_never_sustained() {
             let v = classify(&all, at(&all));
             assert_ne!(v.level, Some(Level::Sustained), "burst {burst} upto {upto}");
         }
+    }
+}
+
+#[test]
+fn an_intermittent_load_is_not_sustained() {
+    // 45 s of saturation every 5 minutes (15% duty), at every phase, for hours.
+    for phase in 0..20usize {
+        let s = gen(0, 960, |i| if (i + phase) % 20 < 3 { 95.0 } else { 1.0 });
+        assert_ne!(
+            classify(&s, at(&s)).level,
+            Some(Level::Sustained),
+            "phase {phase}"
+        );
+    }
+    // At one sample a minute a slice holds five: one hot sample per slice is a
+    // 15 s burst a tick happened to land on, not pressure.
+    for phase in 0..5u64 {
+        let s: Vec<(u64, f64)> = (0..240)
+            .map(|i| (i * 60, if (i + phase) % 5 == 0 { 95.0 } else { 1.0 }))
+            .collect();
+        assert_ne!(
+            classify(&s, at(&s)).level,
+            Some(Level::Sustained),
+            "phase {phase}"
+        );
+    }
+}
+
+#[test]
+fn a_continuous_burst_of_about_25_minutes_is_sustained() {
+    // The shortest one sits inside the half hour with cold edges: half of the
+    // oldest and of the newest slice, four whole slices between. 26 minutes
+    // with 2 minutes of quiet either side is enough; 22 is not.
+    let run = |step: u64, burst_min: u64| {
+        let per = 60 / step;
+        let quiet = 40 * per;
+        let hot = burst_min * per;
+        let tail = 2 * per;
+        let s = gen_at(step, (quiet + hot + tail) as usize, |i| {
+            if (quiet..quiet + hot).contains(&(i as u64)) {
+                95.0
+            } else {
+                1.0
+            }
+        });
+        // Was it ever sustained along the way?
+        (quiet..s.len() as u64)
+            .any(|k| classify(&s[..=k as usize], s[k as usize].0).level == Some(Level::Sustained))
+    };
+    for step in [15, 60] {
+        assert!(run(step, 26), "26 min at {step} s");
+        assert!(!run(step, 22), "22 min at {step} s");
     }
 }
 
@@ -225,9 +281,10 @@ fn it_leaves_sustained_once_the_window_is_under_exit() {
 
 #[test]
 fn hovering_at_the_enter_line_does_not_flap() {
-    // Alternating 24 and 26: p90 is 26 once the half hour is full, 24 never
-    // clears the exit line, so it enters once and then stays.
-    let s = gen(0, 400, |i| if i % 2 == 0 { 24.0 } else { 26.0 });
+    // Two samples in three at 26, one at 24: the median is 26 once the half
+    // hour is full, 24 never clears the exit line, so it enters once and then
+    // stays.
+    let s = gen(0, 400, |i| if i % 3 == 0 { 24.0 } else { 26.0 });
     let mut levels = Vec::new();
     for k in 125..400 {
         levels.push(classify(&s[..=k], s[k].0).level);

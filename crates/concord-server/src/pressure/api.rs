@@ -47,6 +47,28 @@ pub fn routes(store: Arc<SampleStore>, inventory: InventoryHandle, interval_secs
         })
 }
 
+/// The pressure paths when the history could not be opened: a 503 that says
+/// why, instead of the "no such endpoint" the fallback would give.
+pub fn unavailable_routes(reason: String) -> Router {
+    let reason = Arc::new(reason);
+    let answer = move || {
+        let reason = reason.clone();
+        async move {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": format!("pressure sampling is off: {reason}"),
+                    "code": "pressure_unavailable",
+                })),
+            )
+                .into_response()
+        }
+    };
+    Router::new()
+        .route("/api/v1/hosts/{host}/pressure", get(answer.clone()))
+        .route("/api/v1/guests/{host}/{vmid}/pressure", get(answer))
+}
+
 #[derive(Deserialize)]
 struct Q {
     window: Option<String>,

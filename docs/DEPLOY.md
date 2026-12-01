@@ -405,10 +405,12 @@ status), on top of the inventory poller's own.
 
 The pressure history is its own file, `samples.db` (0600), in `state_dir`, so
 it cannot fail OCI update records in `concord.db`. `samples_max_mb` (default
-128, 16 to 8192) is the most it may hold: over it, the oldest hourly rollups
+128, 16 to 8192) is the most its data may hold: over it, the oldest hourly rollups
 go, then the oldest raw samples. `samples_min_free_mb` (default 100, 16 to
 102400) is the free space on the state filesystem under which sampling stops
-(an event on every host and a log line; it resumes at a quarter above). Size it
+(an event on every host and a log line; it resumes at a quarter above). The
+write-ahead log (`samples.db-wal`, `-shm`) is outside the budget but capped: it
+stays at a few MB and is cut back to 8 MB after a checkpoint. Size it
 from the figures below (measured: about 0.95 MB per running guest per day at 15
 seconds, about 1.5 MB per host per day, 0.7 MB per guest and 0.5 MB per host for
 30 days of rollups; all scale with 15 / interval):

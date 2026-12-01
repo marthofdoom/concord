@@ -449,3 +449,14 @@ fn the_history_has_its_own_schema_version_and_file() {
     // The main store's file is untouched by any of this.
     assert!(!dir.path().join("concord.db").exists());
 }
+
+#[test]
+fn the_wal_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = SampleStore::open(&dir.path().join("samples.db"), u64::MAX).unwrap();
+    let limit: i64 = s
+        .conn()
+        .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(limit, 8 << 20);
+}

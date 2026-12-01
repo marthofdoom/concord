@@ -7,10 +7,11 @@
 //! pressure that lasted the whole long window is. "Sustained" is therefore
 //! only entered when the long window was observed end to end (at least 90% of
 //! it, with no sampling gap over two minutes) **and** every 5-minute
-//! sub-window of it has its p90 over the enter line. A burst shorter than
-//! about 21 minutes cannot make every sub-window hot, however hard it hits
-//! (a slice is hot once more than a tenth of it is, so the two end slices
-//! need only 45 seconds each). Once
+//! sub-window of it has its p50 over the enter line, that is a majority of
+//! the slice is hot. A periodic load needs more than half duty to count, and
+//! a burst shorter than about 25 minutes cannot make every sub-window hot,
+//! however hard it hits (the two end slices need half of themselves each);
+//! both hold at any sampling interval. Once
 //! entered the state is kept until the 30-minute p90 falls to the lower exit
 //! line, so a reading that hovers at the line does not flap.
 
@@ -360,6 +361,11 @@ fn p90_of(w: &[(u64, f64)]) -> Option<f64> {
     dist(&v).map(|d| d.p90)
 }
 
+fn p50_of(w: &[(u64, f64)]) -> Option<f64> {
+    let v: Vec<f64> = w.iter().map(|(_, x)| *x).collect();
+    dist(&v).map(|d| d.p50)
+}
+
 /// Whether `w` observed the window `(now - secs, now]` end to end.
 fn covered(w: &[(u64, f64)], now: u64, secs: u64) -> bool {
     let (Some(first), Some(last)) = (w.first(), w.last()) else {
@@ -379,11 +385,12 @@ fn long_move(series: &[(u64, f64)], at: u64) -> Option<bool> {
     if !covered(w, at, LONG_WINDOW_SECS) {
         return None;
     }
-    // Every 5-minute slice of the half hour must be hot on its own: that is
-    // what "lasted the whole window" means.
+    // Every 5-minute slice of the half hour must be hot on its own, judged on
+    // its median: a majority of the slice, so an intermittent load (or one
+    // hot sample per slice at a slow interval) is not "the whole window".
     let all_hot = (0..LONG_WINDOW_SECS / SHORT_WINDOW_SECS).all(|k| {
         let end = at - k * SHORT_WINDOW_SECS;
-        p90_of(window(series, end, SHORT_WINDOW_SECS)).is_some_and(|p| p > ENTER_PCT)
+        p50_of(window(series, end, SHORT_WINDOW_SECS)).is_some_and(|p| p > ENTER_PCT)
     });
     if all_hot {
         return Some(true);
@@ -395,7 +402,7 @@ fn long_move(series: &[(u64, f64)], at: u64) -> Option<bool> {
 /// ordered) at `now`.
 ///
 /// Sustained is a state with memory: it is entered when every 5-minute
-/// sub-window of the long window is over [`ENTER_PCT`] (p90), and left when
+/// sub-window of the long window is over [`ENTER_PCT`] (p50), and left when
 /// the long window's p90 is at or under [`EXIT_PCT`]. The state at `now`
 /// therefore depends on the history, so it is replayed minute by minute over
 /// the last [`VERDICT_HISTORY_SECS`] of the series given, starting from quiet,

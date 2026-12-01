@@ -104,3 +104,35 @@ async fn pressure_commands_show_what_the_sampler_recorded() {
     let (r, _) = ctl(&url, &token, &["pressure", "host", "h1", "--window", "1h"]).await;
     assert!(r.is_err());
 }
+
+#[tokio::test]
+async fn an_unopenable_history_shows_its_reason() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let users = dir.path().join("users.toml");
+    let secret = Users::add_token(&users, "ctl", Role::ReadOnly).expect("token");
+    let token = dir.path().join("token");
+    concord_config::write_private(&token, &format!("{}\n", *secret)).expect("write");
+    let set = FixtureSet::committed("9.2.21").expect("fixture");
+    let client: Arc<dyn PveApi> = Arc::new(set.mock());
+    let (mut poller, inventory) =
+        Poller::new(vec![("h1".into(), client)], InventoryConfig::default());
+    poller.run_cycle().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let auth = Auth::new(AuthConfig::new(users, false)).expect("auth");
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    let extra = pressure::unavailable_routes("cannot open samples.db: disk I/O error".into());
+    tokio::spawn(async move {
+        let app = router_with(AppState { inventory }, auth, extra);
+        let _ = serve(listener, app, None, Limits::default(), rx).await;
+    });
+    let url = format!("http://{addr}");
+    let (r, _) = ctl(&url, &token, &["pressure", "host", "h1"]).await;
+    assert!(
+        matches!(r, Err(CtlError::Server { status: 503, ref message })
+            if message.contains("pressure sampling is off: cannot open samples.db")),
+        "{r:?}"
+    );
+}

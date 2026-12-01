@@ -33,7 +33,8 @@ OCI updates run from the Concord server, through its API, so the web UI and
   guests have no disk counters in PVE's list; they are absent, not zero); a host
   without an agent has no host PSI and says why. Pressure is called sustained
   only when it lasted the whole 30-minute window: every 5-minute sub-window has
-  its p90 over 25%, with the window observed end to end (90% covered, no gap over
+  its median over 25% (a majority of the slice; the shortest burst is about 25
+  minutes, and a periodic load needs over half duty), with the window observed end to end (90% covered, no gap over
   2 minutes), until the 30-minute p90 is back under 10%; a burst is a spike and
   counts for nothing. Verdicts are always judged over the same six hours,
   whatever window was asked for. `GET /api/v1/hosts/{host}/pressure` and

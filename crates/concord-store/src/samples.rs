@@ -393,10 +393,13 @@ impl SampleStore {
     fn init(path: &Path, mut conn: Connection, max_bytes: u64) -> Result<SampleStore, StoreError> {
         // Incremental auto-vacuum (only settable before the first table) so
         // that pruning gives disk back instead of leaving a big, empty file.
-        // NORMAL: losing the last sample to a power cut is no loss.
+        // NORMAL: losing the last sample to a power cut is no loss. The WAL is
+        // outside the budget; the limit truncates it after a checkpoint, so one
+        // big prune does not leave it at its high-water size for good.
         conn.execute_batch(
             "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+             PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;
+             PRAGMA journal_size_limit = 8388608;",
         )?;
         crate::migrate(path, &mut conn, MIGRATIONS)?;
         Ok(SampleStore {

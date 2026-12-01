@@ -41,7 +41,7 @@ use concord_store::{free_space, SampleStore};
 use futures_util::future::join_all;
 use tokio::task::JoinHandle;
 
-pub use api::routes;
+pub use api::{routes, unavailable_routes};
 pub use collect::{Collected, ReportSource};
 
 use collect::{build, HostState};

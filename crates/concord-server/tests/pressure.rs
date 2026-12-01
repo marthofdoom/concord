@@ -57,6 +57,27 @@ async fn app(cycles: usize) -> App {
     }
 }
 
+/// The app as main.rs builds it when samples.db could not be opened.
+async fn app_unavailable() -> App {
+    let a = app(1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let users = dir.path().join("users.toml");
+    let token = Users::add_token(&users, "t", Role::ReadOnly).unwrap();
+    let auth = Auth::new(AuthConfig::new(users, false)).unwrap();
+    let set = FixtureSet::committed("9.2.21").unwrap();
+    let client: Arc<dyn PveApi> = Arc::new(set.mock());
+    let (mut poller, inventory) =
+        Poller::new(vec![("h1".into(), client)], InventoryConfig::default());
+    poller.run_cycle().await;
+    let extra = pressure::unavailable_routes("cannot open samples.db: disk I/O error".into());
+    App {
+        router: router_with(AppState { inventory }, auth, extra),
+        token: token.to_string(),
+        store: a.store.clone(),
+        _dir: dir,
+    }
+}
+
 async fn get(a: &App, uri: &str) -> (StatusCode, Value) {
     let req = Request::get(uri)
         .header("authorization", format!("Bearer {}", a.token))
@@ -284,6 +305,30 @@ async fn refusals() {
 }
 
 #[tokio::test]
+async fn an_unopenable_history_says_why() {
+    let a = app_unavailable().await;
+    for uri in [
+        "/api/v1/hosts/h1/pressure",
+        "/api/v1/hosts/h1/pressure?window=5m",
+        "/api/v1/guests/h1/9001/pressure",
+    ] {
+        let (s, v) = get(&a, uri).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(v["code"], "pressure_unavailable");
+        assert_eq!(
+            v["error"],
+            "pressure sampling is off: cannot open samples.db: disk I/O error"
+        );
+    }
+    // Still behind the login.
+    let req = Request::get("/api/v1/hosts/h1/pressure")
+        .body(Body::empty())
+        .unwrap();
+    let resp = a.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn the_routes_need_a_login() {
     let a = app(1).await;
     let req = Request::get("/api/v1/hosts/h1/pressure")
@@ -363,6 +408,9 @@ async fn dump_ui_fixtures() {
     save("starting", s, &v);
     let (s, v) = get(&a, "/api/v1/hosts/nope/pressure").await;
     save("unknown_host", s, &v);
+    let off = app_unavailable().await;
+    let (s, v) = get(&off, "/api/v1/hosts/h1/pressure").await;
+    save("unavailable", s, &v);
 }
 
 #[tokio::test]

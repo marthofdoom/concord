@@ -654,13 +654,14 @@ minutes (anything that moves a guest). The statistic is the p90 of PSI `some`
 per resource, by nearest rank (no interpolation).
 
 - **Sustained** is entered only when pressure lasted the whole long window:
-  every one of the six 5-minute sub-windows of the last 30 minutes has its p90
-  above 25%, **and** the window was observed (samples span at least 90% of it,
+  every one of the six 5-minute sub-windows of the last 30 minutes has its
+  median (p50) above 25%, that is a majority of the slice is hot, **and** the window was observed (samples span at least 90% of it,
   and no gap, including at the window's edges, is longer than 2 minutes; the
-  interval is therefore capped at 60 seconds). A sub-window counts as hot when
-  more than a tenth of it is, so the shortest burst that can fill all six is
-  about 21 minutes (four whole slices and 45 seconds at each end); anything
-  shorter is never sustained, however hard it hits.
+  interval is therefore capped at 60 seconds). A periodic load
+  therefore needs more than half duty, and one hot sample per slice (a spike a
+  tick happened to land on) counts for nothing at any interval. The shortest
+  burst that can fill all six is about 25 minutes (four whole slices and half
+  of each end slice); anything shorter is never sustained, however hard it hits.
 - It is **left** when the 30-minute p90 is at or under 10%; between the lines
   the state holds, so a reading at the line does not flap.
 - A p90 over 25% in the short window alone is a **spike**, which changes
@@ -680,6 +681,9 @@ verdicts, commitment, the newest 50 events with the count of all, and notes
 saying why anything is missing), `concordctl pressure host|guest`, and a
 pressure section on the console's host page. All are read-only and open to
 read-only users.
+If `samples.db` cannot be opened, Concord runs without history and these routes
+answer 503 with code `pressure_unavailable` and the reason, which `concordctl`
+and the console show.
 
 **Assumptions and limits.**
 - PVE cost: three calls per host per tick (the qemu list, the lxc list, node
@@ -688,9 +692,13 @@ read-only users.
   list calls every 10 seconds. The poller keeps neither CPU nor pressure fields,
   so its lists cannot be reused; the interval is the lever.
 - PVE sends `0` for a running VM's pressure figures when it cannot read the
-  cgroup. The same failure zeroes `memhost`, so a running VM with `memhost` 0 is
-  stored with no pressure (absent), not zero; a VM that is idle and readable has
-  true zeros.
+  cgroup. PVE reads `memhost` (`memory.current`) and the pressure figures
+  (`{cpu,io,memory}.pressure`) from different files, and both are zero when the
+  whole cgroup scope is missing, so a running VM with `memhost` 0 is stored with
+  no pressure (absent), not zero. A host with PSI disabled (kernel `psi=0`, or
+  `cgroup.pressure` off) has no `.pressure` files but a readable `memory.current`:
+  its VMs report true zeros and read as quiet. Concord cannot tell that from a
+  quiet VM; the host's own PSI, from the agent, is the check.
 - KSM is stored as bytes saved: the agent sends `pages_sharing` times the
   kernel's page size (`sysconf`), the counter PVE's node status reports (PVE
   itself assumes 4096-byte pages). Agents older than this send only

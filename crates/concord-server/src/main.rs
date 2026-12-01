@@ -120,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Err(e) => {
             tracing::error!(error = %e, "cannot open the pressure history (samples.db): pressure sampling is off");
-            (None, axum::Router::new())
+            (None, pressure::unavailable_routes(e.to_string()))
         }
     };
     let oci = Oci::new(store, inventory.clone(), resolver, oci_hosts, settings)?;

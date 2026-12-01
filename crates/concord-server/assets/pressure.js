@@ -22,6 +22,7 @@ export function fmtPct(v) {
 // What a fetch of the pressure endpoint means for the section.
 export function pressureOutcome(status, body) {
   if (status === 200 && body && Array.isArray(body.series) && body.stats) return { kind: "ok", data: body };
+  if (status === 503 && body && body.code === "pressure_unavailable") return { kind: "unavailable", error: typeof body.error === "string" ? body.error : "Pressure sampling is off." };
   if (status === 503) return { kind: "starting", error: "The controller has not finished its first inventory cycle." };
   if (status === 404) return { kind: "missing", error: "No pressure history for this host." };
   if (status === 401 || status === 403) return { kind: "denied", error: "Not allowed to read pressure history." };

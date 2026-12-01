@@ -33,6 +33,10 @@ test("what a fetch means for the section", () => {
   assert.equal(P.pressureOutcome(ok.status, ok.body).kind, "ok");
   const st = fx("starting");
   assert.equal(P.pressureOutcome(st.status, st.body).kind, "starting");
+  const off = fx("unavailable");
+  const un = P.pressureOutcome(off.status, off.body);
+  assert.equal(un.kind, "unavailable");
+  assert.match(un.error, /pressure sampling is off: .*samples\.db/);
   const nf = fx("unknown_host");
   assert.equal(P.pressureOutcome(nf.status, nf.body).kind, "missing");
   assert.equal(P.pressureOutcome(403, null).kind, "denied");
