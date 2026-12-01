@@ -117,9 +117,10 @@ pub enum AgentCommand {
     Path {
         #[command(flatten)]
         agent: AgentArgs,
+        #[arg(long)]
         vmid: u32,
         /// The mount, as `mp0`, `mp1`, ...
-        #[arg(value_parser = parse_mp)]
+        #[arg(long, value_parser = parse_mp)]
         mp: u16,
     },
     /// Deletes a bind snapshot and what its restores set aside beside the
@@ -298,51 +299,44 @@ fn path_text(vmid: u32, mp: u16, p: &concord_core::agent::PathCheck) -> String {
 }
 
 async fn agent_cmd(cmd: &AgentCommand, json: bool) -> Result<String, CtlError> {
-    let (a, vmid) = match cmd {
-        AgentCommand::Binds { agent, vmid, .. }
-        | AgentCommand::DeleteSnapshot { agent, vmid, .. } => (agent, *vmid),
-        AgentCommand::Report { agent } | AgentCommand::Path { agent, .. } => {
-            let h = http_agent(agent)?.ok_or_else(|| {
-                CtlError::Config(
-                    "--agent-url, --agent-fingerprint and --agent-token-file are required".into(),
-                )
-            })?;
-            let fail = |e: update::AgentCallError| CtlError::Config(sanitize(&e.to_string()));
-            return match cmd {
-                AgentCommand::Path { vmid, mp, .. } => {
-                    let p = h.path_check(*vmid, *mp).await.map_err(fail)?;
-                    if json {
-                        pretty(&p)
-                    } else {
-                        Ok(path_text(*vmid, *mp, &p))
-                    }
-                }
-                _ => {
-                    let r = h.host_report().await.map_err(fail)?;
-                    if json {
-                        pretty(&r)
-                    } else {
-                        Ok(report_text(&r))
-                    }
-                }
-            };
-        }
-    };
-    let agent = host_agent(a)?.ok_or_else(|| {
+    let fail = |e: update::AgentCallError| CtlError::Config(sanitize(&e.to_string()));
+    let missing = || {
         CtlError::Config(
             "--agent-url, --agent-fingerprint and --agent-token-file are required".into(),
         )
-    })?;
-    let fail = |e: update::AgentCallError| CtlError::Config(sanitize(&e.to_string()));
+    };
     match cmd {
-        AgentCommand::Binds { size, .. } => {
-            let b = agent.binds(vmid, size).await.map_err(fail)?;
-            Ok(sanitize(
-                &serde_json::to_string_pretty(&b).map_err(|e| CtlError::Decode(e.to_string()))?,
-            ))
+        AgentCommand::Report { agent } => {
+            let h = http_agent(agent)?.ok_or_else(missing)?;
+            let r = h.host_report().await.map_err(fail)?;
+            if json {
+                pretty(&r)
+            } else {
+                Ok(report_text(&r))
+            }
         }
-        AgentCommand::Report { .. } | AgentCommand::Path { .. } => unreachable!("handled above"),
-        AgentCommand::DeleteSnapshot { id, yes, .. } => {
+        AgentCommand::Path { agent, vmid, mp } => {
+            let h = http_agent(agent)?.ok_or_else(missing)?;
+            let p = h.path_check(*vmid, *mp).await.map_err(fail)?;
+            if json {
+                pretty(&p)
+            } else {
+                Ok(path_text(*vmid, *mp, &p))
+            }
+        }
+        AgentCommand::Binds { agent, vmid, size } => {
+            let agent = host_agent(agent)?.ok_or_else(missing)?;
+            let b = agent.binds(*vmid, size).await.map_err(fail)?;
+            pretty(&b)
+        }
+        AgentCommand::DeleteSnapshot {
+            agent,
+            vmid,
+            id,
+            yes,
+        } => {
+            let agent = host_agent(agent)?.ok_or_else(missing)?;
+            let vmid = *vmid;
             let b = agent.binds(vmid, &[]).await.map_err(fail)?;
             let Some(s) = b.snapshots.iter().find(|s| &s.id == id) else {
                 return Ok(format!(
@@ -1775,19 +1769,29 @@ mod tests {
     fn agent_report_and_path_arguments() {
         let base = ["concordctl", "agent"];
         let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra));
-        let Command::Agent(AgentCommand::Path { vmid, mp, .. }) =
-            parse(&["path", "181", "mp3", "--agent-url", "https://x:8017"])
-                .unwrap()
-                .command
+        let Command::Agent(AgentCommand::Path { vmid, mp, .. }) = parse(&[
+            "path",
+            "--vmid",
+            "181",
+            "--mp",
+            "mp3",
+            "--agent-url",
+            "https://x:8017",
+        ])
+        .unwrap()
+        .command
         else {
             panic!()
         };
         assert_eq!((vmid, mp), (181, 3));
         for bad in ["mp", "3", "mp03", "mp256", "mp-1", "rootfs", "mp1x"] {
-            assert!(parse(&["path", "181", bad]).is_err(), "{bad}");
+            assert!(
+                parse(&["path", "--vmid", "181", "--mp", bad]).is_err(),
+                "{bad}"
+            );
         }
-        assert!(parse(&["path", "181"]).is_err());
-        assert!(parse(&["path", "181", "mp0"]).is_ok());
+        assert!(parse(&["path", "--vmid", "181"]).is_err());
+        assert!(parse(&["path", "--vmid", "181", "--mp", "mp0"]).is_ok());
         let cli = parse(&["report", "--json"]).unwrap();
         assert!(cli.json && matches!(cli.command, Command::Agent(AgentCommand::Report { .. })));
     }
@@ -1811,6 +1815,17 @@ mod tests {
             ..p
         };
         assert!(path_text(181, 1, &gone).contains("does not exist"));
+    }
+
+    #[test]
+    fn agent_binds_json_is_valid_json() {
+        // `agent binds` once ran pretty JSON through `sanitize`, which turned
+        // every newline into `?`; it now uses `pretty`, as the other commands.
+        let v = serde_json::json!({"vmid": 181, "binds": [{"source": "/srv/a\x1b"}]});
+        let out = pretty(&v).unwrap();
+        assert!(out.contains('\n') && !out.contains('?'));
+        let back: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(back["vmid"], 181);
     }
 
     #[test]

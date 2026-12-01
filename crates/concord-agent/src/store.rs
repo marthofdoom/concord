@@ -475,6 +475,14 @@ impl Store {
                     .skip(1)
                     .find(|a| fs::symlink_metadata(a).is_ok())
                 {
+                    // A dangling symlink cannot be canonicalized (that would be
+                    // a 500), and it is a symlink all the same.
+                    if fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return Err(Refused(format!(
+                            "{src}: reached through a symlink ({})",
+                            anc.display()
+                        )));
+                    }
                     let canon =
                         fs::canonicalize(anc).map_err(|e| Internal(format!("{src}: {e}")))?;
                     if canon.as_os_str() != anc.as_os_str() {

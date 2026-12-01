@@ -1854,18 +1854,21 @@ fn path_check_reports_the_configs_own_source() {
     let gone = base.join("binds/gone");
     let link = base.join("binds/link");
     std::os::unix::fs::symlink(&bind, &link).unwrap();
+    let dangling = base.join("binds/dangling");
+    std::os::unix::fs::symlink(base.join("binds/nowhere"), &dangling).unwrap();
     fs::write(base.join("binds/file"), "x").unwrap();
     host.set(
         182,
         &format!(
             "mp0: {}/,mp=/a\nmp1: {},mp=/b\nmp2: {},mp=/c\nmp3: {}/file,mp=/d\n\
              mp4: /etc,mp=/e\nmp5: local:100/vm-1.raw,mp=/f\n\
-             mp6: {}/new,mp=/g\n",
+             mp6: {}/new,mp=/g\nmp7: {}/new,mp=/h\n",
             bind.display(),
             gone.display(),
             link.display(),
             base.join("binds").display(),
-            link.display()
+            link.display(),
+            dangling.display()
         ),
         "stopped",
     );
@@ -1883,6 +1886,8 @@ fn path_check_reports_the_configs_own_source() {
     assert!(matches!(s.path_check(182, 4), Err(AgentError::Refused(_))));
     // A missing leaf under a symlinked parent is refused like a symlinked source.
     assert!(matches!(s.path_check(182, 6), Err(AgentError::Refused(_))));
+    // ...and so is one under a dangling symlink, not an internal error.
+    assert!(matches!(s.path_check(182, 7), Err(AgentError::Refused(_))));
     // A volume mount is not a bind, so it has no host path to check.
     assert!(matches!(s.path_check(182, 5), Err(AgentError::NotFound(_))));
     assert!(matches!(s.path_check(182, 9), Err(AgentError::NotFound(_))));
