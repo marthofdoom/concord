@@ -1,0 +1,21 @@
+[
+  {
+    "active": 1,
+    "address": "192.0.2.1",
+    "autostart": 1,
+    "bridge_fd": "0",
+    "bridge_ports": "nic0",
+    "bridge_stp": "off",
+    "cidr": "192.0.2.1/24",
+    "families": [
+      "inet"
+    ],
+    "gateway": "192.0.2.2",
+    "iface": "vmbr0",
+    "method": "static",
+    "method6": "manual",
+    "netmask": "24",
+    "priority": 4,
+    "type": "bridge"
+  }
+]

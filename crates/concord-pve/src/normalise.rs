@@ -70,6 +70,9 @@ pub(crate) fn normalise_keeping(entries: &mut [Entry], keep: &[u64]) {
             seen.string(&seg);
         }
         seen.ids.extend(guest_in_path(&e.path));
+        for (_, v) in &e.params {
+            seen.string(v);
+        }
         each_body(e, &mut |v| seen.value(None, v));
     }
     let maps = Maps::new(&seen, &captured, &kept);
@@ -352,7 +355,7 @@ impl Maps {
             last = b;
         }
         out.push_str(&s[last..]);
-        let out = archive_date(&out, EPOCH_BASE);
+        let out = log_times(&archive_date(&out, EPOCH_BASE));
         if !out.contains('=') {
             return out;
         }
@@ -522,6 +525,10 @@ fn vmid_spans(s: &str) -> Vec<(usize, usize)> {
         "CT ",
         "vm/",
         "ct/",
+        // A task log's first line: `starting new backup job: vzdump 101 ...`.
+        "vzdump ",
+        // ACL paths: `/vms/101`, as in `access/permissions`.
+        "vms/",
     ];
     let b = s.as_bytes();
     let mut v = Vec::new();
@@ -554,6 +561,39 @@ fn vmid_spans(s: &str) -> Vec<(usize, usize)> {
         }
     }
     v
+}
+
+/// A task log states when it ran (`Backup started at 2026-11-30 20:41:38`),
+/// in the host's local time. The wall clock of a real run says nothing PVE
+/// needs, so each such stamp becomes one fixed time.
+fn log_times(s: &str) -> String {
+    const SHAPE: &[u8] = b"dddd-dd-dd dd:dd:dd";
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hit = b.len() - i >= SHAPE.len()
+            && SHAPE.iter().zip(&b[i..]).all(|(p, c)| match p {
+                b'd' => c.is_ascii_digit(),
+                _ => p == c,
+            })
+            && (i == 0 || !b[i - 1].is_ascii_digit())
+            && b.get(i + SHAPE.len()).is_none_or(|c| !c.is_ascii_digit());
+        if hit {
+            out.push_str("2026-01-01 00:00:00");
+            i += SHAPE.len();
+        } else {
+            // Copy one whole character: `i` always sits on a boundary.
+            let n = utf8_len_at(s, i);
+            out.push_str(&s[i..i + n]);
+            i += n;
+        }
+    }
+    out
+}
+
+fn utf8_len_at(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(1, char::len_utf8)
 }
 
 /// Replaces the date in a `vzdump-...-YYYY_MM_DD-HH_MM_SS` name.
@@ -760,5 +800,31 @@ mod tests {
         assert_eq!(utc(0), "1970_01_01-00_00_00");
         assert_eq!(utc(951_827_696), "2000_02_29-12_34_56");
         assert_eq!(utc(EPOCH_BASE), "2026_01_01-00_00_00");
+    }
+
+    #[test]
+    fn log_wall_clock_and_acl_paths_are_normalised() {
+        assert_eq!(
+            log_times("INFO: Backup started at 2026-11-30 20:41:38 on é"),
+            "INFO: Backup started at 2026-01-01 00:00:00 on é"
+        );
+        // Not a stamp: longer digit runs stay as they are.
+        assert_eq!(log_times("12026-11-30 20:41:389"), "12026-11-30 20:41:389");
+        let mut es = vec![
+            Entry {
+                path: "/nodes/n/qemu/9111/status/current".into(),
+                params: vec![],
+                result: Ok(json!({"vmid": 9111})),
+            },
+            Entry {
+                path: "/access/permissions".into(),
+                params: vec![("path".into(), "/vms/9111".into())],
+                result: Ok(json!({"/vms/9111": {"VM.Audit": 1}})),
+            },
+        ];
+        normalise(&mut es);
+        assert_eq!(es[0].path, "/nodes/n/qemu/101/status/current");
+        assert_eq!(es[1].params[0].1, "/vms/101");
+        assert_eq!(es[1].result, Ok(json!({"/vms/101": {"VM.Audit": 1}})));
     }
 }

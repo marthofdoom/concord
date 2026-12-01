@@ -1,1 +1,9 @@
-[]
+[
+  {
+    "content": "vztmpl",
+    "ctime": 1767232800,
+    "format": "txz",
+    "size": 51539607552,
+    "volid": "local:vztmpl/file-1.tar.xz"
+  }
+]

@@ -1,0 +1,46 @@
+{
+  "balloon": 1536,
+  "ballooninfo": {
+    "actual": 1000000,
+    "max_mem": 1000000
+  },
+  "cpu": 0.01,
+  "cpus": 2,
+  "disk": 0,
+  "diskread": 0,
+  "diskwrite": 0,
+  "ha": {
+    "managed": 0
+  },
+  "maxdisk": 0,
+  "maxmem": 3221225472,
+  "mem": 1610612736,
+  "memhost": 1610612736,
+  "name": "guest-101",
+  "netin": 0,
+  "netout": 0,
+  "pid": 4096,
+  "pressurecpufull": 0,
+  "pressurecpusome": 0.01,
+  "pressureiofull": 0,
+  "pressureiosome": 0,
+  "pressurememoryfull": 0,
+  "pressurememorysome": 0,
+  "proxmox-support": {
+    "backup-access-api": true,
+    "backup-fleecing": true,
+    "backup-max-workers": true,
+    "pbs-dirty-bitmap": true,
+    "pbs-dirty-bitmap-migration": true,
+    "pbs-dirty-bitmap-savevm": true,
+    "pbs-library-version": "2.0.4 (f792b08dfc1311452dbef090ddb3128432b2c780)",
+    "pbs-masterkey": true,
+    "query-bitmap-info": true
+  },
+  "qmpstatus": "running",
+  "running-machine": "pc-i440fx-11.1+pve0",
+  "running-qemu": "11.1.3",
+  "status": "running",
+  "uptime": 100000,
+  "vmid": 101
+}

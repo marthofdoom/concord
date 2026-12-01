@@ -2,7 +2,19 @@
   {
     "active": 1,
     "avail": 70866960384,
-    "content": "iso,images,rootdir,backup,vztmpl,snippets",
+    "content": "vztmpl,rootdir,backup,images",
+    "enabled": 1,
+    "shared": 0,
+    "storage": "storage1",
+    "total": 94489280512,
+    "type": "dir",
+    "used": 23622320128,
+    "used_fraction": 0.25
+  },
+  {
+    "active": 1,
+    "avail": 70866960384,
+    "content": "vztmpl,backup,snippets,rootdir,images,iso",
     "enabled": 1,
     "shared": 0,
     "storage": "local",

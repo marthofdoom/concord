@@ -1,0 +1,12 @@
+{
+  "arch": "amd64",
+  "cores": 2,
+  "description": "placeholder text",
+  "digest": "0000000000000000000000000000000000000003",
+  "hostname": "guest-102",
+  "memory": 3072,
+  "ostype": "alpine",
+  "rootfs": "local:102/vm-102-disk-0.raw,size=48G",
+  "swap": 512,
+  "unprivileged": 1
+}

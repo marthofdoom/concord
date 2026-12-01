@@ -11,7 +11,8 @@ Tests no longer hand-write response bodies: they load the sanitised sets in
 
 `tests/fixtures/pve-<version>/` holds one capture per PVE version, each with a
 `MANIFEST.json` (version, endpoint to file mapping; no host, no date).
-Current sets: 9.2.11, 9.2.21 and 9.2.28. Failures are in `errors/`, as
+Current sets: 9.2.11, 9.2.21 and 9.2.28. Only 9.2.28 holds the migration reads
+(`network?type=any_bridge`, task `log`, `access/permissions`); the other two predate them. Failures are in `errors/`, as
 `{status, message, errors}`. Bodies are the unwrapped `data`, pretty-printed
 with sorted keys so a re-capture diffs cleanly.
 
@@ -140,3 +141,30 @@ Captured (PVE 9.2.11, 9.2.21, 9.2.28):
   resource objects (so a guest's pool is not on the guest).
 - **A fresh node has empty `/pools`, `/nodes/{n}/qemu` and `/lxc`** (`[]`), which is a shape
   too; the 9.2.28 set is exactly that.
+
+## Migration reads (`src/reads.rs`)
+
+Typed calls on `PveApi`: `node_status`, `node_storages`, `node_bridges`,
+`qemu_status`, `lxc_status`, `task_log`, `permissions`, `stop_task`. Fields were
+checked against pve-manager 9.2's `apidoc.js` and against 9.2.28 responses.
+
+- **Observed, not in the schema:** a node's `uptime`, `swap`, `ksm`; QEMU and LXC
+  `ha.managed`; LXC `pressurecpufull`. All are `Option`.
+- **PSI wire shapes differ:** QEMU sends pressure as numbers, LXC as strings
+  (`"0.00"`). The schema says number for both. The types accept either, and
+  absence (hosts before 9.2).
+- **Not captured:** `DELETE /nodes/{n}/tasks/{upid}` (`stop_task`). It is a write,
+  so the capture cannot run it and nothing here ever has; it is tested against
+  the mock only. Whether stopping a `remote_migrate` runs PVE's own cleanup is
+  still unproven and is for the nested-estate harness.
+- **Not captured:** `access/permissions` without `path` (it dumps every ACL path
+  of the host) and with `userid`. The fixture is the `path=/vms/N` form, the one
+  preflight uses. The map value is PVE's propagate flag (docs: "privilege" =>
+  "propagate boolean"), so presence of the key is what `Permissions::has` tests.
+- **Task log:** `limit` 0 means "to the end" in PVE, not "none". The response
+  envelope also carries `total`, which `PveApi::request` does not return; a
+  caller pages until a short or empty page. Task-log wall-clock stamps are
+  normalised to one fixed time.
+- **Bridges:** `type=any_bridge` also lists SDN vnets (`type` is `vnet`); the
+  fixture estate has only `vmbr0`, so the vnet shape is read from the schema,
+  not observed.

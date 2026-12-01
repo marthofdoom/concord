@@ -1,0 +1,15 @@
+{
+  "arch": "amd64",
+  "cores": 2,
+  "description": "placeholder text",
+  "digest": "0000000000000000000000000000000000000004",
+  "hostname": "guest-103",
+  "memory": 3072,
+  "net0": "name=eth0,bridge=vmbr0,firewall=1,gw=192.0.2.2,hwaddr=02:00:00:00:00:01,ip=192.0.2.3/24,type=veth",
+  "onboot": 1,
+  "ostype": "alpine",
+  "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
+  "swap": 0,
+  "tags": "tag-1",
+  "unprivileged": 1
+}

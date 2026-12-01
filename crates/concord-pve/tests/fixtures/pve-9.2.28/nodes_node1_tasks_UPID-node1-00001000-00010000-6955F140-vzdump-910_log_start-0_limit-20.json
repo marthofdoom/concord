@@ -1,0 +1,46 @@
+[
+  {
+    "n": 1,
+    "t": "INFO: starting new backup job: vzdump 9102 --notes-template 'Concord: taken before updating {{guestname}} to host-1.example.invalid/library/nginx:1.27-alpine' --node node1 --compress zstd --protected 1 --mode snapshot --remove 0 --storage storage1"
+  },
+  {
+    "n": 2,
+    "t": "INFO: Starting Backup of VM 9102 (lxc)"
+  },
+  {
+    "n": 3,
+    "t": "INFO: Backup started at 2026-01-01 00:00:00"
+  },
+  {
+    "n": 4,
+    "t": "INFO: status = running"
+  },
+  {
+    "n": 5,
+    "t": "ERROR: Backup of VM 9102 failed - CT is locked (backup)"
+  },
+  {
+    "n": 6,
+    "t": "INFO: Failed at 2026-01-01 00:00:00"
+  },
+  {
+    "n": 7,
+    "t": "INFO: Backup job finished with errors"
+  },
+  {
+    "n": 8,
+    "t": "INFO: notification matched the following matchers: default-matcher. The following targets will be notified: mail-to-root"
+  },
+  {
+    "n": 9,
+    "t": "WARN: 'root@pam' does not have a configured email address in the user configuration - not sending an email to this user"
+  },
+  {
+    "n": 10,
+    "t": "ERROR: could not notify via target `mail-to-root`: could not notify via endpoint(s): mail-to-root: no recipients provided for the mail, cannot send it."
+  },
+  {
+    "n": 11,
+    "t": "TASK ERROR: job errors"
+  }
+]

@@ -199,9 +199,16 @@ pub async fn capture_all(
         .iter()
         .filter_map(|n| s(n, "node").map(str::to_string))
         .collect();
+    let mut permission_scope: Option<String> = None;
     for node in &node_names {
         let n = node.as_str();
         r.get(&api_path(&["nodes", n, "status"])?, &[]).await?;
+        // What a guest NIC can attach to, which migration preflight maps onto.
+        r.get(
+            &api_path(&["nodes", n, "network"])?,
+            &[("type", "any_bridge".into())],
+        )
+        .await?;
         let storages = r.get(&api_path(&["nodes", n, "storage"])?, &[]).await?;
         for st in list(&storages)
             .iter()
@@ -220,6 +227,7 @@ pub async fn capture_all(
         for kind in ["qemu", "lxc"] {
             let guests = r.get(&api_path(&["nodes", n, kind])?, &[]).await?;
             for vmid in pick_guests(list(&guests), limits.guests_per_type) {
+                permission_scope.get_or_insert_with(|| format!("/vms/{vmid}"));
                 for leaf in [&["config"][..], &["status", "current"], &["snapshot"]] {
                     let mut segs = vec!["nodes", n, kind, vmid.as_str()];
                     segs.extend_from_slice(leaf);
@@ -248,6 +256,12 @@ pub async fn capture_all(
             if let Some(upid) = s(t, "upid") {
                 r.get(&api_path(&["nodes", n, "tasks", upid, "status"])?, &[])
                     .await?;
+                // Paged like a caller would: the first lines only.
+                r.get(
+                    &api_path(&["nodes", n, "tasks", upid, "log"])?,
+                    &[("start", "0".into()), ("limit", "20".into())],
+                )
+                .await?;
             }
         }
 
@@ -275,6 +289,13 @@ pub async fn capture_all(
         )
         .await?;
     }
+    // The caller's own grants, scoped to one guest when there is one: the whole
+    // dump names every ACL path of the host.
+    r.get(
+        &api_path(&["access", "permissions"])?,
+        &[("path", permission_scope.unwrap_or_else(|| "/".to_string()))],
+    )
+    .await?;
     Ok(r.entries)
 }
 
@@ -299,6 +320,17 @@ fn file_name(e: &Entry) -> String {
         })
         .collect();
     for (k, v) in &e.params {
+        // A value may be an ACL path (`/vms/101`): it must not add directories.
+        let v: String = v
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
         parts.push(format!("{k}-{v}"));
     }
     let base = parts.join("_");

@@ -5,6 +5,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::PveError;
+use crate::reads::{
+    LxcStatus, NetworkIface, NodeStatusInfo, Permissions, QemuStatus, StorageInfo, TaskLogLine,
+};
 
 /// The HTTP verbs PVE's API uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,6 +101,80 @@ pub trait PveApi: Send + Sync {
     async fn task_status(&self, node: &str, upid: &str) -> Result<TaskStatus, PveError> {
         let path = api_path(&["nodes", node, "tasks", upid, "status"])?;
         decode(self.request(Method::Get, &path, &[]).await?)
+    }
+
+    /// `GET /nodes/{node}/status`.
+    async fn node_status(&self, node: &str) -> Result<NodeStatusInfo, PveError> {
+        let path = api_path(&["nodes", node, "status"])?;
+        decode(self.request(Method::Get, &path, &[]).await?)
+    }
+
+    /// `GET /nodes/{node}/storage`. Lists every storage the caller may see,
+    /// including inactive and disabled ones (see `StorageInfo::active`).
+    async fn node_storages(&self, node: &str) -> Result<Vec<StorageInfo>, PveError> {
+        let path = api_path(&["nodes", node, "storage"])?;
+        decode(self.request(Method::Get, &path, &[]).await?)
+    }
+
+    /// `GET /nodes/{node}/network?type=any_bridge`: the bridges a guest NIC
+    /// can attach to, SDN vnets included.
+    async fn node_bridges(&self, node: &str) -> Result<Vec<NetworkIface>, PveError> {
+        let path = api_path(&["nodes", node, "network"])?;
+        let params = [("type", "any_bridge".to_string())];
+        decode(self.request(Method::Get, &path, &params).await?)
+    }
+
+    /// `GET /nodes/{node}/qemu/{vmid}/status/current`.
+    async fn qemu_status(&self, node: &str, vmid: u32) -> Result<QemuStatus, PveError> {
+        let path = api_path(&[
+            "nodes",
+            node,
+            "qemu",
+            &vmid.to_string(),
+            "status",
+            "current",
+        ])?;
+        decode(self.request(Method::Get, &path, &[]).await?)
+    }
+
+    /// `GET /nodes/{node}/lxc/{vmid}/status/current`.
+    async fn lxc_status(&self, node: &str, vmid: u32) -> Result<LxcStatus, PveError> {
+        let path = api_path(&["nodes", node, "lxc", &vmid.to_string(), "status", "current"])?;
+        decode(self.request(Method::Get, &path, &[]).await?)
+    }
+
+    /// `GET /nodes/{node}/tasks/{upid}/log`: up to `limit` lines after the
+    /// first `start`. `limit` 0 means "to the end" in PVE, not "none". An
+    /// empty page ends the log; the envelope's `total` is not exposed here.
+    async fn task_log(
+        &self,
+        node: &str,
+        upid: &str,
+        start: u64,
+        limit: u64,
+    ) -> Result<Vec<TaskLogLine>, PveError> {
+        let path = api_path(&["nodes", node, "tasks", upid, "log"])?;
+        let params = [("start", start.to_string()), ("limit", limit.to_string())];
+        decode(self.request(Method::Get, &path, &params).await?)
+    }
+
+    /// `GET /access/permissions` for the calling identity, restricted to
+    /// `path` (an ACL path such as `/vms/100`) when given.
+    async fn permissions(&self, path: Option<&str>) -> Result<Permissions, PveError> {
+        let api = api_path(&["access", "permissions"])?;
+        let params: Vec<(&str, String)> =
+            path.map(|p| ("path", p.to_string())).into_iter().collect();
+        decode(self.request(Method::Get, &api, &params).await?)
+    }
+
+    /// `DELETE /nodes/{node}/tasks/{upid}`: asks PVE to stop a running task
+    /// (and drops a finished one's log). Needs `Sys.Modify` on the node unless
+    /// the caller owns the task. PVE answers `null`; a task that is already
+    /// gone is an HTTP error, not success.
+    async fn stop_task(&self, node: &str, upid: &str) -> Result<(), PveError> {
+        let path = api_path(&["nodes", node, "tasks", upid])?;
+        self.request(Method::Delete, &path, &[]).await?;
+        Ok(())
     }
 }
 
