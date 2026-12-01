@@ -40,8 +40,8 @@ export function leaseText(l, nowSecs) {
 }
 
 // Why a lease cannot be broken from here: this Concord's own work (a running
-// job, or an update awaiting commit or rollback) still holds the guest.
-export const LIVE_REASON = "This Concord's own work still holds the guest (a running job, or an update awaiting commit or rollback). Breaking the lease would only unprotect it: finish that work with commit, rollback or recover.";
+// job, or an update whose journal still exists) still holds the guest.
+export const LIVE_REASON = "This Concord's own work still holds the guest: a running job (wait for it to end) or an update whose journal still exists (finish it with commit, rollback or recover). Breaking the lease would only unprotect it. Once the journal is gone, breaking it releases the guest.";
 
 export function breakConfirmText(l) {
   return `Break the ${l.purpose} lease on ${l.host}/${l.vmid}?\n\nThis frees the guest for other work at once. If the job holding it is still running it is NOT stopped, and the two can then work on the guest together. Break a lease only when you know its job is gone.`;

@@ -54,6 +54,7 @@ zeroize = { version = "1", features = ["serde"] }
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-no-provider", "json"] }
 tempfile = "3"
+rusqlite = { version = "0.40", features = ["bundled"] }
 concord-pve = { path = "../concord-pve", features = ["mock", "capture"] }
 http-body-util = "0.1"
 tokio = { workspace = true, features = ["net", "io-util"] }

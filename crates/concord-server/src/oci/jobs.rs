@@ -238,10 +238,12 @@ impl Oci {
             }
             tracing::info!(target: "audit", user = %user, job = %jid, kind = kind.as_str(),
                 %host, vmid, ok = end.ok, "job ended");
-            // The lease goes first: the guest is still `active`, so no OCI
-            // job can start in the gap and find its own predecessor's lease.
-            // While an update journal is left (verified and awaiting commit,
-            // or interrupted and needing recover) the guest stays held.
+            // The lease goes first, with the guest still `active` (and the
+            // lock held across the hand-back): no OCI job can start in the
+            // gap and find its own predecessor's lease. While an update
+            // journal is left (verified and awaiting commit, or interrupted
+            // and needing recover) the guest stays held.
+            let mut active = lock(&oci.active);
             if let Some(g) = lease {
                 if !node.is_empty()
                     && concord_oci::update::journal_path(&oci.settings.journal_dir, &node, vmid)
@@ -252,7 +254,7 @@ impl Oci {
                     drop(g);
                 }
             }
-            lock(&oci.active).remove(&(host, vmid));
+            active.remove(&(host, vmid));
         });
         Ok(id)
     }

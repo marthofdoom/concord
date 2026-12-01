@@ -368,15 +368,19 @@ managing one host are not kept apart by this.
   journal exists, not just while a job runs: the job hands the guard to the
   server at its end if the journal is still there, and the next job on the
   guest (commit, rollback, recover) takes it over. A journal removed by hand
-  outside Concord leaves the hold until the next job on the guest or the next restart.
+  outside Concord leaves the hold until an operator breaks the lease (which
+  releases it once the journal is gone), the next job on the guest, or the
+  next restart.
 - **Restart:** a Concord that crashes releases nothing, and its leases run out.
   At the next start the instance does not release what its previous run left
   blindly: once the inventory has named the host of each journal (a journal
   is named by its PVE node, a lease by its host), it takes over the lease of
   every guest with a journal (a guest with a journal and no lease gets one) and
-  releases the others, logging each. Until the first snapshot arrives the
-  previous run's leases stay and run out by themselves; a journal whose node no
-  host has reported is retried with each snapshot for about ten minutes.
+  releases the others, logging each. A journal's host is the one whose node, or
+  whose guest's node, it names, as when the journal was written. A journal
+  whose host has not reported (it is down at the restart, say) is retried with
+  each snapshot, without end, and the previous run's lease of that VMID is kept
+  renewed meanwhile; so is a guest whose lease could not be written.
 - **Fast path:** the OCI runner's in-memory per-guest map stays, and answers
   first. The lease adds what memory cannot: other subsystems in this instance
   and restarts. Jobs that only read (`check`) take no lease.
@@ -389,7 +393,7 @@ managing one host are not kept apart by this.
   /api/v1/leases/{host}/{vmid}` (admin, audited) for a lease whose job is
   gone, `concordctl lease list`, `lease` in the OCI guest view, and a line on
   the console's guest page. A lease this instance's own work still holds (a
-  running job, or an update awaiting commit or rollback) is refused with 409
+  running job, or an update whose journal still exists) is refused with 409
   `busy`, because breaking it would only unprotect that work; the console
   disables the button and says why. Breaking any other lease does not stop a
   job that is somehow still running; the console says so when it asks to

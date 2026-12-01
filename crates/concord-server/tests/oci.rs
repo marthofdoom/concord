@@ -196,6 +196,22 @@ impl Env {
         max_jobs: usize,
         update: Arc<MockPve>,
     ) -> App {
+        self.build(registry, max_jobs, update, true).await
+    }
+
+    /// The server as it starts while no host has answered yet: no snapshot,
+    /// so nothing is settled until a test hands `reconcile_leases` one.
+    async fn start_blind(&self, registry: Arc<FakeRegistry>) -> App {
+        self.build(registry, 4, update_pve(), false).await
+    }
+
+    async fn build(
+        &self,
+        registry: Arc<FakeRegistry>,
+        max_jobs: usize,
+        update: Arc<MockPve>,
+        poll: bool,
+    ) -> App {
         let users = self.dir.path().join("users.toml");
         let auth = Auth::new(AuthConfig::new(users, false)).expect("auth");
         let inv: Arc<dyn PveApi> = Arc::new(inventory_pve());
@@ -203,7 +219,9 @@ impl Env {
             vec![("h1".into(), inv), ("h2".into(), Arc::new(second_host()))],
             InventoryConfig::default(),
         );
-        poller.run_cycle().await;
+        if poll {
+            poller.run_cycle().await;
+        }
         let store = Arc::new(Store::open(&self.dir.path().join("concord.db")).expect("store"));
         let hosts = vec![
             OciHost {
@@ -1085,9 +1103,9 @@ async fn a_restart_keeps_guests_with_an_update_journal_held() {
     );
     // No journal: the previous run's lease is released.
     assert!(lease_of(&l, 122).is_none(), "{l}");
-    // A journal whose host is not known yet leaves its lease to run out.
+    // A journal whose host is not known yet keeps its earlier lease, renewed.
     let c = lease_of(&l, 130).expect("130 kept");
-    assert_eq!(c["live"], false);
+    assert_eq!(c["live"], true);
     // A purpose such as migration is refused on both, and neither can be broken.
     for vmid in [120, 121] {
         let e = app
@@ -1113,9 +1131,9 @@ async fn a_restart_keeps_guests_with_an_update_journal_held() {
         .await;
         assert_eq!(s, StatusCode::CONFLICT, "{v}");
     }
-    // The stale one can be broken.
-    let (s, _) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/130", None).await;
-    assert_eq!(s, StatusCode::OK);
+    // The one kept for a journal of an unknown host is protected too.
+    let (s, v) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/130", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
 }
 
 #[tokio::test]
@@ -1280,4 +1298,188 @@ fn a_host_the_harness_takes_over_is_not_reported_as_off() {
         check_pool: false,
     });
     assert!(oci::updates_off(&config, &hosts).is_empty());
+}
+
+/// What the poller makes of the estate once both hosts have answered.
+async fn good_snapshot() -> concord_inventory::EstateSnapshot {
+    let inv: Arc<dyn PveApi> = Arc::new(inventory_pve());
+    let (mut poller, handle) = Poller::new(
+        vec![("h1".into(), inv), ("h2".into(), Arc::new(second_host()))],
+        InventoryConfig::default(),
+    );
+    poller.run_cycle().await;
+    (*handle.current().expect("snapshot")).clone()
+}
+
+fn seed_lease(env: &Env, vmid: u32, job: &str) {
+    let store = Store::open(&env.dir.path().join("concord.db")).expect("store");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    store
+        .lease_acquire(
+            "h1",
+            vmid,
+            &format!("{INSTANCE}/{job}"),
+            "oci-update",
+            now,
+            600,
+            1,
+        )
+        .expect("lease");
+}
+
+fn migration_refused(app: &App, vmid: u64) {
+    let e = app
+        .oci
+        .leases()
+        .acquire(
+            "h1",
+            vmid as u32,
+            leases::Purpose::Migration,
+            "m1",
+            leases::DEFAULT_TTL,
+        )
+        .err()
+        .expect("refused");
+    assert!(matches!(e, leases::AcquireError::Held(_)), "{e}");
+}
+
+#[tokio::test]
+async fn a_host_down_at_restart_that_comes_back_later_gets_its_journals_guests_held() {
+    let env = Env::new();
+    write_journal(&env, "node1", 120, "swap-requested");
+    write_journal(&env, "node1", 121, "verified");
+    seed_lease(&env, 120, "old1");
+    let app = env.start_blind(FakeRegistry::new(true)).await;
+    let good = good_snapshot().await;
+    let mut down = good.clone();
+    for h in &mut down.hosts {
+        if h.name == "h1" {
+            h.node = None;
+            h.guests.clear();
+        }
+    }
+    // However many snapshots pass without the host, nothing gives up, and the
+    // earlier lease stays this instance's own and renewed.
+    for _ in 0..200 {
+        assert!(!app.oci.reconcile_leases(&down));
+    }
+    let l = get(&app, "/api/v1/leases").await;
+    let a = lease_of(&l, 120).expect("120 still held");
+    assert_eq!(
+        (a["job"].clone(), a["live"].clone()),
+        (json!("old1"), json!(true)),
+        "{l}"
+    );
+    migration_refused(&app, 120);
+    // It has no earlier lease, and no host to put one on yet.
+    assert!(lease_of(&l, 121).is_none(), "{l}");
+    // The host reports.
+    assert!(app.oci.reconcile_leases(&good));
+    let l = get(&app, "/api/v1/leases").await;
+    assert_eq!(l["leases"].as_array().expect("l").len(), 2, "{l}");
+    for vmid in [120, 121] {
+        assert_eq!(lease_of(&l, vmid).expect("held")["live"], true, "{l}");
+        migration_refused(&app, vmid);
+    }
+    assert_eq!(lease_of(&l, 120).expect("held")["job"], "old1");
+    // Settled: a later snapshot changes nothing.
+    assert!(app.oci.reconcile_leases(&down));
+}
+
+#[tokio::test]
+async fn an_earlier_lease_of_a_journal_that_is_gone_before_its_host_reports_is_released() {
+    let env = Env::new();
+    write_journal(&env, "node1", 120, "verified");
+    seed_lease(&env, 120, "old1");
+    let app = env.start_blind(FakeRegistry::new(true)).await;
+    let good = good_snapshot().await;
+    let mut down = good.clone();
+    for h in &mut down.hosts {
+        if h.name == "h1" {
+            h.node = None;
+            h.guests.clear();
+        }
+    }
+    assert!(!app.oci.reconcile_leases(&down));
+    std::fs::remove_file(env.journal_dir().join("update-node1-120.json")).expect("rm");
+    assert!(app.oci.reconcile_leases(&down));
+    let l = get(&app, "/api/v1/leases").await;
+    assert!(lease_of(&l, 120).is_none(), "{l}");
+}
+
+#[tokio::test]
+async fn a_journal_on_a_guests_node_other_than_the_hosts_first_is_resolved() {
+    let env = Env::new();
+    write_journal(&env, "node1", 121, "verified");
+    let app = env.start_blind(FakeRegistry::new(true)).await;
+    let mut snap = good_snapshot().await;
+    for h in &mut snap.hosts {
+        if h.name == "h1" {
+            // The first live node is another one; guest 121 lives on node1.
+            h.node = Some("node0".into());
+            assert!(h.guests.iter().any(|g| g.vmid == 121 && g.node == "node1"));
+        }
+    }
+    assert!(app.oci.reconcile_leases(&snap));
+    let l = get(&app, "/api/v1/leases").await;
+    assert_eq!(l["leases"].as_array().expect("l").len(), 1, "{l}");
+    let a = lease_of(&l, 121).expect("held");
+    assert_eq!(
+        (a["host"].clone(), a["live"].clone()),
+        (json!("h1"), json!(true))
+    );
+}
+
+#[tokio::test]
+async fn a_store_error_while_taking_over_a_journaled_guest_is_tried_again() {
+    let env = Env::new();
+    write_journal(&env, "node1", 120, "swap-requested");
+    seed_lease(&env, 120, "old1");
+    let app = env.start_blind(FakeRegistry::new(true)).await;
+    let good = good_snapshot().await;
+    // A trigger makes every write of a lease fail, as a busy database would.
+    let db = rusqlite::Connection::open(env.dir.path().join("concord.db")).expect("db");
+    db.execute_batch(
+        "CREATE TRIGGER boom_u BEFORE UPDATE ON lease BEGIN SELECT RAISE(ABORT, 'boom'); END;
+         CREATE TRIGGER boom_i BEFORE INSERT ON lease BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )
+    .expect("trigger");
+    assert!(!app.oci.reconcile_leases(&good));
+    assert!(!app.oci.reconcile_leases(&good));
+    db.execute_batch("DROP TRIGGER boom_u; DROP TRIGGER boom_i;")
+        .expect("untrigger");
+    assert!(app.oci.reconcile_leases(&good));
+    let l = get(&app, "/api/v1/leases").await;
+    let a = lease_of(&l, 120).expect("held after the retry");
+    assert_eq!(
+        (a["job"].clone(), a["live"].clone()),
+        (json!("old1"), json!(true)),
+        "{l}"
+    );
+}
+
+#[tokio::test]
+async fn breaking_a_hold_whose_journal_is_gone_releases_it() {
+    let env = Env::new();
+    write_journal(&env, "node1", 121, "verified");
+    let app = env.start(FakeRegistry::new(true)).await;
+    assert!(lease_of(&get(&app, "/api/v1/leases").await, 121).is_some());
+    // While the journal exists the break is refused, and says what clears it.
+    let (s, v) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/121", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let why = v["error"].as_str().expect("text");
+    assert!(why.contains("journal") && why.contains("commit, rollback or recover"));
+    // The journal removed by hand: nothing needs the hold, and break frees it.
+    std::fs::remove_file(env.journal_dir().join("update-node1-121.json")).expect("rm");
+    let (s, v) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/121", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["broken"]["vmid"], 121);
+    assert!(lease_of(&get(&app, "/api/v1/leases").await, 121).is_none());
+    // The guest takes a job at once.
+    let (s, v) = post(&app, "/api/v1/oci/h1/121/discard-parked", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_job(&app, v["job"].as_str().expect("id")).await;
 }

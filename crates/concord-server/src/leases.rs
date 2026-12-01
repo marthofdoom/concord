@@ -112,7 +112,14 @@ pub struct Leases {
     /// Locked across the store write of an acquire, a release and a break,
     /// so a break cannot slip between a grant and its registration.
     live: Mutex<HashMap<(String, u32), String>>,
+    /// Asked before a break: drops the hold of a guest nothing needs any
+    /// more. Set once by the OCI service, which owns the holds of journaled
+    /// guests.
+    orphan: Mutex<Option<OrphanCheck>>,
 }
+
+/// Whether the hold of `(host, vmid)` was dropped because its journal is gone.
+pub type OrphanCheck = Arc<dyn Fn(&str, u32) -> bool + Send + Sync>;
 
 /// What breaking a guest's lease came to.
 #[derive(Debug)]
@@ -135,7 +142,12 @@ impl Leases {
             instance,
             term: INITIAL_TERM,
             live: Mutex::default(),
+            orphan: Mutex::default(),
         })
+    }
+
+    pub fn set_orphan_check(&self, check: OrphanCheck) {
+        *lock(&self.orphan) = Some(check);
     }
 
     /// This Concord's id: the first half of every holder it writes.
@@ -292,6 +304,13 @@ impl Leases {
     /// instance's own work still holds it.
     pub fn break_lease(&self, host: &str, vmid: u32) -> Result<Broke, StoreError> {
         let at = now();
+        let check = lock(&self.orphan).clone();
+        // Outside the `live` lock: dropping a guard takes it.
+        if let (Some(check), Some(l)) = (check, self.store.lease(host, vmid)?) {
+            if check(host, vmid) {
+                return Ok(Broke::Broken(Box::new(self.view(&l, at))));
+            }
+        }
         let live = lock(&self.live);
         let Some(l) = self.store.lease(host, vmid)? else {
             return Ok(Broke::Nothing);
@@ -420,7 +439,7 @@ async fn break_one(
         Ok(Broke::Live(held)) => (
             StatusCode::CONFLICT,
             Json(json!({
-                "error": "this Concord's own work still holds the guest (a running job, or an update awaiting commit or rollback); breaking the lease would only unprotect it. Finish that work with commit, rollback or recover instead",
+                "error": "this Concord's own work still holds the guest: a running job (wait for it to end) or an update whose journal still exists (finish it with commit, rollback or recover). Breaking the lease would only unprotect it. Once the journal is gone, breaking it releases the guest",
                 "code": "busy",
                 "job": held.job,
                 "lease": held,
