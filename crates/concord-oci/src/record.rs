@@ -1,15 +1,17 @@
 //! Which image a guest was made from, as far as Concord knows.
 //!
 //! PVE records nothing about a container's image, so Concord keeps its own
-//! record. This JSON file is a stand-in: there is no state store yet, and
-//! CON-14 replaces it. Adoption (stating the image of an existing guest) is an
-//! explicit operator act, wired in CON-9; nothing here guesses one.
+//! record. Where it is kept is behind [`ImageRecords`]: `concordctl` keeps a
+//! JSON file ([`RecordStore`], [`FileRecords`]), the server its state store.
+//! Adoption (stating the image of an existing guest) is an explicit operator
+//! act; nothing here guesses one.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +55,37 @@ pub enum RecordError {
     Io { path: PathBuf, reason: String },
     #[error("{0}: not a Concord image record file")]
     Format(PathBuf),
+    /// From a store other than the file.
+    #[error("{0}")]
+    Store(String),
+}
+
+/// Where image records live. Each call reads or writes the record as it is
+/// now: a write is durable when it returns, and nothing is cached between
+/// calls, so two writers never work from a stale copy.
+pub trait ImageRecords: Send + Sync + std::fmt::Debug {
+    fn get(&self, node: &str, vmid: u32) -> Result<Option<DeployedImage>, RecordError>;
+    fn put(&self, node: &str, vmid: u32, image: &DeployedImage) -> Result<(), RecordError>;
+}
+
+/// The JSON record file as [`ImageRecords`], re-read on every call.
+#[derive(Clone, Debug)]
+pub struct FileRecords(pub PathBuf);
+
+impl FileRecords {
+    pub fn shared(path: &Path) -> Arc<dyn ImageRecords> {
+        Arc::new(FileRecords(path.to_path_buf()))
+    }
+}
+
+impl ImageRecords for FileRecords {
+    fn get(&self, node: &str, vmid: u32) -> Result<Option<DeployedImage>, RecordError> {
+        Ok(RecordStore::open(&self.0)?.get(node, vmid).cloned())
+    }
+
+    fn put(&self, node: &str, vmid: u32, image: &DeployedImage) -> Result<(), RecordError> {
+        RecordStore::open(&self.0)?.put(node, vmid, image.clone())
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]

@@ -16,6 +16,11 @@ use crate::{error_line, Budget, ConfigError};
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8010);
 const DEFAULT_STATE_DIR: &str = "/var/lib/concord";
 const DEFAULT_POLL_SECS: u64 = 10;
+/// How often adopted guests' references are resolved again.
+const DEFAULT_OCI_CHECK_SECS: u64 = 6 * 3600;
+const OCI_CHECK_SECS: std::ops::RangeInclusive<u64> = 300..=7 * 86400;
+/// The platforms PVE nodes run on that Concord maps; skopeo pulls the node's own.
+const NODE_PLATFORMS: [&str; 2] = ["linux/amd64", "linux/arm64"];
 /// Far past any sensible setting; keeps arithmetic on the durations, such as
 /// `restore_delay`, away from overflow.
 const MAX_SECS: u64 = 3600;
@@ -46,6 +51,8 @@ pub struct Config {
     pub tls_key: Option<PathBuf>,
     pub hosts: Vec<HostConfig>,
     pub budget: Budget,
+    /// Seconds between registry checks of every adopted guest.
+    pub oci_check_interval_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -59,6 +66,43 @@ pub struct HostConfig {
     pub fingerprint: Fingerprint,
     /// `USER@REALM!TOKENID`, without the secret.
     pub token_id: String,
+    /// OCI updates on this host; without it they are off here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updates: Option<HostUpdates>,
+}
+
+/// What OCI updates on one host need, as `deploy.sh --enroll` sets it up. The
+/// update token's secret, and the agent's, are in the secrets file under
+/// `"<host>/update"` and `"<host>/agent"`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct HostUpdates {
+    /// The update token, `USER@REALM!TOKENID`. It is granted on `pool` only.
+    pub token_id: String,
+    /// Only guests in it can be updated; scratch containers are made in it.
+    pub pool: String,
+    pub scratch_vmid_first: u32,
+    pub scratch_vmid_last: u32,
+    /// Where images are pulled to.
+    pub template_storage: String,
+    /// Where each update's own backup goes; one of the update token's storages.
+    pub backup_storage: String,
+    /// The node's own, `linux/amd64` or `linux/arm64`, so the token needs no
+    /// Sys.Audit to read it.
+    pub platform: String,
+    /// The node's host agent, for guests with configuration binds. Both or
+    /// neither.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "opt_string")]
+    pub agent_url: Option<Url>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "opt_string")]
+    pub agent_fingerprint: Option<Fingerprint>,
+}
+
+fn opt_string<S: Serializer, T: std::fmt::Display>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(v) => s.collect_str(v),
+        None => s.serialize_none(),
+    }
 }
 
 fn as_string<S: Serializer>(v: &impl std::fmt::Display, s: S) -> Result<S::Ok, S::Error> {
@@ -82,6 +126,7 @@ struct RawConfig {
     #[serde(default)]
     hosts: Vec<toml::Value>,
     budget: Option<toml::Value>,
+    oci_check_interval_secs: Option<u64>,
 }
 
 // Optional so that a missing field is reported by its own path.
@@ -92,6 +137,21 @@ struct RawHost {
     api_url: Option<String>,
     fingerprint: Option<String>,
     token_id: Option<String>,
+    updates: Option<RawUpdates>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUpdates {
+    token_id: Option<String>,
+    pool: Option<String>,
+    scratch_vmid_first: Option<u32>,
+    scratch_vmid_last: Option<u32>,
+    template_storage: Option<String>,
+    backup_storage: Option<String>,
+    platform: Option<String>,
+    agent_url: Option<String>,
+    agent_fingerprint: Option<String>,
 }
 
 impl Config {
@@ -165,6 +225,19 @@ impl Config {
         if let Some(secs) = raw.fence_deadline_secs {
             check_secs("fence_deadline_secs", secs)?;
         }
+        let oci_check_interval_secs = raw
+            .oci_check_interval_secs
+            .unwrap_or(DEFAULT_OCI_CHECK_SECS);
+        if !OCI_CHECK_SECS.contains(&oci_check_interval_secs) {
+            return Err(invalid(
+                "oci_check_interval_secs",
+                format!(
+                    "must be {} to {}",
+                    OCI_CHECK_SECS.start(),
+                    OCI_CHECK_SECS.end()
+                ),
+            ));
+        }
         match (&raw.tls_cert, &raw.tls_key) {
             (Some(_), None) => return Err(invalid("tls_key", "required with tls_cert")),
             (None, Some(_)) => return Err(invalid("tls_cert", "required with tls_key")),
@@ -182,6 +255,7 @@ impl Config {
             tls_key: raw.tls_key,
             hosts,
             budget,
+            oci_check_interval_secs,
         })
     }
 
@@ -312,11 +386,107 @@ fn check_host(at: &str, raw: RawHost) -> Result<HostConfig, ConfigError> {
         .map_err(|e| from_pve("fingerprint", e))?;
     let token_id = need(raw.token_id, "token_id")?;
     ApiToken::parse_full_id(&token_id).map_err(|e| from_pve("token_id", e))?;
+    let updates = match raw.updates {
+        Some(u) => Some(check_updates(&format!("{at}.updates"), u)?),
+        None => None,
+    };
 
     Ok(HostConfig {
         name,
         api_url,
         fingerprint,
         token_id,
+        updates,
+    })
+}
+
+/// A PVE identifier as `deploy.sh` checks one: storages, pools.
+fn ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn check_updates(at: &str, raw: RawUpdates) -> Result<HostUpdates, ConfigError> {
+    let field = |f: &str| format!("{at}.{f}");
+    let need = |v: Option<String>, f: &str| v.ok_or_else(|| invalid(&field(f), "missing"));
+    let name = |v: Option<String>, f: &str| {
+        let v = need(v, f)?;
+        if ident(&v) {
+            Ok(v)
+        } else {
+            Err(invalid(&field(f), "must be a plain PVE name"))
+        }
+    };
+    let token_id = need(raw.token_id, "token_id")?;
+    ApiToken::parse_full_id(&token_id).map_err(|e| match e {
+        PveError::InvalidRequest(why) => invalid(&field("token_id"), why),
+        other => invalid(&field("token_id"), other.to_string()),
+    })?;
+    let pool = name(raw.pool, "pool")?;
+    let template_storage = name(raw.template_storage, "template_storage")?;
+    let backup_storage = name(raw.backup_storage, "backup_storage")?;
+    let (Some(first), Some(last)) = (raw.scratch_vmid_first, raw.scratch_vmid_last) else {
+        return Err(invalid(
+            &field("scratch_vmid_first"),
+            "scratch_vmid_first and scratch_vmid_last are both required",
+        ));
+    };
+    if first < 100 || last < first || last - first >= 100 {
+        return Err(invalid(
+            &field("scratch_vmid_first"),
+            "the scratch range must be 100 or above, ascending, at most 100 wide",
+        ));
+    }
+    let platform = need(raw.platform, "platform")?;
+    if !NODE_PLATFORMS.contains(&platform.as_str()) {
+        return Err(invalid(
+            &field("platform"),
+            "must be linux/amd64 or linux/arm64, the node's own",
+        ));
+    }
+    let (agent_url, agent_fingerprint) = match (raw.agent_url, raw.agent_fingerprint) {
+        (None, None) => (None, None),
+        (Some(u), Some(f)) => {
+            let url: Url = u
+                .parse()
+                .map_err(|e: url::ParseError| invalid(&field("agent_url"), e.to_string()))?;
+            if url.scheme() != "https"
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(invalid(
+                    &field("agent_url"),
+                    "must be a bare https origin such as https://192.0.2.10:8017",
+                ));
+            }
+            let fp: Fingerprint = f.parse().map_err(|e| match e {
+                PveError::InvalidRequest(why) => invalid(&field("agent_fingerprint"), why),
+                other => invalid(&field("agent_fingerprint"), other.to_string()),
+            })?;
+            (Some(url), Some(fp))
+        }
+        _ => {
+            return Err(invalid(
+                &field("agent_url"),
+                "agent_url and agent_fingerprint go together",
+            ))
+        }
+    };
+    Ok(HostUpdates {
+        token_id,
+        pool,
+        scratch_vmid_first: first,
+        scratch_vmid_last: last,
+        template_storage,
+        backup_storage,
+        platform,
+        agent_url,
+        agent_fingerprint,
     })
 }

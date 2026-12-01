@@ -21,6 +21,8 @@ use serde_json::Value;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
+mod server;
+
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8010";
 
 #[derive(Parser, Debug)]
@@ -220,7 +222,7 @@ pub enum OciCommand {
     },
     /// Whether a guest's recorded image is behind its tag. Changes nothing.
     Check {
-        /// The image record file (a stand-in until the state store exists).
+        /// The image record file.
         #[arg(long)]
         record: PathBuf,
         #[arg(long)]
@@ -232,9 +234,9 @@ pub enum OciCommand {
         platform: String,
     },
     /// Replaces a guest's image in place, keeping its config and data; the
-    /// old root volume stays parked until `commit`. Talks to one PVE host
-    /// directly, confined by a harness config: going through the Concord
-    /// server is not built yet.
+    /// old root volume stays parked until `commit`. With --host, through the
+    /// Concord server; with --target or --harness, talking to one PVE host
+    /// directly.
     Update {
         #[command(flatten)]
         target: UpdateArgs,
@@ -308,14 +310,26 @@ pub enum OciCommand {
         yes: bool,
     },
     /// Every adopted guest and whether its reference has a newer image.
-    /// Reads the record file and the registries; changes nothing.
+    /// With --record, reads that file and the registries; without, asks the
+    /// Concord server (--server), which also lists the containers not yet
+    /// adopted. Changes nothing.
     Status {
-        /// The image record file (a stand-in until the state store exists).
+        /// A local image record file.
         #[arg(long)]
-        record: PathBuf,
+        record: Option<PathBuf>,
         #[arg(long, default_value = "linux/amd64")]
         platform: String,
     },
+    /// Brings a local image record file into the Concord server's store
+    /// (--server), so guests adopted with --target keep their records. A
+    /// guest the server already has a record for keeps it. Finish or recover
+    /// any update in flight locally first: its journal stays local.
+    Import {
+        #[arg(long)]
+        record: PathBuf,
+    },
+    /// One job of the Concord server (--server): its progress and result.
+    Job { id: String },
     /// Lists, and with `--yes` frees, the new root volumes that rollbacks
     /// left parked on the guest. Only volumes Concord created and listed;
     /// never one the guest had before an update.
@@ -335,20 +349,26 @@ pub struct UpdateArgs {
     /// pool. Writes reach PVE directly, limited by the token's grants.
     #[arg(
         long = "target",
-        conflicts_with = "harness",
-        required_unless_present = "harness"
+        conflicts_with_all = ["harness", "host"],
+        required_unless_present_any = ["harness", "host"]
     )]
     pub target_file: Option<PathBuf>,
     /// A harness config (TOML) instead: every write is confined to its
     /// scratch VMIDs, storages and pool. For tests on a scratch estate.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "host")]
     pub harness: Option<PathBuf>,
-    /// The image record file (a stand-in until the state store exists).
+    /// Go through the Concord server (--server) instead, naming the host as
+    /// the server's configuration does. The server keeps the image records,
+    /// bind classes and journals, and runs the command as a job.
     #[arg(long)]
-    pub record: PathBuf,
-    /// Where update journals live; must survive a crash of this process.
-    #[arg(long)]
-    pub journal_dir: PathBuf,
+    pub host: Option<String>,
+    /// The image record file (with --target or --harness).
+    #[arg(long, required_unless_present = "host", conflicts_with = "host")]
+    pub record: Option<PathBuf>,
+    /// Where update journals live; must survive a crash of this process
+    /// (with --target or --harness).
+    #[arg(long, required_unless_present = "host", conflicts_with = "host")]
+    pub journal_dir: Option<PathBuf>,
     #[arg(long)]
     pub vmid: u32,
     /// The guest's node. The target config or harness already names it, so
@@ -356,12 +376,28 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub node: Option<String>,
     /// The storage templates are pulled to; default the first scratch storage.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "host")]
     pub template_storage: Option<String>,
+    /// With --host: print the job's id and return, instead of following it.
+    #[arg(long, conflicts_with_all = ["target_file", "harness"])]
+    pub detach: bool,
     /// The host agent of the guest's node; needed with --config-bind, and
     /// by commit, rollback and recover of such an update.
     #[command(flatten)]
     pub agent: AgentArgs,
+}
+
+impl UpdateArgs {
+    /// The record file and journal directory of a local run; clap requires
+    /// both unless --host is given.
+    fn local(&self) -> Result<(PathBuf, PathBuf), CtlError> {
+        match (&self.record, &self.journal_dir) {
+            (Some(r), Some(j)) => Ok((r.clone(), j.clone())),
+            _ => Err(CtlError::Config(
+                "--record and --journal-dir are required with --target or --harness".into(),
+            )),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -501,6 +537,17 @@ fn token(cli: &Cli) -> Result<Option<Zeroizing<String>>, CtlError> {
 }
 
 async fn fetch(cli: &Cli, path: &str, query: &[(&str, &str)]) -> Result<Value, CtlError> {
+    request(cli, reqwest::Method::GET, path, query, None).await
+}
+
+/// One API call. A body is sent as JSON; the server answers JSON.
+async fn request(
+    cli: &Cli,
+    method: reqwest::Method,
+    path: &str,
+    query: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Result<Value, CtlError> {
     let (base, pin) = target(cli)?;
     let token = token(cli)?;
     let connect_err = |e: reqwest::Error| CtlError::Connect {
@@ -515,7 +562,13 @@ async fn fetch(cli: &Cli, path: &str, query: &[(&str, &str)]) -> Result<Value, C
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30));
+        // A dry run may size the guest's configuration binds on the host;
+        // the server bounds it a little under this.
+        .timeout(Duration::from_secs(if path.ends_with("/plan") {
+            300
+        } else {
+            30
+        }));
     if let Some(pin) = pin {
         let tls = pinned_client_config(pin).map_err(|e| CtlError::Config(e.to_string()))?;
         builder = builder.use_preconfigured_tls(tls).https_only(true);
@@ -525,7 +578,10 @@ async fn fetch(cli: &Cli, path: &str, query: &[(&str, &str)]) -> Result<Value, C
     }
     let client = builder.build().map_err(connect_err)?;
     let url = format!("{}{path}", base.as_str().trim_end_matches('/'));
-    let mut req = client.get(&url);
+    let mut req = client.request(method, &url);
+    if let Some(b) = body {
+        req = req.json(b);
+    }
     if let Some(t) = token {
         // Marked sensitive by reqwest, so it stays out of debug output.
         req = req.bearer_auth(t.as_str());
@@ -569,7 +625,10 @@ pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
         }
         Command::Oci(cmd) => {
-            let text = oci(cmd, cli.json).await?;
+            let text = match server::wants_server(cmd) {
+                true => server::oci(cli, cmd).await?,
+                false => oci(cmd, cli.json).await?,
+            };
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
         }
         Command::Layout {
@@ -856,7 +915,8 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
                 a.vmid
             )));
         }
-        let mut o = UpdateOptions::new(&t.node, a.vmid, a.journal_dir.clone(), a.record.clone());
+        let (record, journal_dir) = a.local()?;
+        let mut o = UpdateOptions::new(&t.node, a.vmid, journal_dir, record);
         o.template_storage = a
             .template_storage
             .clone()
@@ -877,7 +937,8 @@ async fn update_target(a: &UpdateArgs) -> Result<(Box<dyn PveApi>, UpdateOptions
     };
     let h = concord_harness::HarnessConfig::load(path).map_err(|e| cfg(&e))?;
     check_node(a.node.as_deref(), &h.endpoint)?;
-    let mut o = UpdateOptions::new(&h.endpoint, a.vmid, a.journal_dir.clone(), a.record.clone());
+    let (record, journal_dir) = a.local()?;
+    let mut o = UpdateOptions::new(&h.endpoint, a.vmid, journal_dir, record);
     o.template_storage = match &a.template_storage {
         Some(s) => s.clone(),
         None => h
@@ -1139,7 +1200,15 @@ async fn oci(cmd: &OciCommand, json: bool) -> Result<String, CtlError> {
         | OciCommand::Recover { .. }
         | OciCommand::DiscardParked { .. }
         | OciCommand::Adopt { .. } => update_cmd(cmd).await,
-        OciCommand::Status { record, platform } => {
+        OciCommand::Import { .. }
+        | OciCommand::Job { .. }
+        | OciCommand::Status { record: None, .. } => Err(CtlError::Config(
+            "this command goes to the Concord server".into(),
+        )),
+        OciCommand::Status {
+            record: Some(record),
+            platform,
+        } => {
             let store = RecordStore::open(record)
                 .map_err(|e| CtlError::Config(sanitize(&e.to_string())))?;
             let platform: Platform = platform
@@ -1979,8 +2048,10 @@ mod tests {
         let a = UpdateArgs {
             target_file: Some(target_file(d.path(), "")),
             harness: None,
-            record: d.path().join("r.json"),
-            journal_dir: d.path().into(),
+            host: None,
+            detach: false,
+            record: Some(d.path().join("r.json")),
+            journal_dir: Some(d.path().into()),
             vmid: 9181,
             node: None,
             template_storage: None,
@@ -2023,8 +2094,10 @@ mod tests {
         let a = UpdateArgs {
             target_file: Some(target_file(d.path(), "")),
             harness: None,
-            record: d.path().join("r.json"),
-            journal_dir: d.path().into(),
+            host: None,
+            detach: false,
+            record: Some(d.path().join("r.json")),
+            journal_dir: Some(d.path().into()),
             vmid: 120,
             node: Some("node2".into()),
             template_storage: None,

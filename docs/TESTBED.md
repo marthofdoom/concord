@@ -840,6 +840,20 @@ reaching PVE and its stop refused without a request being sent.
 The harness has no `concordctl` command: it is test infrastructure for
 proving subsystems, not an operator capability.
 
+**The server's updates under the harness.** `concord --update-harness
+it-nest1.toml` (or `CONCORD_UPDATE_HARNESS`; hidden from `--help`) runs the
+real server with updates on the harness's node going through `Confined`
+instead of an update token. It refuses to start if any other host has
+`[hosts.updates]`, or if that host's pool, scratch range or storages reach
+past the harness's. The inventory keeps its own read-only token. The harness
+token has no `Pool.Audit`, so in this mode adopt does not read the pool's
+members (the guard confines every write to the pool anyway). A run: a
+`concord.toml` with the node, `[hosts.updates]` with `pool =
+"concord-scratch"`, a scratch range inside 9180-9189, both storages
+`concord-scratch`, and no `"<host>/update"` secret; then adopt, plan, update,
+rollback, update, commit and discard-parked a scratch OCI container through the
+API (curl) and `concordctl --host`.
+
 ## Tear down and rebuild
 
 ```

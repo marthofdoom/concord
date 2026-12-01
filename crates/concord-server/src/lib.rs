@@ -10,6 +10,7 @@
 pub mod auth;
 pub mod cli;
 mod host_guard;
+pub mod oci;
 pub mod serve;
 pub mod tls;
 mod ui;
@@ -43,6 +44,9 @@ pub struct AppState {
 const MAX_BODY: usize = 64 * 1024;
 /// From the end of the headers to the start of the response, the body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// An update's dry run, which may size the guest's configuration binds on the
+/// host. Within the listener's connection lifetime.
+pub const PLAN_REQUEST_TIMEOUT: Duration = Duration::from_secs(290);
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
     img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; \
@@ -92,7 +96,13 @@ async fn no_route() -> Response {
 }
 
 async fn time_limit(req: Request, next: Next) -> Response {
-    tokio::time::timeout(REQUEST_TIMEOUT, next.run(req))
+    let path = req.uri().path();
+    let limit = if path.starts_with("/api/v1/oci/") && path.ends_with("/plan") {
+        PLAN_REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    };
+    tokio::time::timeout(limit, next.run(req))
         .await
         .unwrap_or_else(|_| error(StatusCode::REQUEST_TIMEOUT, "request took too long"))
 }

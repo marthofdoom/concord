@@ -3,21 +3,64 @@ use std::env::VarError;
 use std::path::{Path, PathBuf};
 
 use concord_pve::Secret;
+use zeroize::Zeroizing;
 
 use crate::{error_line, read_private, Config, ConfigError};
 
 /// Overrides the configuration's `secrets_file`.
 pub const SECRETS_FILE_ENV: &str = "CONCORD_SECRETS_FILE";
 
-/// Token secrets by host name. Printing it shows names only, since [`Secret`]
+/// Token secrets by host name, and for hosts with updates the update token's
+/// and the host agent's. Printing it shows names only, since [`Secret`]
 /// redacts itself.
 #[derive(Clone, Debug)]
-pub struct Secrets(BTreeMap<String, Secret>);
+pub struct Secrets {
+    hosts: BTreeMap<String, Secret>,
+    update: BTreeMap<String, Secret>,
+    agent: BTreeMap<String, AgentToken>,
+}
+
+/// A host agent's bearer token. Unlike a PVE token it is sent by another
+/// client (the agent's own), so it can be read; it still prints redacted.
+pub struct AgentToken(Zeroizing<String>);
+
+impl AgentToken {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Clone for AgentToken {
+    fn clone(&self) -> Self {
+        AgentToken(self.0.clone())
+    }
+}
+
+impl std::fmt::Debug for AgentToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
 
 /// The variable that overrides one host's secret.
 pub fn token_env_var(host: &str) -> String {
-    let name: String = host
-        .chars()
+    format!("CONCORD_TOKEN_{}", env_name(host))
+}
+
+/// The variable that overrides one host's update token secret; in the file,
+/// the key `"<host>/update"`.
+pub fn update_env_var(host: &str) -> String {
+    format!("CONCORD_UPDATE_TOKEN_{}", env_name(host))
+}
+
+/// The variable that overrides one host's agent token; in the file, the key
+/// `"<host>/agent"`.
+pub fn agent_env_var(host: &str) -> String {
+    format!("CONCORD_AGENT_TOKEN_{}", env_name(host))
+}
+
+fn env_name(host: &str) -> String {
+    host.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
                 c.to_ascii_uppercase()
@@ -25,8 +68,7 @@ pub fn token_env_var(host: &str) -> String {
                 '_'
             }
         })
-        .collect();
-    format!("CONCORD_TOKEN_{name}")
+        .collect()
 }
 
 pub(crate) fn missing(host: &str) -> ConfigError {
@@ -52,24 +94,61 @@ impl Secrets {
         let path = lookup(env, SECRETS_FILE_ENV)?
             .map(PathBuf::from)
             .or_else(|| cfg.secrets_file.clone());
-        let mut file = match path {
+        let mut raw = match path {
             Some(p) => read_file(&p)?,
             None => BTreeMap::new(),
         };
-        let mut out = BTreeMap::new();
+        let mut out = Secrets {
+            hosts: BTreeMap::new(),
+            update: BTreeMap::new(),
+            agent: BTreeMap::new(),
+        };
         for h in &cfg.hosts {
             let from_env = lookup(env, &token_env_var(&h.name))?.map(Secret::new);
             let secret = from_env
-                .or_else(|| file.remove(&h.name))
+                .or_else(|| raw.remove(&h.name).map(take))
                 .ok_or_else(|| missing(&h.name))?;
-            out.insert(h.name.clone(), secret);
+            out.hosts.insert(h.name.clone(), secret);
+            // Missing ones are not an error here: updates are then off on
+            // that host, and say why, while the rest of Concord runs.
+            if h.updates.is_some() {
+                let keyed = |kind: &str| format!("{}/{kind}", h.name);
+                let update = lookup(env, &update_env_var(&h.name))?
+                    .map(Secret::new)
+                    .or_else(|| raw.remove(&keyed("update")).map(take));
+                if let Some(s) = update {
+                    out.update.insert(h.name.clone(), s);
+                }
+                let agent = lookup(env, &agent_env_var(&h.name))?
+                    .map(Zeroizing::new)
+                    .or_else(|| raw.remove(&keyed("agent")))
+                    .map(AgentToken);
+                if let Some(s) = agent {
+                    out.agent.insert(h.name.clone(), s);
+                }
+            }
         }
-        Ok(Secrets(out))
+        Ok(out)
     }
 
     pub fn get(&self, host: &str) -> Option<&Secret> {
-        self.0.get(host)
+        self.hosts.get(host)
     }
+
+    /// The update token's secret of a host with updates configured.
+    pub fn update(&self, host: &str) -> Option<&Secret> {
+        self.update.get(host)
+    }
+
+    /// The host agent's token of a host with updates configured.
+    pub fn agent(&self, host: &str) -> Option<&AgentToken> {
+        self.agent.get(host)
+    }
+}
+
+/// Moves the text out, leaving the zeroizing wrapper empty.
+fn take(mut z: Zeroizing<String>) -> Secret {
+    Secret::new(std::mem::take(&mut *z))
 }
 
 fn lookup(
@@ -91,7 +170,7 @@ fn lookup(
     }
 }
 
-fn read_file(path: &Path) -> Result<BTreeMap<String, Secret>, ConfigError> {
+fn read_file(path: &Path) -> Result<BTreeMap<String, Zeroizing<String>>, ConfigError> {
     let text = read_private(path)?;
     let refuse = |reason: &str| ConfigError::SecretsFile {
         path: path.to_path_buf(),
@@ -104,5 +183,8 @@ fn read_file(path: &Path) -> Result<BTreeMap<String, Secret>, ConfigError> {
             error_line(&text, &e)
         ))
     })?;
-    Ok(raw.into_iter().map(|(k, v)| (k, Secret::new(v))).collect())
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| (k, Zeroizing::new(v)))
+        .collect())
 }

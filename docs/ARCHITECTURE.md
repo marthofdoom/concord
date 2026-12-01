@@ -522,6 +522,27 @@ configuration binds. A bind mounted `ro=1` needs no copy and no class.
 Volumes attached to the guest are covered by the backup, not by the swap; one
 that the backup leaves out counts as not protected.
 
+**Where an update runs (CON-9).** The same engine runs in two places: in
+`concordctl --target`, against one host with local files, and in the server,
+behind its API, which the web UI and `concordctl --host` use. In the server,
+each host's `[hosts.updates]` names the update token, pool, scratch range,
+storages and agent; the token is used for updates only, and the inventory keeps
+its read-only one. What Concord must remember lives in a SQLite state store in
+the state directory (CON-14, the part updates need): image records, bind
+classes (keyed by the bind's host path, so a bind is asked about once and a
+changed source is asked about again), the last registry check, every guest's
+history, and jobs with their progress. Schema changes are numbered migrations,
+each applied in one transaction with the version it reaches; a store newer
+than the binary is refused. The journals stay files in a journal directory
+beside it, because the crash safety above is built on them: each is fsynced
+before the step it records, under a per-guest lock, and a database transaction
+would add nothing to that. Every long step is a background job: one per guest,
+a bounded number at once, outliving the request that started it. A job the
+server was running when it stopped is marked failed when it starts again, and a
+journal it finds makes the guest `needs-recover`, which only an operator's
+`recover` acts on. Adopting is an explicit request (a tag records what it
+resolves to then), and the guest must be in the update pool, read from PVE.
+
 ## Design review
 
 Findings about the original design intent, in order of how much they change the

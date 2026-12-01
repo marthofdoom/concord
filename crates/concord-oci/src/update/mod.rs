@@ -29,7 +29,8 @@ pub use agent::{AgentCallError, BindAgent, HttpAgent};
 pub use backup::{BackupJournal, BACKUP_MODE};
 pub use binds::{BindJournal, BindPoint};
 pub use journal::{
-    journal_path, parked_path, protected_path, Journal, JournalError, Parked, ProtectedBackup, Step,
+    journal_path, parked_path, peek_journal, protected_path, read_parked, Journal, JournalError,
+    Parked, ProtectedBackup, Step,
 };
 
 use std::ops::RangeInclusive;
@@ -41,15 +42,16 @@ use concord_core::agent::{bind_source, MountRef};
 use concord_pve::{api_path, wait_for_task, Method, PveApi, PveError};
 use serde_json::Value;
 
-use journal::{
-    lock_guest, new_journal_version, read_parked, write_parked, JournalFile, VolumeStamp,
-};
+use journal::{lock_guest, new_journal_version, write_parked, JournalFile, VolumeStamp};
 
 use crate::layout::{ConfigSource, EnvVisibility, Layout, MountSlot, MountSource};
 use crate::pull::{
     platform_or_node, pull_template_named_for, template_name, PullError, PullOptions,
 };
-use crate::record::{update_available, DeployedImage, RecordError, RecordStore, UpdateStatus};
+use crate::record::{
+    update_available, DeployedImage, FileRecords, ImageRecords, RecordError, RecordStore,
+    UpdateStatus,
+};
 use crate::reference::{ImageRef, Platform};
 use crate::registry::{ImageResolver, Resolved};
 
@@ -118,7 +120,10 @@ pub struct UpdateOptions {
     /// The reference to update to; `None` follows the recorded one.
     pub reference: Option<ImageRef>,
     pub journal_dir: PathBuf,
+    /// The record file, used when `records` is `None`.
     pub record_path: PathBuf,
+    /// Where image records live instead of `record_path` (the server's store).
+    pub records: Option<Arc<dyn ImageRecords>>,
     pub template_storage: String,
     /// Templates are named `<prefix><image>-<digest>-<ms>`.
     pub template_prefix: String,
@@ -160,6 +165,7 @@ impl UpdateOptions {
             reference: None,
             journal_dir,
             record_path,
+            records: None,
             template_storage: "local".into(),
             template_prefix: "concord-".into(),
             scratch_vmids: 0..=0,
@@ -181,6 +187,13 @@ impl UpdateOptions {
 
     fn journal_path(&self) -> PathBuf {
         journal_path(&self.journal_dir, &self.node, self.vmid)
+    }
+
+    fn records(&self) -> Arc<dyn ImageRecords> {
+        match &self.records {
+            Some(r) => r.clone(),
+            None => FileRecords::shared(&self.record_path),
+        }
     }
 }
 
@@ -653,8 +666,7 @@ pub async fn preflight(
             jpath.display()
         ));
     }
-    let records = RecordStore::open(&o.record_path)?;
-    let record = records.get(&o.node, o.vmid).cloned();
+    let record = o.records().get(&o.node, o.vmid)?;
 
     let cfg = p.config(o.vmid).await?;
     why.extend(arch_mismatch(&cfg, o.platform.as_ref()));
@@ -967,9 +979,13 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn save(&mut self, step: Step) -> Result<(), UpdateError> {
+        let moved = self.j.step != step;
         self.j.step = step;
         if let Some(f) = &self.file {
             f.write(&self.j)?;
+        }
+        if moved {
+            self.progress(step.describe());
         }
         if self.o.faults.crash_after == Some(step) {
             return Err(UpdateError::Crashed(step));
@@ -989,8 +1005,7 @@ impl Ctx<'_> {
     }
 
     fn put_record(&self, image: &DeployedImage) -> Result<(), UpdateError> {
-        let mut store = RecordStore::open(&self.o.record_path)?;
-        store.put(&self.j.node, self.j.vmid, image.clone())?;
+        self.o.records().put(&self.j.node, self.j.vmid, image)?;
         Ok(())
     }
 
@@ -2093,8 +2108,8 @@ pub async fn adopt(
             "the guest's entrypoint differs from what this image gives; it may run another image, or the entrypoint was changed by hand".into(),
         );
     }
-    let mut store = RecordStore::open(&o.record_path)?;
-    let replaces = store.get(&o.node, o.vmid).cloned();
+    let store = o.records();
+    let replaces = store.get(&o.node, o.vmid)?;
     let image = DeployedImage::from_resolved(&resolved, "", now_secs());
     // A digest names exactly one image; a tag only says what it means now.
     // A warning means the guest may not run this image at all, digest or not.
@@ -2107,9 +2122,8 @@ pub async fn adopt(
             recorded: false,
         });
     }
-    store.put(&o.node, o.vmid, image.clone())?;
-    let back = RecordStore::open(&o.record_path)?;
-    if back.get(&o.node, o.vmid) != Some(&image) {
+    store.put(&o.node, o.vmid, &image)?;
+    if store.get(&o.node, o.vmid)?.as_ref() != Some(&image) {
         return Err(state("the record did not read back as written"));
     }
     Ok(Adoption {

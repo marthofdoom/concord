@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+OCI updates run from the Concord server, through its API, so the web UI and
+`concordctl` take the same path (CON-9, and the part of CON-14 updates need).
+
+### Added
+
+- State store: `concord.db` (SQLite, compiled in) in the server's state
+  directory holds image records, bind classes, the last registry check, every
+  guest's update history, and jobs with their progress. Schema migrations are
+  numbered and transactional; a store from a newer Concord is refused. Update
+  journals stay files, in `oci-journal/` beside it.
+- `[hosts.updates]` per host in the server's configuration (pool, scratch
+  VMIDs, storages, platform, host agent), with the update token's secret and
+  the agent's in the secrets file as `"<host>/update"` and `"<host>/agent"`
+  (or `CONCORD_UPDATE_TOKEN_<NAME>`, `CONCORD_AGENT_TOKEN_<NAME>`). A host
+  without it reports `updates_enabled: false` and why. `oci_check_interval_secs`
+  sets how often adopted guests are checked against their registry (default
+  6 h).
+- API: `GET /api/v1/oci`, `GET /api/v1/oci/{host}/{vmid}`, and `POST` adopt,
+  binds, check, plan (the dry run), update, commit, rollback, recover and
+  discard-parked; `GET /api/v1/jobs/{id}` and `/api/v1/jobs?active=1`; `POST
+  /api/v1/oci/import` for a `concordctl` record file. Every write needs an
+  admin and is audited. Long steps are background jobs: one per guest (409
+  otherwise), two at once, and they outlive the request. A journal found when
+  the server starts shows the guest as `needs-recover`; nothing acts on it but
+  an operator's `recover`.
+- `concordctl oci adopt|update|commit|rollback|recover|discard-parked --host
+  NAME` goes through the server and follows the job; `oci status` without
+  `--record` asks the server; `oci import --record FILE` and `oci job ID`.
+  `--target` and `--harness` work as before.
+
+### Changed
+
+- The update engine reports every step it reaches as progress, so
+  `concordctl oci update` prints them to stderr, not only the backup's.
+- `concord-oci`: image records are read and written through the
+  `ImageRecords` trait; `concordctl`'s JSON file is one implementation, the
+  server's store another.
+
 ## 0.2.3 (2026-11-30)
 
 Host agent fix for binds on bcachefs, so an update stuck at `rollback-failed`

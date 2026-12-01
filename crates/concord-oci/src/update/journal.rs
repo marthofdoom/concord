@@ -56,6 +56,31 @@ pub enum Step {
     Committing,
 }
 
+impl Step {
+    /// What reaching this step means, for progress output.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Step::Planned => "planned; nothing changed yet",
+            Step::BackingUp => "backing the guest up",
+            Step::BackedUp => "backup taken and found on its storage",
+            Step::Pulled => "template pulled",
+            Step::ScratchCreating => "creating the scratch container",
+            Step::ScratchCreated => "scratch container created",
+            Step::ScratchMounted => "scratch root volume mounted for the move",
+            Step::Moving => "moving the new root volume to the guest",
+            Step::Moved => "new root volume attached to the guest, unused",
+            Step::ScratchDeleted => "scratch container deleted",
+            Step::SwapRequested => "swapping the root volumes",
+            Step::Swapped => "root volumes swapped; the old one is parked",
+            Step::Restarted => "guest restarted on the new image",
+            Step::Verified => "verified; awaiting commit or rollback",
+            Step::RollingBack => "rolling back to the old root volume",
+            Step::RollbackFailed => "the rollback did not finish",
+            Step::Committing => "committing: freeing the old root volume",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Journal {
     pub version: u32,
@@ -221,6 +246,26 @@ impl JournalFile {
             .and_then(|d| d.sync_all())
             .map_err(io(&self.path))
     }
+}
+
+/// A guest's journal as it stands, without its lock, so it can be read while
+/// an update holds it. Every write is a rename, so this sees one whole
+/// version or the other. `None` when there is no journal.
+pub fn peek_journal(path: &Path) -> Result<Option<Journal>, JournalError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(path)(e)),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_JOURNAL + 1)
+        .read_to_end(&mut buf)
+        .map_err(io(path))?;
+    serde_json::from_slice(&buf)
+        .ok()
+        .filter(|j: &Journal| j.version == FORMAT_VERSION && buf.len() as u64 <= MAX_JOURNAL)
+        .map(Some)
+        .ok_or_else(|| JournalError::Format(path.to_path_buf()))
 }
 
 fn parent(path: &Path) -> &Path {

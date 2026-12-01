@@ -416,3 +416,111 @@ fn root_does_not_write_where_others_decide_what_a_path_means() {
     assert!(unsafe_dir(&d.path().join("absent")).is_some());
     assert_eq!(unsafe_dir(Path::new("/")), None);
 }
+
+const UPDATES: &str = "\n[hosts.updates]\ntoken_id = \"user2@pve!token-2\"\npool = \"pool1\"\nscratch_vmid_first = 9180\nscratch_vmid_last = 9189\ntemplate_storage = \"local\"\nbackup_storage = \"bk1\"\nplatform = \"linux/amd64\"\nagent_url = \"https://192.0.2.11:8017\"\nagent_fingerprint = \"10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F\"\n";
+
+/// The example with updates on its second host.
+fn with_updates(updates: &str) -> String {
+    let (a, b) = EXAMPLE.split_once("# Backup and sync traffic").unwrap();
+    format!("{a}{updates}\n# Backup and sync traffic{b}")
+}
+
+#[test]
+fn updates_are_per_host_and_checked() {
+    let c = Config::parse(&with_updates(UPDATES)).unwrap();
+    assert!(c.hosts[0].updates.is_none());
+    let u = c.hosts[1].updates.as_ref().unwrap();
+    assert_eq!(
+        (
+            u.pool.as_str(),
+            u.scratch_vmid_first,
+            u.backup_storage.as_str()
+        ),
+        ("pool1", 9180, "bk1")
+    );
+    assert_eq!(
+        u.agent_url.as_ref().unwrap().as_str(),
+        "https://192.0.2.11:8017/"
+    );
+    assert_eq!(c.oci_check_interval_secs, 6 * 3600);
+    for (from, to, field) in [
+        (
+            "platform = \"linux/amd64\"",
+            "platform = \"linux/s390x\"",
+            "hosts[1].updates.platform",
+        ),
+        (
+            "scratch_vmid_last = 9189",
+            "scratch_vmid_last = 9999",
+            "hosts[1].updates.scratch_vmid_first",
+        ),
+        (
+            "pool = \"pool1\"",
+            "pool = \"a b\"",
+            "hosts[1].updates.pool",
+        ),
+        (
+            "agent_url = \"https://192.0.2.11:8017\"\n",
+            "",
+            "hosts[1].updates.agent_url",
+        ),
+        (
+            "https://192.0.2.11:8017",
+            "http://192.0.2.11:8017",
+            "hosts[1].updates.agent_url",
+        ),
+        (
+            "backup_storage = \"bk1\"\n",
+            "",
+            "hosts[1].updates.backup_storage: missing",
+        ),
+        (
+            "token_id = \"user2@pve!token-2\"",
+            "token_id = \"x\"",
+            "hosts[1].updates.token_id",
+        ),
+        (
+            "pool = \"pool1\"",
+            "secret = \"x\"",
+            "hosts[1].updates: unknown field `secret`",
+        ),
+    ] {
+        let e = err(&with_updates(&UPDATES.replace(from, to)));
+        assert!(e.starts_with(field), "{from}: {e}");
+    }
+    let e = err(&format!("oci_check_interval_secs = 10\n{EXAMPLE}"));
+    assert!(e.starts_with("oci_check_interval_secs"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn update_and_agent_secrets_are_optional_keyed_and_overridable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Config::parse(&with_updates(UPDATES)).unwrap();
+    // Without them updates are off on that host; the rest still loads.
+    let p = secrets_file(dir.path(), 0o600, &both());
+    c.secrets_file = Some(p);
+    let s = Secrets::load_with(&c, &no_env).unwrap();
+    assert!(s.update("pve2").is_none() && s.agent("pve2").is_none());
+    let p = secrets_file(
+        dir.path(),
+        0o600,
+        &format!("{}\"pve2/update\" = \"{SECRET}\"\n\"pve2/agent\" = \"{OTHER}\"\n\"pve1/update\" = \"x\"\n", both()),
+    );
+    c.secrets_file = Some(p);
+    let s = Secrets::load_with(&c, &no_env).unwrap();
+    assert!(s.update("pve2").is_some());
+    assert_eq!(s.agent("pve2").unwrap().expose(), OTHER);
+    // pve1 has no updates configured, so its update secret is not kept.
+    assert!(s.update("pve1").is_none());
+    let shown = format!("{s:?} {:?}", s.agent("pve2"));
+    assert!(!shown.contains(SECRET) && !shown.contains(OTHER), "{shown}");
+    let s = Secrets::load_with(&c, &|k| match k {
+        "CONCORD_AGENT_TOKEN_PVE2" => Ok("from-env".into()),
+        _ => Err(VarError::NotPresent),
+    })
+    .unwrap();
+    assert_eq!(s.agent("pve2").unwrap().expose(), "from-env");
+    assert_eq!(update_env_var("pve-2"), "CONCORD_UPDATE_TOKEN_PVE_2");
+    assert_eq!(agent_env_var("pve-2"), "CONCORD_AGENT_TOKEN_PVE_2");
+}

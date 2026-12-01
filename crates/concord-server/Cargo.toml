@@ -1,6 +1,6 @@
 [package]
 name = "concord-server"
-description = "Concord's orchestrator. So far it serves health, version and the read-only estate inventory."
+description = "Concord's orchestrator: the estate inventory, login, and OCI guest updates as background jobs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,8 +19,11 @@ path = "src/main.rs"
 [dependencies]
 concord-config = { path = "../concord-config" }
 concord-core = { path = "../concord-core" }
+concord-harness = { path = "../concord-harness" }
 concord-inventory = { path = "../concord-inventory" }
+concord-oci = { path = "../concord-oci" }
 concord-pve = { path = "../concord-pve" }
+concord-store = { path = "../concord-store" }
 anyhow.workspace = true
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 axum = "0.8"
@@ -44,6 +47,7 @@ tracing-subscriber.workspace = true
 zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
+async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-no-provider", "json"] }
 tempfile = "3"
 concord-pve = { path = "../concord-pve", features = ["mock", "capture"] }
