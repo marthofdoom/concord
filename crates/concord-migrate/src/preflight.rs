@@ -206,7 +206,7 @@ pub async fn preflight(r: &Request<'_>) -> Report {
     // What no token can set, then the privileges.
     let mut required = perms::required(kind, vmid, &cfg, &omitted);
     if kind == GuestKind::Qemu && omitted.iter().any(|k| k == "cicustom") {
-        checks.push(cicustom(from, vmid, &tgt, &mut required).await);
+        checks.push(cicustom(from, to, vmid, &tgt, &mut required).await);
     }
     for ro in &required.root_only {
         // A bind or device mount point already has its own check.
@@ -348,24 +348,30 @@ fn binds(layout: &Layout, checks: &mut Vec<Check>) {
 /// on each, which needs the storage to exist on the target (`parse_volname`
 /// dies otherwise) and Datastore.AllocateSpace or Datastore.Allocate on it
 /// (API2/Qemu.pm:280-287, Storage.pm:619-656). Remote migration does not carry
-/// snippets (`foreach_volid` skips `cicustom`), so they must be there already.
-/// The key is outside the inventory's filter, so the raw config is read again.
+/// snippets (`foreach_volid` skips `cicustom`), and the guest's next start that
+/// is not a migration start reads each file (`read_cloudinit_snippets_file`
+/// dies when it is absent), so the files must be on the target too: they are
+/// looked up in the target storage's `snippets` listing.
+/// The key is outside the inventory's filter, so the raw config is read again,
+/// with the inventory token (it holds VM.Audit on `/`, which the config GET
+/// needs on the guest, API2/Qemu.pm:1815); the migration token, which the
+/// documented role gives no VM.Audit, is only the fallback.
 async fn cicustom(
     from: &Endpoint,
+    to: &Endpoint,
     vmid: u32,
     tgt: &gather::Side,
     required: &mut perms::Required,
 ) -> Check {
-    let fix = "give the target a storage of the same ID that takes `snippets` content, with the same files, or remove cicustom from the guest";
-    let value = match &from.migrate {
-        Ok(api) => gather::raw_config(api.as_ref(), &from.node, GuestKind::Qemu, vmid)
-            .await
-            .map(|c| {
-                c.get("cicustom")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            }),
-        Err(why) => Err(why.clone()),
+    let fix = "give the target a storage of the same ID that takes `snippets` content, copy the snippet files to it (same storage, same names), or remove cicustom from the guest";
+    let value = match cicustom_value(from.api.as_ref(), &from.node, vmid).await {
+        Ok(v) => Ok(v),
+        Err(first) => match &from.migrate {
+            Ok(api) => cicustom_value(api.as_ref(), &from.node, vmid)
+                .await
+                .map_err(|second| format!("{first}; with the migration token: {second}")),
+            Err(_) => Err(first),
+        },
     };
     let volids = match value {
         Ok(Some(v)) => perms::cicustom_volids(&v),
@@ -375,10 +381,11 @@ async fn cicustom(
                 "cicustom",
                 format!("the guest has a cicustom key and its snippet storages could not be read, so the target storages cannot be checked: {e}"),
             )
-            .with_fix("give the migration token on the source VM.Audit on the guest")
+            .with_fix("give the inventory token VM.Audit on the guest (it holds it on / by default), or the migration token on the source")
         }
     };
     let mut problems = Vec::new();
+    let mut unchecked = Vec::new();
     let mut seen = BTreeSet::new();
     for volid in &volids {
         let Some((sid, _)) = volid
@@ -393,13 +400,14 @@ async fn cicustom(
         if !seen.insert(sid.to_string()) {
             continue;
         }
+        let mut usable = false;
         match &tgt.storages {
             Ok(list) => match list.iter().find(|s| s.storage == sid) {
                 None => problems.push(format!("the target has no storage {sid}")),
                 Some(s) if !s.has_content("snippets") => problems.push(format!(
                     "storage {sid} on the target does not take `snippets` content"
                 )),
-                Some(_) => {}
+                Some(_) => usable = true,
             },
             Err(e) => problems.push(format!("the target's storages could not be read: {e}")),
         }
@@ -408,18 +416,59 @@ async fn cicustom(
             "Datastore.AllocateSpace|Datastore.Allocate",
             "cicustom",
         );
+        if !usable {
+            continue;
+        }
+        // The inventory token (Datastore.Audit) first, then the migration token
+        // (AllocateSpace, which the listing accepts as well).
+        let mut listing = gather::snippet_listing(to.api.as_ref(), &to.node, sid).await;
+        if let (Err(_), Ok(api)) = (&listing, &to.migrate) {
+            listing = gather::snippet_listing(api.as_ref(), &to.node, sid).await;
+        }
+        match listing {
+            Ok(files) => {
+                for v in volids
+                    .iter()
+                    .filter(|v| v.split_once(':').map(|x| x.0) == Some(sid))
+                {
+                    if !files.iter().any(|f| &f.volid == v) {
+                        problems.push(format!(
+                            "the snippet file {v} is not on the target (the move does not carry it, and the guest's next start there fails without it)"
+                        ));
+                    }
+                }
+            }
+            Err(e) => unchecked.push(format!("{sid}: {e}")),
+        }
     }
-    if problems.is_empty() {
-        Check::pass(
+    if !problems.is_empty() {
+        Check::fail("cicustom", format!("cicustom: {}; the move does not carry snippets, and the target's `config` step refuses a volume it cannot use", problems.join("; "))).with_fix(fix)
+    } else if !unchecked.is_empty() {
+        Check::warn(
             "cicustom",
             format!(
-                "the snippet storage(s) {} exist on the target with `snippets` content",
-                seen.into_iter().collect::<Vec<_>>().join(", ")
+                "the snippet files could not be looked up on the target, so whether they are there is unknown (the guest's next start there fails without them): {}",
+                unchecked.join("; ")
             ),
         )
+        .with_fix("copy the snippet files to the same storage on the target, and give the inventory token Datastore.Audit on it")
     } else {
-        Check::fail("cicustom", format!("cicustom: {}; the move does not carry snippets, and the target's `config` step refuses a volume it cannot use", problems.join("; "))).with_fix(fix)
+        Check::pass(
+            "cicustom",
+            format!("the snippet files {} are on the target", volids.join(", ")),
+        )
     }
+}
+
+/// The `cicustom` value of the guest's raw config, read with `api`.
+async fn cicustom_value(api: &dyn PveApi, node: &str, vmid: u32) -> Read<Option<String>> {
+    gather::raw_config(api, node, GuestKind::Qemu, vmid)
+        .await
+        .map(|c| {
+            c.get("cicustom")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
 }
 
 /// The allowed-tags rules, for a guest with tags and a target token that lacks

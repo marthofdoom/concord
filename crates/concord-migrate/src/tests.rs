@@ -2037,6 +2037,10 @@ fn snippet_world(snippets_on_target: bool) -> (Paths, Paths, Value) {
             false
         )]),
     );
+    tgt.insert(
+        "/nodes/node1/storage/local/content".into(),
+        json!([{"volid": "local:snippets/u.yaml", "size": 10, "format": "snippet", "content": "snippets"}]),
+    );
     (src, tgt, cfg)
 }
 
@@ -2083,12 +2087,71 @@ async fn cicustom_needs_a_snippet_storage_and_allocate_space_on_the_target() {
                 .contains("Datastore.AllocateSpace or Datastore.Allocate on /storage/local"),
         "{c:?}"
     );
-    // The source's config cannot be read again: a failed check, not a pass.
-    let (src, tgt, _) = snippet_world(true);
-    let (a, _) = endpoint("a", &src, false);
+    // The snippet file is not on the target: a failure that names it and says to copy.
+    let (src, mut tgt, _) = snippet_world(true);
+    tgt.insert("/nodes/node1/storage/local/content".into(), json!([]));
+    let (a, _) = endpoint("a", &src, true);
     let (b, _) = endpoint("b", &tgt, true);
     let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
+    assert!(
+        c.status == Status::Fail && c.reason.contains("local:snippets/u.yaml"),
+        "{c:?}"
+    );
+    assert!(
+        c.fix.as_deref().unwrap_or_default().contains("copy"),
+        "{c:?}"
+    );
+    // The listing cannot be read: unknown, a warning, not a pass.
+    let (src, mut tgt, _) = snippet_world(true);
+    tgt.remove("/nodes/node1/storage/local/content");
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let c = named(&run(&a, &b, &g, &[]).await.checks, "cicustom").clone();
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    // Neither token can read the source's config again: a failed check, not a pass.
+    let (mut src, tgt, _) = snippet_world(true);
+    src.remove("/nodes/node1/qemu/101/config");
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let mut g2 = g.clone();
+    g2.config_omitted = vec!["cicustom".into()];
+    let c = named(&run(&a, &b, &g2, &[]).await.checks, "cicustom").clone();
     assert_eq!(c.status, Status::Fail, "{c:?}");
+    assert!(
+        c.fix
+            .as_deref()
+            .unwrap_or_default()
+            .contains("inventory token VM.Audit"),
+        "{c:?}"
+    );
+}
+
+#[tokio::test]
+async fn cicustom_reads_the_config_with_the_inventory_token_not_the_migration_token() {
+    // The migration token (VM.Migrate only) cannot read the config; the
+    // inventory token can: a pass.
+    let (src, tgt, cfg) = snippet_world(true);
+    let g = guest(GuestKind::Qemu, 101, cfg);
+    let (mut a, _) = endpoint("a", &src, true);
+    let mut migrate_only = Paths::new();
+    migrate_only.insert("/access/permissions".into(), healthy_permissions());
+    a.migrate = Ok(mock(&migrate_only));
+    let (b, _) = endpoint("b", &tgt, true);
+    let r = run(&a, &b, &g, &[]).await;
+    assert_eq!(named(&r.checks, "cicustom").status, Status::Pass, "{r:?}");
+    // The other way round (the inventory token cannot, the migration token can):
+    // the fallback reads it.
+    let (mut src, tgt, cfg) = snippet_world(true);
+    let with_cfg = src.remove("/nodes/node1/qemu/101/config").unwrap();
+    let (mut a, _) = endpoint("a", &src, true);
+    let mut full = src.clone();
+    full.insert("/nodes/node1/qemu/101/config".into(), with_cfg);
+    a.migrate = Ok(mock(&full));
+    let (b, _) = endpoint("b", &tgt, true);
+    let mut g = guest(GuestKind::Qemu, 101, cfg);
+    g.config_omitted = vec!["cicustom".into()];
+    let r = run(&a, &b, &g, &[]).await;
+    assert_eq!(named(&r.checks, "cicustom").status, Status::Pass, "{r:?}");
 }
 
 #[test]
@@ -2129,9 +2192,13 @@ fn the_allowed_tags_rules_decide_as_pve_does() {
     assert_eq!(st(list("a"), &["a", "b"]), Status::Fail);
     let as_array = json!({"user-tag-access": {"user-allow": "list", "user-allow-list": ["a"]}});
     assert_eq!(st(as_array, &["a"]), Status::Pass);
-    // existing: depends on other guests, so a warning; none fails.
+    // existing: without `allowed-tags` it depends on other guests, so a
+    // warning; with it, PVE's own set decides; none fails.
     let ex = json!({"user-tag-access": {"user-allow": "existing"}});
     assert_eq!(st(ex, &["a"]), Status::Warn);
+    let ex = |a: Value| json!({"user-tag-access": {"user-allow": "existing"}, "allowed-tags": a});
+    assert_eq!(st(ex(json!(["a", "b"])), &["a"]), Status::Pass);
+    assert_eq!(st(ex(json!(["b"])), &["a"]), Status::Fail);
     assert_eq!(
         st(json!({"user-tag-access": {"user-allow": "none"}}), &["a"]),
         Status::Fail

@@ -321,6 +321,19 @@ pub async fn storage_listing(api: &dyn PveApi, node: &str, storage: &str) -> Rea
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
+/// `GET /nodes/{n}/storage/{s}/content?content=snippets`: the snippet files a
+/// storage holds, volids as `storage:snippets/name` (`Plugin.pm` list_volumes).
+/// Needs Datastore.Audit or Datastore.AllocateSpace on the storage.
+pub async fn snippet_listing(api: &dyn PveApi, node: &str, storage: &str) -> Read<Vec<Content>> {
+    let path = api_path(&["nodes", node, "storage", storage, "content"]).map_err(text)?;
+    let params = [("content", "snippets".to_string())];
+    let v = api
+        .request(Method::Get, &path, &params)
+        .await
+        .map_err(text)?;
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
 /// Everything read from one side of the move.
 pub struct Side {
     pub node: Read<NodeStatusInfo>,

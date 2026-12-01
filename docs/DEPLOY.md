@@ -953,7 +953,15 @@ Limits to know:
   free space agrees (to 16 MiB), whatever their totals say. That is how
   `local` (a directory on a dataset of `rpool`) and `local-zfs` on a default
   ZFS install are one pool. Two different disks with the same free space are
-  counted as one pool too, which errs towards refusing.
+  counted as one pool too, which errs towards refusing. The unsafe case runs
+  the other way: a ZFS `quota`, `refquota` or `reservation` on one dataset
+  makes its free figure differ from its siblings on the same zpool (for
+  example `local` on `rpool/ROOT/pve-1` next to `local-zfs` on a quota'd
+  `rpool/data`), so the pool is counted twice and the preflight can pass a move
+  that runs out of space part way (the copy then fails on the target and the
+  source keeps the guest). PVE's installer sets no such quotas. Mapping a
+  directory to its dataset and zpool needs the host agent, and a pool lookup
+  through the agent is the follow-up.
 - It stores nothing: there is no audit table of past checks. The move engine
   (CON-12) will record what it does, and **must take the guest's lease**
   (CON-16 does not exist yet, so the preflight cannot check for one; when it
@@ -961,12 +969,20 @@ Limits to know:
 - **Tags.** For a tagged guest whose target token lacks `Sys.Modify` on `/`,
   the target's `GET /cluster/options` (`Sys.Audit` on `/`) is read: a tag in
   `registered-tags` fails; `user-allow` absent or `free` passes; `list` passes
-  only if every tag is in `user-allow-list`; `existing` warns (it depends on
-  the tags of other guests) unless every tag is in the list; `none` fails; an
-  unreadable answer warns. `cicustom` snippets are not carried by the move:
-  their storage must exist on the target with `snippets` content, and the
-  token needs `Datastore.AllocateSpace` or `Datastore.Allocate` on it
-  (`cicustom` check).
+  only if every tag is in `user-allow-list`; `existing` is decided by the
+  `allowed-tags` list in the same answer (PVE's own set for that token: the
+  allow list plus the tags of the guests it can see) and warns only when the
+  answer has none; `none` fails; an unreadable answer warns. `cicustom`
+  snippets are not carried by the move, and the guest's next start on the
+  target reads each file. The check therefore needs, for each snippet: its
+  storage on the target with `snippets` content, `Datastore.AllocateSpace` or
+  `Datastore.Allocate` for the migration token on it, and the file itself in
+  that storage's snippet listing (`GET /nodes/{node}/storage/{id}/content`,
+  `content=snippets`, read with the inventory token and then the migration
+  token). A file that is missing fails and says to copy it; a listing that
+  cannot be read warns. The guest's `cicustom` value is read with the
+  inventory token (`VM.Audit` on `/`), because the documented migration role
+  has no `VM.Audit` on the guest; the migration token is only the fallback.
 
 ### The migration token
 

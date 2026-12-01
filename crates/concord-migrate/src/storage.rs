@@ -39,6 +39,11 @@ const SAME_FS_SLACK: u64 = 16 << 20;
 /// report different totals but one free figure). When the config could not be
 /// read, every storage is judged that way. Two different disks with the same
 /// free space are therefore treated as one pool: that errs towards refusing.
+/// The unsafe direction: a ZFS quota, refquota or reservation on one dataset
+/// makes its free figure differ from its siblings on the same zpool, so the pool
+/// is counted twice and a move can pass that then runs out of space. Mapping a
+/// directory to its dataset needs the host agent; a pool lookup through it is
+/// the follow-up.
 fn pools(tgt: &[StorageInfo], conf: &Read<Vec<StorageConf>>) -> BTreeMap<String, usize> {
     let conf: &[StorageConf] = conf.as_deref().unwrap_or(&[]);
     let mut keys: Vec<(String, Option<String>)> = Vec::new();

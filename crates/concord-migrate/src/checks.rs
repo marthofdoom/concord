@@ -730,7 +730,7 @@ pub struct Need {
 /// GuestHelpers.pm:314-347, with `get_allowed_tags` 271-308): for a token
 /// without Sys.Modify on `/`, a tag passes unless it is in `registered-tags`
 /// or `user-tag-access` does not allow it. `opts` is the target's
-/// `GET /cluster/options`.
+/// `GET /cluster/options`, read with the token that will set the tags.
 pub fn tags(tags: &[String], opts: &Read<Value>) -> Check {
     let fix = "remove the tag from the guest, or give the target's migration token Sys.Modify on /, or change the target's datacenter tag options";
     let opts = match opts {
@@ -798,6 +798,22 @@ pub fn tags(tags: &[String], opts: &Read<Value>) -> Check {
             format!("the target allows only the tags of its allow list, and these are not in it: {}", names(&missing)),
         )
         .with_fix(fix),
+        // `allowed-tags` is `get_allowed_tags` for the token that made the
+        // call (Cluster.pm:821-822), PVE's own set: the list plus the tags of
+        // the guests that token can see, minus the registered ones.
+        Some("existing") if opts.get("allowed-tags").is_some() => {
+            let allowed = list(opts.get("allowed-tags"));
+            let not_allowed: Vec<&String> = tags.iter().filter(|t| !allowed.contains(t)).collect();
+            if not_allowed.is_empty() {
+                Check::pass("tags", "every tag is one the target's token may set (`allowed-tags`)")
+            } else {
+                Check::fail(
+                    "tags",
+                    format!("the target allows only tags that its guests already use or its list names, and these are neither: {}", names(&not_allowed)),
+                )
+                .with_fix(fix)
+            }
+        }
         Some("existing") => Check::warn(
             "tags",
             format!("the target allows only tags that its guests already use or its list names; whether {} is one of them cannot be told from here", names(&missing)),
