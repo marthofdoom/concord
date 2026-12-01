@@ -218,6 +218,7 @@ test("Commit stays off while a refresh that started before the change lands, and
   commit().click();
   await settle(); // the POST ends and the job ends: the state changed after that fetch began
   assert.equal(k, 1, "the follow-up round waits for the one in flight");
+  assert.ok(commit().disabled && button(t.main(), "Roll back…").disabled, "Commit and Roll back are off as soon as the job ends, before any fetch lands");
   gates[0]();
   await settle();
   assert.equal(k, 2, "the follow-up round is now in flight");
@@ -234,9 +235,12 @@ test("job poll answered 4xx or with an unknown state does not loop: a bounded nu
     ["unknown state", { status: 200, body: { id: "j9", kind: "check", state: "cancelled", progress: [] } }],
   ];
   for (const [name, answer] of cases) {
+    let jobCalls = 0;
     const t = await boot({
       hash: "#/updates/h1/120",
-      routes: { "GET /api/v1/oci/h1/120": { status: 200, body: { ...fx("detail").body, job: "j9" } }, "GET /api/v1/jobs/j9": answer },
+      // Past 50 calls the job route never answers: a restored microtask-only re-track loop then stalls
+      // and fails the polls() assertion instead of hanging the runner (it starves any test timeout).
+      routes: { "GET /api/v1/oci/h1/120": { status: 200, body: { ...fx("detail").body, job: "j9" } }, "GET /api/v1/jobs/j9": async () => (++jobCalls > 50 ? new Promise(() => {}) : answer) },
     });
     const polls = () => t.calls.filter((c) => c.path === "/api/v1/jobs/j9").length;
     assert.match(text(t.main()), /state unknown/, name);
