@@ -119,6 +119,10 @@ impl Oci {
             if let Some(j) = active.get(&key) {
                 return Err(StartError::Busy(j.clone()));
             }
+            // Under the running map's lock, as the enrolment's hold is set.
+            if lock(&self.enrol.changing).contains(host) {
+                return Err(StartError::Busy(super::ENROLLING.into()));
+            }
             let job = Job {
                 id: id.clone(),
                 kind: kind.as_str().into(),
@@ -236,12 +240,12 @@ impl Oci {
                 Err(e) => End::failed(e),
             };
         }
-        let u: &Updater = match self.host(host).map(|h| &h.updates) {
+        let u: Arc<Updater> = match self.updates(host) {
             Some(Ok(u)) => u,
             Some(Err(why)) => return End::failed(format!("updates are off on {host}: {why}")),
             None => return End::failed(format!("no host {host}")),
         };
-        let mut o = match self.options(host, u, node, vmid) {
+        let mut o = match self.options(host, &u, node, vmid) {
             Ok(o) => o,
             Err(e) => return End::failed(e),
         };

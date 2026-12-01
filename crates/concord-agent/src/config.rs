@@ -1,6 +1,6 @@
 //! The agent's config file, written by `concord-agent init`.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,11 @@ pub const DEFAULT_PATH: &str = "/etc/concord-agent/agent.toml";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
+    /// The only addresses a connection is accepted from; empty accepts any.
+    /// The agent runs as root and its token is the only other lock, so an
+    /// enrolled host lets in the Concord server and itself, not its LAN.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<IpAddr>,
     /// PEM certificate and key; callers pin the certificate's SHA-256.
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -53,6 +58,7 @@ impl Config {
     pub fn defaults(dir: &Path) -> Self {
         Config {
             listen: SocketAddr::from(([0, 0, 0, 0], concord_core::agent::DEFAULT_PORT)),
+            allow: Vec::new(),
             cert: dir.join("tls.pem"),
             key: dir.join("tls.key"),
             token_hash: dir.join("token.sha256"),
@@ -117,6 +123,11 @@ mod tests {
         std::fs::write(&p, &ok).unwrap();
         assert_eq!(Config::load(&p).unwrap().required_modules, ["bcachefs"]);
         std::fs::write(&p, ok.replace("bcachefs", "../x")).unwrap();
+        assert!(Config::load(&p).is_err());
+        let allow = format!("allow = [\"192.0.2.20\", \"2001:db8::1\"]\n{text}");
+        std::fs::write(&p, &allow).unwrap();
+        assert_eq!(Config::load(&p).unwrap().allow.len(), 2);
+        std::fs::write(&p, allow.replace("192.0.2.20", "pve1")).unwrap();
         assert!(Config::load(&p).is_err());
     }
 }

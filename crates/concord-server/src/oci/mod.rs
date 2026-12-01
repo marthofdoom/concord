@@ -10,6 +10,7 @@
 //! acts on one by itself.
 
 mod api;
+mod enrol;
 mod jobs;
 
 use std::collections::{BTreeMap, HashMap};
@@ -32,6 +33,8 @@ use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 
 pub use api::routes;
+pub(crate) use enrol::ENROLLING;
+pub use enrol::{public_routes, within_harness, EnrolSetup, CODE_LIFE};
 
 /// Per PVE request of an update. Longer than the inventory's: a config PUT
 /// waits for PVE's own lock.
@@ -67,6 +70,31 @@ pub struct OciHost {
     pub updates: Result<Updater, String>,
 }
 
+/// Where a host's updates were set up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum UpdatesFrom {
+    /// `[hosts.updates]` in the configuration file, which wins.
+    Config,
+    /// `deploy.sh --enroll --server`, kept in the state store.
+    Enrolled,
+    None,
+}
+
+/// One configured host. Its updates change while the server runs, when the
+/// host is enrolled or its enrolment removed; a job keeps the updater it
+/// started with.
+struct HostSlot {
+    name: String,
+    state: Mutex<Slot>,
+}
+
+#[derive(Clone)]
+struct Slot {
+    updates: Result<Arc<Updater>, String>,
+    from: UpdatesFrom,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub journal_dir: PathBuf,
@@ -78,6 +106,9 @@ pub struct Settings {
     /// Passed to the engine; tests shorten them.
     pub poll_interval: Duration,
     pub settle: Duration,
+    /// What enrolling a host needs: the configured hosts, the test harness
+    /// when updates go through it, and the server's own fingerprint.
+    pub enrol: EnrolSetup,
 }
 
 impl Settings {
@@ -89,6 +120,7 @@ impl Settings {
             max_jobs: 2,
             poll_interval: Duration::from_secs(1),
             settle: Duration::from_secs(3),
+            enrol: EnrolSetup::default(),
         }
     }
 }
@@ -97,12 +129,13 @@ pub struct Oci {
     store: Arc<Store>,
     inventory: InventoryHandle,
     resolver: Arc<dyn ImageResolver>,
-    hosts: Vec<OciHost>,
+    hosts: Vec<HostSlot>,
     settings: Settings,
     /// The guest's running job (or a synchronous write such as adopt).
     active: Mutex<HashMap<(String, u32), String>>,
     slots: Arc<Semaphore>,
     facts: Mutex<Facts>,
+    enrol: enrol::Codes,
 }
 
 /// Mounts read with the update token, by guest, with when.
@@ -168,6 +201,8 @@ pub(crate) struct HostView {
     host: String,
     updates_enabled: bool,
     reason: Option<String>,
+    /// Where the host's updates were set up.
+    source: UpdatesFrom,
 }
 
 #[derive(Serialize)]
@@ -261,6 +296,30 @@ impl Oci {
                     "an interrupted update was found; the guest needs recover, which is never started by itself"),
             }
         }
+        let hosts = hosts
+            .into_iter()
+            .map(|h| {
+                let in_file = settings
+                    .enrol
+                    .hosts
+                    .iter()
+                    .find(|c| c.name == h.name)
+                    .map(|c| c.updates.is_some());
+                // Given at start: from the file, or the harness for a host
+                // the file sets up.
+                let from = match (in_file, &h.updates) {
+                    (Some(true), _) | (_, Ok(_)) => UpdatesFrom::Config,
+                    _ => UpdatesFrom::None,
+                };
+                HostSlot {
+                    name: h.name,
+                    state: Mutex::new(Slot {
+                        updates: h.updates.map(Arc::new),
+                        from,
+                    }),
+                }
+            })
+            .collect();
         Ok(Arc::new(Oci {
             store,
             inventory,
@@ -270,6 +329,7 @@ impl Oci {
             settings,
             active: Mutex::default(),
             facts: Mutex::default(),
+            enrol: enrol::Codes::default(),
         }))
     }
 
@@ -277,8 +337,18 @@ impl Oci {
         &self.store
     }
 
-    fn host(&self, name: &str) -> Option<&OciHost> {
+    fn slot(&self, name: &str) -> Option<&HostSlot> {
         self.hosts.iter().find(|h| h.name == name)
+    }
+
+    fn knows(&self, name: &str) -> bool {
+        self.slot(name).is_some()
+    }
+
+    /// The host's updater as it is now, or why there is none; `None` for a
+    /// host that is not configured.
+    fn updates(&self, name: &str) -> Option<Result<Arc<Updater>, String>> {
+        self.slot(name).map(|h| lock(&h.state).updates.clone())
     }
 
     /// Takes the guest for a write that runs in the request. `Err` names the
@@ -288,6 +358,9 @@ impl Oci {
         let mut active = lock(&self.active);
         if let Some(j) = active.get(&key) {
             return Err(j.clone());
+        }
+        if lock(&self.enrol.changing).contains(host) {
+            return Err(enrol::ENROLLING.into());
         }
         active.insert(key.clone(), id.to_string());
         Ok(Claim { oci: self, key })
@@ -357,10 +430,14 @@ impl Oci {
     fn host_views(&self) -> Vec<HostView> {
         self.hosts
             .iter()
-            .map(|h| HostView {
-                host: h.name.clone(),
-                updates_enabled: h.updates.is_ok(),
-                reason: h.updates.as_ref().err().cloned(),
+            .map(|h| {
+                let s = lock(&h.state);
+                HostView {
+                    host: h.name.clone(),
+                    updates_enabled: s.updates.is_ok(),
+                    reason: s.updates.as_ref().err().cloned(),
+                    source: s.from,
+                }
             })
             .collect()
     }
@@ -440,7 +517,7 @@ impl Oci {
                 return m.clone();
             }
         }
-        let (Some(node), Some(Ok(u))) = (node, self.host(host).map(|h| &h.updates)) else {
+        let (Some(node), Some(Ok(u))) = (node, self.updates(host)) else {
             return Vec::new();
         };
         let found = tokio::time::timeout(FACTS_TIMEOUT, read_config(u.api.as_ref(), node, vmid))
@@ -618,7 +695,7 @@ impl Oci {
     }
 
     fn platform(&self, host: &str) -> Platform {
-        match self.host(host).map(|h| &h.updates) {
+        match self.updates(host) {
             Some(Ok(u)) => u.platform.clone(),
             _ => Platform::linux_amd64(),
         }

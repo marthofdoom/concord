@@ -285,6 +285,27 @@ fn rule(kind: RuleKind, hosts: &[&str], source: Source, reason: &str) -> Rule {
     }
 }
 
+fn enrolment(host: &str) -> Enrolment {
+    Enrolment {
+        host: host.into(),
+        node: "node1".into(),
+        token_id: "user2@pve!token-2".into(),
+        update_secret: Zeroizing::new("secret-update-1".into()),
+        pool: "pool1".into(),
+        scratch_vmid_first: 9180,
+        scratch_vmid_last: 9183,
+        template_storage: "store1".into(),
+        backup_storage: "store2".into(),
+        platform: "linux/amd64".into(),
+        agent_url: "https://192.0.2.11:8017".into(),
+        agent_fingerprint: "AA".into(),
+        agent_token: Zeroizing::new("secret-agent-1".into()),
+        key_sha256: "00".repeat(32),
+        enrolled_at: 7,
+        enrolled_by: "user1".into(),
+    }
+}
+
 #[test]
 fn user_rules_are_replaced_whole_and_automatic_ones_are_left_alone() {
     let s = Store::in_memory().unwrap();
@@ -752,4 +773,37 @@ fn rules_and_version_are_read_together() {
         std::thread::yield_now();
     }
     writer.join().unwrap();
+}
+
+#[test]
+fn enrolments_survive_a_reopen_are_replaced_and_removed_and_never_print_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("concord.db");
+    let s = Store::open(&path).unwrap();
+    s.put_enrolment(&enrolment("h1")).unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.enrolment("h1").unwrap(), Some(enrolment("h1")));
+    let mut e = enrolment("h1");
+    e.pool = "pool2".into();
+    s.put_enrolment(&e).unwrap();
+    s.put_enrolment(&enrolment("h2")).unwrap();
+    let all = s.enrolments().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].pool, "pool2");
+    let shown = format!("{:?}", all[0]);
+    assert!(!shown.contains("secret-"), "{shown}");
+    assert!(s.remove_enrolment("h1").unwrap());
+    assert!(!s.remove_enrolment("h1").unwrap());
+    assert_eq!(s.enrolment("h1").unwrap(), None);
+    drop(s);
+    // secure_delete: the removed row's secrets are not left in the file.
+    let bytes = std::fs::read(&path).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("secret-update-1"), "h2 is still enrolled");
+    let s = Store::open(&path).unwrap();
+    assert!(s.remove_enrolment("h2").unwrap());
+    drop(s);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("secret-"));
 }

@@ -792,7 +792,23 @@ its read-only one. What Concord must remember lives in a SQLite state store in
 the state directory (CON-14, the part updates need): image records, bind
 classes (keyed by the bind's host path, so a bind is asked about once and a
 changed source is asked about again), the last registry check, every guest's
-history, and jobs with their progress. Schema changes are numbered migrations,
+history, and jobs with their progress. A host can instead be enrolled from the
+host itself (`deploy.sh --enroll --server`): an admin makes a one-time code for
+that host in Concord, and the host sends what `[hosts.updates]` and the secrets
+file would hold to the server, pinned by its certificate. A code, not an admin's
+password typed on the host: it can do one thing, for one host, once, for
+minutes. The server checks the update token (that it is the one `--enroll`
+makes, with exactly the update roles' privileges) and reaches the host agent
+from its own network before it keeps them, keeps them in the store, and
+switches the host's updates on while it runs, with new jobs on the host held
+off until the switch is made; a rotation hands the new tokens over before the
+old ones are retired, so the server never holds dead credentials, and the old ones stay while an update
+shows on the host (`deploy.sh --retire-old` retires them then). An update run from elsewhere shows only through
+PVE: a lock on the guest, the scratch container, and an `unusedN` volume on the guest from the move of the new
+root volume until commit (or, after a rollback, until discard-parked); its checks and template download before
+the scratch container do not show, and a token retired then stops it before the guest changes. The configuration file wins over an
+enrolment. The agent then listens on the host's address on its route to the
+server and accepts connections from the server and the host only. Schema changes are numbered migrations,
 each applied in one transaction with the version it reaches; a store newer
 than the binary is refused. The journals stay files in a journal directory
 beside it, because the crash safety above is built on them: each is fsynced

@@ -104,6 +104,33 @@ pub enum Command {
     /// How loaded a host or guest has been, and how far a host is committed.
     #[command(subcommand)]
     Pressure(PressureCommand),
+    /// Hosts enrolled for updates from the host itself, through the server:
+    /// `deploy.sh --enroll --server` with a one-time code made here.
+    #[command(subcommand)]
+    Enrol(EnrolCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnrolCommand {
+    /// Each configured host: whether its updates are on, set up how, and what
+    /// its enrolment says (never its secrets); and the unused codes.
+    Status,
+    /// A one-time code for enrolling one configured host (admin). It is
+    /// printed once, works once, for 15 minutes, and only for that host.
+    Code {
+        #[arg(long)]
+        host: String,
+    },
+    /// Forgets a host's enrolment and turns its updates off (admin). Refused
+    /// while an update of the host is in flight, unless --force. Run
+    /// `deploy.sh --unenroll --updates` on the host instead where you can:
+    /// it removes this record and the host's token and agent.
+    Remove {
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -795,6 +822,10 @@ pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
         }
         Command::Pressure(cmd) => {
             let text = pressure::run(cli, cmd).await?;
+            return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
+        }
+        Command::Enrol(cmd) => {
+            let text = server::enrol(cli, cmd).await?;
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
         }
         Command::Oci(cmd) => {
@@ -1787,7 +1818,8 @@ fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
         | Command::Oci(_)
         | Command::Agent(_)
         | Command::Pin(_)
-        | Command::Pressure(_) => return Err(CtlError::Decode("no response".into())),
+        | Command::Pressure(_)
+        | Command::Enrol(_) => return Err(CtlError::Decode("no response".into())),
         Command::Version => body
             .get("version")
             .and_then(Value::as_str)

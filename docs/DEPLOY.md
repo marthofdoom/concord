@@ -271,6 +271,11 @@ That is the whole setup. The run:
 5. prints what it did, the commands to adopt and update a guest, and the one
    command that undoes all of it.
 
+**With a Concord server** add `--server https://ADDRESS:8010` (the server's
+address as this host reaches it) to the same command, and the server runs this
+host's updates from then on. Nothing else is set up by hand: see [Through the
+Concord server](#through-the-concord-server).
+
 `--dry-run` shows every step and changes nothing. A run that fails part-way
 undoes what it made. Running it again is safe: on a host that is enrolled and
 matches, it says `already enrolled; nothing changed`. With a newer release it
@@ -282,6 +287,41 @@ secret back, and `--rotate` replaces the token (and the agent's) on request.
 The same holds for a host agent that is installed while no config written by
 `--enroll` holds its token: the agent keeps only a hash, so the run stops and
 names `--rotate`. It never replaces a secret without `--rotate`.
+
+**Rotating.** `--rotate` never breaks what works. The new update token is made
+beside the old one (under the other of the names `update` and `update2`) and
+the agent is given a second token beside its first; the client config (and
+the Concord server, with `--server`) gets the new ones, and only then are the
+old ones retired, and only if no update shows on the host: a `concordctl`
+started before the rotation, or a server that has this host in its own file,
+read the old ones when it started and would lose PVE and the agent mid-way,
+its rollback included. What counts is what `--unenroll` checks too:
+
+- on PVE, a guest of the pool that is locked (a backup or another task), in the
+  scratch range, Concord's scratch container, or that has an `unusedN` volume
+  (an update parks the old root volume there from its swap until it is
+  committed, and a rollback parks the new one there until `concordctl oci
+  discard-parked`);
+- on the host, bind snapshots held by the agent, an update journal in the
+  user's `~/.config/concord` (an update not yet committed or rolled back), or a
+  running `concordctl`.
+
+An update run from another machine or a Concord server is seen only through
+PVE: from its backup on, until it is committed, and longer when a rollback
+left a volume parked. Not seen are its checks before the backup and the
+download of its template between the backup and the scratch container; a token
+retired then stops it before it has changed the guest. An `unusedN` volume that
+is no update's holds the retirement up until it is freed.
+
+If any is there, both tokens are kept working, the run names what it found,
+and once the update is committed or rolled back, `sudo bash ./deploy.sh
+--retire-old` retires the old ones; it checks the same things again, for the
+user the enrolment was made for (another `--for-user` is refused), and retires
+nothing while any is there. If the agent no longer holds the token the
+rotation gave it, its tokens were changed in the meantime (`install.sh
+--rotate-token` replaces them all, the rotation's old one included):
+`--retire-old` then retires nothing on the agent, says so (and how many tokens
+it still accepts), retires the old update token and forgets the rest. A further `--rotate` waits for `--retire-old`.
 
 A token made before the update role carried `Pool.Audit` (by `--update-token`
 of 0.2.x, or by hand) cannot read its pool's members, and `concordctl oci
@@ -336,9 +376,97 @@ token).
 
 ### Through the Concord server
 
-The setup below is by hand, and is a stopgap: one-step enrolment
-(`deploy.sh --enroll`) does not write the server's side yet. Making it do so
-is the next step, so that nobody copies tokens or reinstalls the agent by hand.
+**Enrol the host from the host.** The host must be one the server watches (a
+`[[hosts]]` entry: its own host from [Deploy](#deploy), others from [Add
+another host](#add-another-host)), and the server's inventory must have read
+it once: a new host still needs `--add-host` first, then this. Then:
+
+1. In Concord, as an admin, make a one-time code for the host: on the host's
+   page in the console (**Make an enrolment code**), or
+   `concordctl ... enrol code --host pve1`. It shows the code, the server's
+   certificate fingerprint, and the command to run.
+2. On the host, as root, in the release directory whose files passed
+   `sha256sum -c SHA256SUMS`:
+
+       sudo bash ./deploy.sh --enroll --server https://192.0.2.20:8010 \
+           --server-fingerprint AA:BB:...
+
+   and give the code when asked (or on stdin: `... <<<CODE`). The code is
+   never an argument, where other users of the host could read it.
+
+That is all. The run does everything `--enroll` does, and also:
+
+- pins the server by the fingerprint given (or, without
+  `--server-fingerprint`, shows the one the server presents and asks on the
+  terminal), before anything changes;
+- installs the host agent, or moves an installed one, onto the address of
+  this host's route to the server (`ip route get`), shown before anything
+  changes; `--agent-address ADDR` names another of this host's addresses. The
+  agent accepts connections from the server's address and the host's own only
+  (`allow` in `agent.toml`); every other connection is closed before TLS;
+- sends the server the code, the node, this host's API fingerprint, the update
+  token with its secret, the pool, scratch range, storages and platform, the
+  agent's URL, fingerprint and token, and a new key the host keeps (root-only,
+  in `/var/lib/concord-enroll/server.key`) to remove that record later.
+
+The code works once, for 15 minutes, and only for the host it was made for.
+The server checks that the host's API certificate is the one it pins for that
+host and the node is the one the inventory reports (a host the inventory has
+not read yet is refused, 503 `node_unknown`: try again once it has), then,
+from its own network, that the token is the update token `--enroll` makes
+(user `concord-update` in realm `pve`, token `update`, or `update2` after a
+rotation), that PVE accepts
+it, that it holds exactly the update roles' privileges, and that the agent
+answers with its token. The privileges are read with the token itself, from
+`GET /access/permissions` and its pool's members (`GET /pools?poolid=P`), and
+compared path by path: the pool role on the pool, the storage role on each
+storage the host names, the template role on the template storage and the
+node role on the node are all required; the pool role is also allowed on the
+guests PVE lists as the pool's members and on any storage (PVE reports a pool
+grant on each guest and storage the pool names, and on a storage it grants
+nothing, so a pool that holds a storage, or still names one PVE no longer has,
+is fine); nothing else is allowed anywhere, so a token with too little, or
+with any grant made by hand, through a group or through another pool, is
+refused. A pool that names a guest PVE does not have is refused too, as it
+looks the same as a hand grant on that guest; the refusal names both causes
+and the command that drops the guest from the pool (`pveum pool modify P
+--delete 1 --vms N`). It keeps nothing unless all of that holds; a
+refusal leaves the code usable for a corrected run, and the host's run undoes
+what it made. While a host's enrolment changes, no job starts on it (409
+`busy`), and a change is refused while one runs or an update awaits commit. It keeps the secrets in
+its state store (`concord.db`, 0600), never in an answer or a log, and turns
+the host's updates on at once: the Updates page and `GET /api/v1/oci` show the
+host enabled, `source: "enrolled"`. A rerun of `--enroll` without `--server`
+(to add a guest, or upgrade) keeps the server's record; `--rotate` needs
+`--server` and a new code, so the server gets the new tokens. A rotation never
+breaks what works (see **Rotating** above): the new tokens are sent, and the
+old ones are retired only after the server has taken them, and only if no
+update runs on the host; otherwise `--retire-old` does it later. If the server
+refuses, the new ones are removed and the old ones go on working, for the
+server and for an update it is running. If its answer is lost, the run asks the server, by the key it sent,
+to remove what it may have kept, and says so plainly when it cannot. A host is
+enrolled with one server; moving it takes `--unenroll --updates` first.
+
+**Behind NAT.** The agent accepts only the server's address (as the host
+resolves it) and its own. When the server's connections reach the host from
+another address (a NAT between them), name the agent's address with
+`--agent-address`, and add the address the server's connections arrive from
+by hand: edit `allow = [...]` in `/etc/concord-agent/agent.toml` and run
+`systemctl restart concord-agent`. A later `--enroll --server` writes the list
+again, so repeat the edit after it.
+
+**Undo**, on the host: `sudo bash ./deploy.sh --unenroll --updates`. It removes
+the server's record first, with the key it kept, and stops if it cannot (the
+server is unreachable, or it has an update of the host in flight), unless
+`--force`. An admin can also remove a record in Concord (`concordctl enrol
+remove --host pve1`), which turns the host's updates off and leaves the token
+and agent on the host. `concordctl enrol status` lists every host, where its
+updates come from, its enrolment (never its secrets) and the unused codes.
+
+**By hand**, instead, the server's configuration file can name the host's
+updates itself, as below. A host with `[hosts.updates]` in the file is never
+enrolled: the file wins, codes for it are refused, and an enrolment kept from
+before is reported in the log and not used.
 
 **One Concord instance per host's updates.** Until one Concord instance is
 active and the others dormant (leases, state sync and roles: CON-16 to CON-18,
@@ -385,13 +513,14 @@ and in the secrets file (mode 0600):
 `CONCORD_UPDATE_TOKEN_<NAME>` and `CONCORD_AGENT_TOKEN_<NAME>` override the
 last two, as `CONCORD_TOKEN_<NAME>` does the first. These are the values of the
 target config `deploy.sh --enroll` writes for `concordctl`
-(`~/.config/concord/NODE.toml` and its two secret files): copy them over. That
-config reaches the API and the agent on the host's loopback; the server, in its
-own container, needs the host's address for both, and an agent listening on
-the address of the bridge the container reaches the host through
-(`concord-agent-install.sh --listen BRIDGE_ADDR:8017`, the host's address on
-that bridge). Do not let it listen on every interface: the agent runs as root
-and reads and writes host paths, and only the container needs to reach it. A host without `[hosts.updates]`, or whose
+(`~/.config/concord/NODE.toml` and its two secret files). That config reaches
+the API and the agent on the host's loopback; the server, in its own
+container, needs the host's address for both, and an agent listening on the
+address of the bridge the container reaches the host through
+(`concord-agent-install.sh --listen BRIDGE_ADDR:8017 --allow
+SERVER_ADDR,BRIDGE_ADDR`). Do not let it listen on every interface: the agent
+runs as root and reads and writes host paths, and only the server needs to
+reach it. A host without `[hosts.updates]` or an enrolment, or whose
 secrets are missing, shows `updates_enabled: false` and the reason, and the
 rest of Concord runs as before. `oci_check_interval_secs` (top level, default
 21600, 300 to 604800) is how often every adopted guest's reference is resolved
@@ -462,6 +591,14 @@ The API (every write needs an admin; each is in the audit log):
   (`busy_elsewhere`).
 - `GET /api/v1/jobs/ID`, `GET /api/v1/jobs?active=1`.
 - `POST /api/v1/oci/import` with a `concordctl` record file as its body.
+- `GET /api/v1/enrol`: each host's updates and enrolment, and (for admins)
+  the unused codes. `POST /api/v1/enrol/codes` `{"host"}`: a one-time code
+  (201 `{"code", "expires_at", "server_fingerprint", "command"}`).
+  `DELETE /api/v1/enrol/hosts/HOST[?force=1]`. Not behind the login, each
+  authorised by what it carries: `POST /api/v1/enrol/claim` (the code) and
+  `POST /api/v1/enrol/release` (the host's key; `host` may be left out, and
+  the key finds the record), which `deploy.sh` sends. A wrong code or key is
+  logged; it never pauses either endpoint for anyone else.
 
 With `concordctl`, name the host as the server's configuration does instead of
 giving `--target`:
@@ -791,19 +928,24 @@ and run `deploy/agent/install.sh --binary PATH` the same way.
 
 It installs `/usr/local/sbin/concord-agent` and `concord-agent.service`, writes
 `/etc/concord-agent/agent.toml` (0600; listen `0.0.0.0:8017` and store
-`/var/lib/concord-agent` by default; the store needs room for a full copy of the
+`/var/lib/concord-agent` by default; `--allow ADDR[,ADDR]` lists the only
+addresses it accepts connections from; the store needs room for a full copy of the
 configuration binds plus 1 GiB), makes the certificate and token, and starts the
 service. It prints the certificate fingerprint every run, and the token **once**:
 store it in a 0600 file for `concordctl --agent-token-file`; it is kept on the
 host only as a hash. A rerun changes only what changed; `--rotate-token` makes a
-new token. `--remove` uninstalls it (below).
+new token and replaces every old one, and is also the repair for a token hash
+file the agent cannot read (it then refuses every token): it is the one
+operation that does not read that file. `--remove` uninstalls it (below).
 
 To upgrade the agent, rerun the new release's installer the same way (or
 `deploy.sh --enroll` from the new release). It replaces the binary and restarts the service, and
 keeps the rest: the token (not shown again; the token file you stored stays
 valid), the certificate and so the fingerprint callers pin, `agent.toml`
-(`--listen` and `--store` are ignored once it exists), and the store with its
-bind snapshots. Upgrade the agent together with `concordctl`: a newer
+(`--store` is ignored once it exists), and the store with its bind snapshots.
+Given to an installed agent, `--listen` and `--allow` (`none`: any address)
+change its address and allow list in place, and restart it. Upgrade the agent
+together with `concordctl`: a newer
 `concordctl` may need the newer agent.
 
 ### Using the agent

@@ -11,11 +11,11 @@ use clap::Parser;
 use concord_config::{Config, Secrets};
 use concord_inventory::{InventoryConfig, Poller};
 use concord_server::cli::{self, Cli};
-use concord_server::oci::{self, Oci, OciHost, Settings};
+use concord_server::oci::{self, EnrolSetup, Oci, OciHost, Settings};
 use concord_server::placement;
 use concord_server::pressure;
 use concord_server::serve::{self, Limits};
-use concord_server::{guard_host, router_with, tls, AppState, Auth, AuthConfig};
+use concord_server::{guard_host, router_full, tls, AppState, Auth, AuthConfig};
 
 /// Per PVE request. A dark host must fail well inside the host deadline, so
 /// one powered-off machine delays the others' fresh data by seconds only.
@@ -48,8 +48,11 @@ async fn main() -> anyhow::Result<()> {
     let secrets = Secrets::load(&config).context("loading token secrets")?;
     let hosts = config.build_clients(&secrets, PVE_TIMEOUT)?;
     let mut oci_hosts = oci::hosts(&config, &secrets);
+    let mut harness = None;
     if let Some(path) = &cli.update_harness {
-        confine(&config, &secrets, &mut oci_hosts, path).await?;
+        let h = concord_harness::HarnessConfig::load(path)?;
+        confine(&config, &secrets, &mut oci_hosts, &h).await?;
+        harness = Some(std::sync::Arc::new(h));
     }
     for (host, why) in oci::updates_off(&config, &oci_hosts) {
         tracing::warn!(%host, reason = %why, "OCI updates are off on this host");
@@ -87,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let fetch = concord_oci::ReqwestFetch::new().context("registry client")?;
     let resolver = std::sync::Arc::new(concord_oci::RegistryClient::new(Box::new(fetch)));
-    let settings = Settings::new(
+    let mut settings = Settings::new(
         config.state_dir.join("oci-journal"),
         Duration::from_secs(config.oci_check_interval_secs),
     );
@@ -123,15 +126,22 @@ async fn main() -> anyhow::Result<()> {
             (None, pressure::unavailable_routes(e.to_string()))
         }
     };
+    settings.enrol = EnrolSetup {
+        hosts: config.hosts.clone(),
+        harness,
+        server_fingerprint: tls.as_ref().map(|t| t.fingerprint),
+    };
     let oci = Oci::new(store, inventory.clone(), resolver, oci_hosts, settings)?;
+    oci.load_enrolments().await?;
     let _checks = oci.spawn_checks();
     let app = guard_host(
-        router_with(
+        router_full(
             AppState { inventory },
             auth,
-            oci::routes(oci)
+            oci::routes(oci.clone())
                 .merge(placement::routes(pins))
                 .merge(pressure_routes),
+            oci::public_routes(oci),
         ),
         addr,
     );
@@ -164,9 +174,8 @@ async fn confine(
     config: &Config,
     secrets: &Secrets,
     hosts: &mut [OciHost],
-    path: &std::path::Path,
+    h: &concord_harness::HarnessConfig,
 ) -> anyhow::Result<()> {
-    let h = concord_harness::HarnessConfig::load(path)?;
     for (cfg, host) in config.hosts.iter().zip(hosts.iter_mut()) {
         let Some(u) = &cfg.updates else { continue };
         if cfg.name != h.endpoint {
@@ -176,18 +185,17 @@ async fn confine(
                 h.endpoint
             );
         }
-        if u.pool != h.pool
-            || u.scratch_vmid_first < h.vmid_first
-            || u.scratch_vmid_last > h.vmid_last
-            || !h.storages.contains(&u.template_storage)
-            || !h.storages.contains(&u.backup_storage)
-        {
-            anyhow::bail!(
-                "--update-harness: the updates of host {} reach past the harness's pool, VMIDs or storages",
-                cfg.name
-            );
+        if let Err(why) = oci::within_harness(
+            h,
+            &u.pool,
+            u.scratch_vmid_first,
+            u.scratch_vmid_last,
+            &u.template_storage,
+            &u.backup_storage,
+        ) {
+            anyhow::bail!("--update-harness: host {}: {why}", cfg.name);
         }
-        let api = concord_harness::connect(&h).await?;
+        let api = concord_harness::connect(h).await?;
         let agent = oci::agent(cfg, secrets).map_err(|e| anyhow::anyhow!("{e}"))?;
         host.updates = Ok(oci::Updater {
             api: std::sync::Arc::new(api),

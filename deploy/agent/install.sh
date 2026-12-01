@@ -3,12 +3,17 @@
 # installs it for you, and it never goes inside a guest.
 #
 #   install.sh [--dry-run] [--binary PATH] [--sums FILE] [--listen ADDR:PORT]
-#              [--store DIR] [--rotate-token]
+#              [--allow ADDR[,ADDR...]|none] [--store DIR] [--rotate-token|--add-token]
 #   install.sh --remove [--dry-run] [--force]
 #
+# --listen and --allow also change an installed agent: --allow names the only
+# addresses it accepts connections from (none: any).
 # Idempotent: a rerun replaces only what changed and restarts only then. The
 # first run (or --rotate-token) prints the bearer token once; it is stored only
-# as a hash. Every run prints the certificate fingerprint callers pin.
+# as a hash. --add-token prints a new token and keeps the old ones working, for
+# a caller to be handed the new one before the old is retired (concord-agent
+# init --keep-token). The agent reads its token hashes again when they change,
+# so neither restarts it. Every run prints the certificate fingerprint callers pin.
 # --remove refuses while the store holds bind snapshots (they are restore
 # points of updates in progress) unless --force. It removes only what this
 # script made: the store is marked at install and must still carry the mark.
@@ -26,25 +31,40 @@ CONF=$ETC/agent.toml
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 MARK=.concord-agent-store
-dry=0 remove=0 force=0 rotate=0 store_given=0
-binary="" sums="" listen="0.0.0.0:8017" store=/var/lib/concord-agent
+dry=0 remove=0 force=0 rotate=0 add=0 store_given=0 listen_given=0 allow_given=0
+binary="" sums="" listen="0.0.0.0:8017" store=/var/lib/concord-agent allow=""
 while (($#)); do
 	case $1 in
 	--dry-run) dry=1 ;;
 	--remove) remove=1 ;;
 	--force) force=1 ;;
 	--rotate-token) rotate=1 ;;
+	--add-token) add=1 ;;
 	--binary) binary=${2:?}; shift ;;
 	--sums) sums=${2:?}; shift ;;
-	--listen) listen=${2:?}; shift ;;
+	--listen) listen=${2:?}; listen_given=1; shift ;;
+	--allow) allow=${2:?}; allow_given=1; shift ;;
 	--store) store=${2:?}; store_given=1; shift ;;
-	-h | --help) sed -n '2,19p' "$0"; exit 0 ;;
+	-h | --help) sed -n '2,24p' "$0"; exit 0 ;;
 	*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 	shift
 done
 
 die() { echo "install.sh: $*" >&2; exit 1; }
+((rotate + add < 2)) || die "--rotate-token and --add-token do not go together"
+# Both go into agent.toml as they are, so only plain addresses pass.
+V4='[0-9]{1,3}(\.[0-9]{1,3}){3}'
+V6='[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*'
+[[ $listen =~ ^($V4|\[$V6\]):[0-9]{1,5}$ ]] || die "--listen takes IPV4:PORT or [IPV6]:PORT"
+allow_line=
+if ((allow_given)) && [[ $allow != none ]]; then
+	[[ $allow != ,* && $allow != *, && $allow != *,,* ]] || die "--allow takes addresses, comma-separated, or none"
+	IFS=, read -ra a <<<"$allow"
+	((${#a[@]})) || die "--allow takes addresses, comma-separated, or none"
+	for x in "${a[@]}"; do [[ $x =~ ^($V4|$V6)$ ]] || die "--allow: $x is not an IP address"; done
+	allow_line="allow = [$(printf '"%s", ' "${a[@]}" | sed 's/, $//')]"
+fi
 # The unit lives here, not in a file beside the script, so the one installer
 # a release ships is complete on its own.
 unit_text() {
@@ -195,12 +215,13 @@ if ! cmp -s <(unit_text) "$UNIT"; then
 fi
 if [[ ! -f $CONF ]]; then
 	if ((dry)); then
-		say "would: write $CONF (listen $listen, store $store)"
+		say "would: write $CONF (listen $listen${allow_line:+, $allow_line}, store $store)"
 	else
 		install -d -m 0700 "$ETC"
 		umask 077
 		cat >"$CONF" <<C
 listen = "$listen"
+${allow_line}
 cert = "/etc/concord-agent/tls.pem"
 key = "/etc/concord-agent/tls.key"
 token_hash = "/etc/concord-agent/token.sha256"
@@ -208,16 +229,37 @@ store = "$store"
 C
 	fi
 	changed=1
+elif ((listen_given || allow_given)); then
+	# The installed agent's address or allow list, changed in place: the
+	# listen line replaced, the allow line replaced, added or dropped.
+	cur_listen=$(sed -n 's/^listen = "\(.*\)"$/\1/p' "$CONF")
+	cur_allow=$(grep '^allow = ' "$CONF" || true)
+	want_listen=$cur_listen want_allow=$cur_allow
+	((listen_given)) && want_listen=$listen
+	((allow_given)) && want_allow=$allow_line
+	if [[ $want_listen != "$cur_listen" || $want_allow != "$cur_allow" ]]; then
+		if ((dry)); then
+			say "would: set listen $want_listen${want_allow:+, $want_allow} in $CONF"
+		else
+			{
+				printf 'listen = "%s"\n' "$want_listen"
+				[[ -z $want_allow ]] || printf '%s\n' "$want_allow"
+				grep -v -e '^listen = ' -e '^allow = ' "$CONF"
+			} >"$CONF.new" || die "could not write $CONF.new"
+			chmod 0600 "$CONF.new" && mv -f -- "$CONF.new" "$CONF" || die "could not replace $CONF"
+		fi
+		changed=1
+	fi
 fi
 if ((dry)); then
-	say "would: concord-agent init$( ((rotate)) && echo ' --rotate-token')"
+	say "would: concord-agent init$( ((rotate)) && echo ' --rotate-token')$( ((add)) && echo ' --add-token')"
 	say "would: systemctl enable concord-agent.service and (re)start it"
 	exit 0
 fi
 args=(--config "$CONF" init --name "$(hostname -f 2>/dev/null || hostname)")
 ((rotate)) && args+=(--rotate-token)
+((add)) && args+=(--add-token)
 out=$("$BIN" "${args[@]}")
-grep -q '^token ' <<<"$out" && changed=1
 systemctl enable --quiet concord-agent.service
 if ((changed)); then
 	systemctl restart concord-agent.service
