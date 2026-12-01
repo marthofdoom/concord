@@ -143,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
     let oci = Oci::new(store, inventory.clone(), resolver, oci_hosts, settings)?;
     oci.load_enrolments().await?;
     let _checks = oci.spawn_checks();
+    let _lease_reconcile = oci.spawn_lease_reconcile();
     let app = guard_host(
         router_full(
             AppState { inventory },

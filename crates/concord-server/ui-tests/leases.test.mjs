@@ -116,3 +116,22 @@ test("a 409 busy with a lease says who holds the guest", () => {
   // Without a lease the old answers stand.
   assert.match(L.ociOutcome(409, { code: "busy", job: null }).error, /try again/i);
 });
+
+test("a lease of this Concord's own live work has a disabled break button that says why", async () => {
+  const { deps, calls } = fakeDeps("admin", [[200, { leases: [lease({ live: true })] }]]);
+  const panel = P.createLeasePanel(deps);
+  await panel.update();
+  const b = buttons(panel.el).find((x) => x.props.text === "Break lease…");
+  assert.equal(b.props.disabled, true);
+  assert.equal(b.props.title, P.LIVE_REASON);
+  assert.match(texts(panel.el), /own work still holds the guest/);
+  assert.equal(calls.length, 1);
+});
+
+test("a refused break shows the server's reason", async () => {
+  const { deps } = fakeDeps("admin", [[200, { leases: [lease()] }], [409, { error: "still held", code: "busy" }], [200, { leases: [lease()] }]]);
+  const panel = P.createLeasePanel(deps);
+  await panel.update();
+  await buttons(panel.el).find((x) => x.props.text === "Break lease…").props.onclick();
+  assert.match(texts(panel.el), /Not broken: still held\./);
+});

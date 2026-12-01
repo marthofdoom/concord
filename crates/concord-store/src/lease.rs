@@ -1,13 +1,17 @@
 //! Leases: which holder has a guest for what purpose, and until when. The
 //! table is how OCI updates, migration, balancing and backups keep out of
-//! each other's way across restarts; each holds a guest for a bounded time
+//! each other's way across restarts of one Concord (each has its own
+//! database; sharing leases is CON-17); each holds a guest for a bounded time
 //! and renews while it works, so a Concord that dies leaves a lease that
 //! simply runs out.
 //!
 //! One lease per guest. Acquiring is one transaction, so two acquirers cannot
 //! both win. `term` is stored, never interpreted here, except that a grant
 //! never moves a guest's term backwards: that is the fence a future election
-//! (CON-17) relies on.
+//! (CON-17) relies on. Releasing or breaking a lease therefore keeps the
+//! guest's row with no holder (the "free" row) instead of deleting it, so the
+//! highest term outlives the lease. The table has at most one row per guest
+//! that was ever leased.
 
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
@@ -36,6 +40,10 @@ pub struct Lease {
     pub expires: u64,
     pub term: u64,
 }
+
+/// The holder of a released or broken lease's row, which keeps the term.
+/// No real holder is empty (they are `<instance>/<job>`).
+const FREE: &str = "";
 
 impl Lease {
     /// A lease past its expiry holds nothing: whoever asks next may take it.
@@ -149,9 +157,12 @@ impl Store {
 
     /// Gives the guest up. `false`: it was not this holder's to give.
     pub fn lease_release(&self, host: &str, vmid: u32, holder: &str) -> Result<bool, StoreError> {
+        if holder == FREE {
+            return Ok(false);
+        }
         let n = self.conn().execute(
-            "DELETE FROM lease WHERE host = ?1 AND vmid = ?2 AND holder = ?3",
-            params![host, vmid, holder],
+            "UPDATE lease SET holder = ?4, expires = 0 WHERE host = ?1 AND vmid = ?2 AND holder = ?3",
+            params![host, vmid, holder, FREE],
         )?;
         Ok(n == 1)
     }
@@ -169,30 +180,48 @@ impl Store {
             )
             .optional()?;
         tx.execute(
-            "DELETE FROM lease WHERE host = ?1 AND vmid = ?2",
-            params![host, vmid],
+            "UPDATE lease SET holder = ?3, expires = 0 WHERE host = ?1 AND vmid = ?2",
+            params![host, vmid, FREE],
         )?;
         tx.commit()?;
-        Ok(held)
+        Ok(held.filter(|l| l.holder != FREE))
     }
 
-    /// The guest's lease, expired or not.
+    /// The guest's lease, expired or not; none once it was released.
     pub fn lease(&self, host: &str, vmid: u32) -> Result<Option<Lease>, StoreError> {
         Ok(self
             .conn()
             .query_row(
-                &format!("SELECT {COLUMNS} FROM lease WHERE host = ?1 AND vmid = ?2"),
-                params![host, vmid],
+                &format!(
+                    "SELECT {COLUMNS} FROM lease WHERE host = ?1 AND vmid = ?2 AND holder <> ?3"
+                ),
+                params![host, vmid, FREE],
                 lease_row,
             )
             .optional()?)
     }
 
+    /// The highest term any grant on the guest has carried, if it was ever
+    /// leased: it survives release and break.
+    pub fn lease_term(&self, host: &str, vmid: u32) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT term FROM lease WHERE host = ?1 AND vmid = ?2",
+                params![host, vmid],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(secs))
+    }
+
     /// Every lease, expired ones included, by host and VMID.
     pub fn leases(&self) -> Result<Vec<Lease>, StoreError> {
         let conn = self.conn();
-        let mut st = conn.prepare(&format!("SELECT {COLUMNS} FROM lease ORDER BY host, vmid"))?;
-        let rows = st.query_map([], lease_row)?;
+        let mut st = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM lease WHERE holder <> ?1 ORDER BY host, vmid"
+        ))?;
+        let rows = st.query_map(params![FREE], lease_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }

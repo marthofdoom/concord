@@ -142,3 +142,73 @@ fn leases_survive_a_reopen_and_list_in_order() {
         [("h1", 7), ("h2", 5)]
     );
 }
+
+#[test]
+fn a_term_survives_release_and_break() {
+    let s = Store::in_memory().unwrap();
+    s.lease_acquire("h1", 120, "a/j1", "backup", 100, 600, 6)
+        .unwrap();
+    assert!(s.lease_release("h1", 120, "a/j1").unwrap());
+    // The guest is free and unlisted, but its term is remembered.
+    assert_eq!(s.lease("h1", 120).unwrap(), None);
+    assert!(s.leases().unwrap().is_empty());
+    assert_eq!(s.lease_term("h1", 120).unwrap(), Some(6));
+    let e = s.lease_acquire("h1", 120, "b/j2", "backup", 101, 600, 5);
+    assert!(matches!(e, Err(StoreError::Invalid(_))), "{e:?}");
+    // The same or a newer term takes it.
+    assert!(matches!(
+        s.lease_acquire("h1", 120, "b/j2", "backup", 101, 600, 6)
+            .unwrap(),
+        Acquired::Granted(_)
+    ));
+    // Break keeps it too, and says what it removed (nothing, the second time).
+    assert!(s.lease_break("h1", 120).unwrap().is_some());
+    assert_eq!(s.lease_break("h1", 120).unwrap(), None);
+    assert_eq!(s.lease_term("h1", 120).unwrap(), Some(6));
+    assert!(matches!(
+        s.lease_acquire("h1", 120, "c/j3", "backup", 102, 600, 4),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(s.lease_term("h1", 999).unwrap(), None);
+}
+
+/// The transaction is what keeps two connections apart; one `Store` would
+/// only exercise its own mutex.
+#[test]
+fn separate_connections_on_one_file_one_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("concord.db");
+    let stores: Vec<_> = (0..6).map(|_| Store::open(&path).unwrap()).collect();
+    let barrier = Arc::new(std::sync::Barrier::new(stores.len()));
+    let threads: Vec<_> = stores
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                s.lease_acquire("h1", 120, &format!("i/j{i}"), "backup", 100, 600, 1)
+                    .unwrap()
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let won = results
+        .iter()
+        .filter(|a| matches!(a, Acquired::Granted(_)))
+        .count();
+    assert_eq!(won, 1, "{results:?}");
+    let winner = results
+        .iter()
+        .find_map(|a| match a {
+            Acquired::Granted(l) => Some(l.holder.clone()),
+            _ => None,
+        })
+        .unwrap();
+    for r in &results {
+        if let Acquired::Held(l) = r {
+            assert_eq!(l.holder, winner);
+        }
+    }
+    assert_eq!(Store::open(&path).unwrap().leases().unwrap().len(), 1);
+}

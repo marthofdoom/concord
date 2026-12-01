@@ -5,11 +5,16 @@
 //! returns a [`LeaseGuard`] that renews it in the background while the work
 //! runs and gives it up when dropped. A Concord that dies without dropping
 //! anything leaves a lease that runs out by itself, and the next start of the
-//! same instance releases what it left (see [`Leases::recover`]).
+//! same instance reconciles what it left (see [`Leases::previous_run`]).
+//!
+//! Leases protect within one Concord instance. Each instance has its own
+//! `concord.db`, so two instances never see each other's leases; sharing them
+//! is CON-17's job.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Extension, Path as UrlPath, State};
@@ -73,6 +78,10 @@ pub struct LeaseView {
     pub expired: bool,
     /// Held by this instance.
     pub mine: bool,
+    /// Held by this instance, with its work (a running job, or an update
+    /// awaiting commit or rollback) still alive in this process: not
+    /// breakable, because breaking it would only unprotect that work.
+    pub live: bool,
 }
 
 /// What holds a guest, when it asked.
@@ -99,6 +108,24 @@ pub struct Leases {
     store: Arc<Store>,
     instance: String,
     term: u64,
+    /// The guests whose guard is alive in this process, with its holder.
+    /// Locked across the store write of an acquire, a release and a break,
+    /// so a break cannot slip between a grant and its registration.
+    live: Mutex<HashMap<(String, u32), String>>,
+}
+
+/// What breaking a guest's lease came to.
+#[derive(Debug)]
+pub enum Broke {
+    Broken(Box<LeaseView>),
+    /// The guest holds no lease.
+    Nothing,
+    /// This instance's own work still holds it; nothing was changed.
+    Live(Box<LeaseView>),
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Leases {
@@ -107,6 +134,7 @@ impl Leases {
             store,
             instance,
             term: INITIAL_TERM,
+            live: Mutex::default(),
         })
     }
 
@@ -116,6 +144,11 @@ impl Leases {
     }
 
     fn view(&self, l: &Lease, at: u64) -> LeaseView {
+        let live = lock(&self.live);
+        self.view_with(&live, l, at)
+    }
+
+    fn view_with(&self, live: &HashMap<(String, u32), String>, l: &Lease, at: u64) -> LeaseView {
         let (instance, job) = l.holder.split_once('/').unwrap_or((&l.holder, ""));
         LeaseView {
             host: l.host.clone(),
@@ -128,6 +161,8 @@ impl Leases {
             term: l.term,
             expired: !l.live(at),
             mine: instance == self.instance,
+            live: instance == self.instance
+                && live.get(&(l.host.clone(), l.vmid)) == Some(&l.holder),
         }
     }
 
@@ -146,6 +181,7 @@ impl Leases {
         let holder = format!("{}/{job}", self.instance);
         let at = now();
         let ttl_secs = ttl.as_secs().max(1);
+        let mut live = lock(&self.live);
         match self
             .store
             .lease_acquire(
@@ -159,8 +195,10 @@ impl Leases {
             )
             .map_err(|e| AcquireError::Store(e.to_string()))?
         {
-            Acquired::Held(l) => Err(AcquireError::Held(Box::new(self.view(&l, at)))),
+            Acquired::Held(l) => Err(AcquireError::Held(Box::new(self.view_with(&live, &l, at)))),
             Acquired::Granted(_) => {
+                live.insert((host.to_string(), vmid), holder.clone());
+                drop(live);
                 let held = Arc::new(AtomicBool::new(true));
                 let renewer = tokio::runtime::Handle::try_current().ok().map(|rt| {
                     let (leases, held, host, holder) = (
@@ -224,33 +262,48 @@ impl Leases {
             .map(|l| self.view(&l, at)))
     }
 
-    /// Releases the leases an earlier run of this instance left behind. Call
-    /// it before any job of this run starts: nothing of an earlier run is
-    /// still working, whatever its lease says. Each is logged.
-    pub fn recover(&self) -> Result<Vec<LeaseView>, StoreError> {
+    /// The leases an earlier run of this instance left behind. Call it
+    /// before any job of this run starts: nothing of an earlier run is still
+    /// working, whatever its lease says. The caller decides each one: give it
+    /// up with [`Leases::release`], or take it over with [`Leases::acquire`]
+    /// under the same job id (a holder asking again renews its own lease).
+    pub fn previous_run(&self) -> Result<Vec<Lease>, StoreError> {
         let prefix = format!("{}/", self.instance);
-        let at = now();
-        let mut out = Vec::new();
-        for l in self.store.leases()? {
-            if l.holder.starts_with(&prefix)
-                && self.store.lease_release(&l.host, l.vmid, &l.holder)?
-            {
-                let v = self.view(&l, at);
-                tracing::warn!(host = %v.host, vmid = v.vmid, purpose = %v.purpose, job = %v.job,
-                    "released a lease left by a previous run of this Concord");
-                out.push(v);
-            }
-        }
-        Ok(out)
-    }
-
-    /// An operator's removal of a lease, whoever holds it.
-    pub fn break_lease(&self, host: &str, vmid: u32) -> Result<Option<LeaseView>, StoreError> {
-        let at = now();
         Ok(self
             .store
-            .lease_break(host, vmid)?
-            .map(|l| self.view(&l, at)))
+            .leases()?
+            .into_iter()
+            .filter(|l| l.holder.starts_with(&prefix))
+            .collect())
+    }
+
+    /// Gives up a lease [`Leases::previous_run`] returned, logging it. `false`:
+    /// it was no longer that holder's.
+    pub fn release(&self, l: &Lease) -> Result<bool, StoreError> {
+        let gone = self.store.lease_release(&l.host, l.vmid, &l.holder)?;
+        if gone {
+            tracing::warn!(host = %l.host, vmid = l.vmid, purpose = %l.purpose, holder = %l.holder,
+                "released a lease left by a previous run of this Concord");
+        }
+        Ok(gone)
+    }
+
+    /// An operator's removal of a lease, whoever holds it, unless this
+    /// instance's own work still holds it.
+    pub fn break_lease(&self, host: &str, vmid: u32) -> Result<Broke, StoreError> {
+        let at = now();
+        let live = lock(&self.live);
+        let Some(l) = self.store.lease(host, vmid)? else {
+            return Ok(Broke::Nothing);
+        };
+        let v = self.view_with(&live, &l, at);
+        if v.live {
+            return Ok(Broke::Live(Box::new(v)));
+        }
+        Ok(match self.store.lease_break(host, vmid)? {
+            Some(l) => Broke::Broken(Box::new(self.view_with(&live, &l, at))),
+            None => Broke::Nothing,
+        })
     }
 }
 
@@ -277,6 +330,11 @@ impl Drop for LeaseGuard {
         if let Some(r) = self.renewer.take() {
             r.abort();
         }
+        let mut live = lock(&self.leases.live);
+        let key = (self.host.clone(), self.vmid);
+        if live.get(&key) == Some(&self.holder) {
+            live.remove(&key);
+        }
         match self
             .leases
             .store
@@ -294,11 +352,20 @@ impl Drop for LeaseGuard {
 /// leases of the old one until they expire.
 pub fn instance_id(state_dir: &Path) -> anyhow::Result<String> {
     let path = state_dir.join(INSTANCE_FILE);
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let id = text.trim();
-        if valid_id(id) {
-            return Ok(id.to_string());
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let id = text.trim();
+            if valid_id(id) {
+                return Ok(id.to_string());
+            }
+            // A new id orphans the leases of the old one, so this is said.
+            tracing::warn!(path = %path.display(),
+                "the instance id file is malformed; replacing it with a new id");
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Not replaced: a new id would hide the previous run's leases behind
+        // "another Concord" until they expire.
+        Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
     }
     let id = new_instance_id()?;
     concord_config::write_private(&path, &format!("{id}\n"))
@@ -350,12 +417,22 @@ async fn break_one(
         return error(StatusCode::BAD_REQUEST, "the VMID must be a number");
     };
     match l.break_lease(&host, vmid) {
-        Ok(Some(was)) => {
+        Ok(Broke::Live(held)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "this Concord's own work still holds the guest (a running job, or an update awaiting commit or rollback); breaking the lease would only unprotect it. Finish that work with commit, rollback or recover instead",
+                "code": "busy",
+                "job": held.job,
+                "lease": held,
+            })),
+        )
+            .into_response(),
+        Ok(Broke::Broken(was)) => {
             tracing::warn!(target: "audit", user = %who.user, action = "lease-break", %host, vmid,
                 purpose = %was.purpose, holder = %was.instance, job = %was.job, expired = was.expired, "lease");
             Json(json!({ "broken": was })).into_response()
         }
-        Ok(None) => error(StatusCode::NOT_FOUND, "that guest holds no lease"),
+        Ok(Broke::Nothing) => error(StatusCode::NOT_FOUND, "that guest holds no lease"),
         Err(e) => {
             tracing::error!(error = %e, "cannot break a lease");
             error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -434,7 +511,10 @@ mod tests {
         let g = l
             .acquire("h1", 120, Purpose::OciUpdate, "j1", Duration::from_secs(1))
             .unwrap();
-        assert!(l.break_lease("h1", 120).unwrap().is_some());
+        // Its guard is alive here, so this is refused; take it away under
+        // the guard's feet through the store, as a stale lease would be.
+        assert!(matches!(l.break_lease("h1", 120).unwrap(), Broke::Live(_)));
+        assert!(l.store.lease_break("h1", 120).unwrap().is_some());
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert!(!g.is_held());
         // Dropping a guard that lost its lease takes nothing from the new holder.
@@ -447,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_releases_only_this_instances_leases() {
+    fn previous_run_lists_and_releases_only_this_instances_leases() {
         let store = Arc::new(Store::in_memory().unwrap());
         store
             .lease_acquire("h1", 1, "aaaa/old", "oci-update", now(), 600, 1)
@@ -456,12 +536,45 @@ mod tests {
             .lease_acquire("h1", 2, "bbbb/other", "migration", now(), 600, 1)
             .unwrap();
         let l = Leases::new(store, "aaaa".into());
-        let gone = l.recover().unwrap();
-        assert_eq!(gone.len(), 1);
-        assert_eq!(gone[0].vmid, 1);
+        let old = l.previous_run().unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].vmid, 1);
+        assert!(l.release(&old[0]).unwrap());
         let left = l.list().unwrap();
         assert_eq!(left.len(), 1);
-        assert!(!left[0].mine);
+        assert!(!left[0].mine && !left[0].live);
+    }
+
+    #[tokio::test]
+    async fn a_lease_of_this_instances_live_work_cannot_be_broken_and_a_stale_one_can() {
+        let l = leases();
+        let g = l
+            .acquire("h1", 120, Purpose::OciUpdate, "j1", DEFAULT_TTL)
+            .unwrap();
+        let Broke::Live(v) = l.break_lease("h1", 120).unwrap() else {
+            panic!("broken under live work")
+        };
+        assert_eq!((v.job.as_str(), v.live), ("j1", true));
+        // Untouched: still held, still the guard's.
+        assert!(g.is_held());
+        assert!(l.get("h1", 120).unwrap().unwrap().live);
+        // A lease of an earlier run (no guard) and of another instance break.
+        l.store
+            .lease_acquire("h1", 121, "aaaa/dead", "oci-update", now(), 600, 1)
+            .unwrap();
+        l.store
+            .lease_acquire("h1", 122, "bbbb/x", "migration", now(), 600, 1)
+            .unwrap();
+        for vmid in [121, 122] {
+            let Broke::Broken(v) = l.break_lease("h1", vmid).unwrap() else {
+                panic!("not broken")
+            };
+            assert!(!v.live);
+        }
+        assert!(matches!(l.break_lease("h1", 123).unwrap(), Broke::Nothing));
+        // Once the guard is dropped the guest is free and nothing is live.
+        drop(g);
+        assert!(matches!(l.break_lease("h1", 120).unwrap(), Broke::Nothing));
     }
 
     #[test]
@@ -470,8 +583,25 @@ mod tests {
         let a = instance_id(dir.path()).unwrap();
         assert!(valid_id(&a));
         assert_eq!(instance_id(dir.path()).unwrap(), a);
+        // Malformed content is replaced (and logged).
         std::fs::write(dir.path().join(INSTANCE_FILE), "junk\n").unwrap();
         let b = instance_id(dir.path()).unwrap();
         assert!(valid_id(&b));
+        assert_eq!(instance_id(dir.path()).unwrap(), b);
+    }
+
+    #[test]
+    fn an_unreadable_instance_id_is_an_error_not_a_new_id() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file belongs: reading it fails with something
+        // other than NotFound.
+        std::fs::create_dir(dir.path().join(INSTANCE_FILE)).unwrap();
+        let e = instance_id(dir.path()).unwrap_err().to_string();
+        assert!(e.contains(INSTANCE_FILE), "{e}");
+        assert!(dir.path().join(INSTANCE_FILE).is_dir());
+        // Non-UTF-8 content is unreadable text, not an empty file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(INSTANCE_FILE), [0xff, 0xfe]).unwrap();
+        assert!(instance_id(dir.path()).is_err());
     }
 }

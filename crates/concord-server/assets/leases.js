@@ -39,6 +39,10 @@ export function leaseText(l, nowSecs) {
   return `Held for ${l.purpose} by ${who} (job ${l.job}), for another ${left(l.expires, nowSecs)} unless it is renewed.`;
 }
 
+// Why a lease cannot be broken from here: this Concord's own work (a running
+// job, or an update awaiting commit or rollback) still holds the guest.
+export const LIVE_REASON = "This Concord's own work still holds the guest (a running job, or an update awaiting commit or rollback). Breaking the lease would only unprotect it: finish that work with commit, rollback or recover.";
+
 export function breakConfirmText(l) {
   return `Break the ${l.purpose} lease on ${l.host}/${l.vmid}?\n\nThis frees the guest for other work at once. If the job holding it is still running it is NOT stopped, and the two can then work on the guest together. Break a lease only when you know its job is gone.`;
 }
@@ -68,7 +72,13 @@ export function createLeasePanel(deps) {
     state.busy = true; state.notice = null; paint();
     try {
       const r = await api(leasePath(host, vmid), { method: "DELETE" });
-      state.notice = r.status >= 200 && r.status < 300 ? { cls: "ok", text: "Lease broken." } : { cls: "bad", text: "Not broken: HTTP " + r.status + "." };
+      if (r.status >= 200 && r.status < 300) {
+        state.notice = { cls: "ok", text: "Lease broken." };
+      } else {
+        const b = await json(r);
+        const why = b && typeof b.error === "string" ? b.error : "HTTP " + r.status;
+        state.notice = { cls: "bad", text: "Not broken: " + why + (/[.!?]$/.test(why) ? "" : ".") };
+      }
       await load();
     } catch (e) {
       state.notice = { cls: "bad", text: "Not broken: no answer from the controller." };
@@ -89,7 +99,8 @@ export function createLeasePanel(deps) {
     replace(box, h("section", { class: "card", "aria-label": "Lease" },
       h("h2", { text: "Held" }),
       h("p", { class: "banner warn" }, h("strong", { text: "◆ Busy. " }), leaseText(l, deps.now())),
-      admin ? h("button", { type: "button", class: "quiet", disabled: state.busy, text: "Break lease…", onclick: breakIt }) : null,
+      admin ? h("button", { type: "button", class: "quiet", disabled: state.busy || !!l.live, title: l.live ? LIVE_REASON : undefined, text: "Break lease…", onclick: breakIt }) : null,
+      admin && l.live ? h("p", { class: "muted", text: LIVE_REASON }) : null,
       state.notice ? h("p", { class: state.notice.cls, role: "status", text: state.notice.text }) : null));
   }
 

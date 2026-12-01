@@ -852,14 +852,21 @@ hookscript`), or use `--bulk-bind` for that path, if you know it is not shared.
 ## Stuck leases
 
 While a job works on a guest it holds a lease (`concordctl lease list`; the
-guest's page shows it too). A Concord that is stopped or killed mid-job leaves
-its lease behind: it runs out by itself after at most 10 minutes, and the
-restarted Concord releases its own at once, logging each. A guest that answers
-409 `busy` with a `lease` is therefore usually just working. Break a lease
-(guest page, "Break lease", or `DELETE /api/v1/leases/{host}/{vmid}` as an
-admin) only when you know its job is gone: breaking does not stop a job that
-is still running. A lease held by another Concord instance is not released by
-this one's restart.
+guest's page shows it too), and an OCI update keeps it until its journal is
+gone: an update awaiting commit or rollback, or one that needs recover, holds
+the guest too. Leases protect within one Concord instance (each has its own
+`concord.db`); two Concords managing one host do not see each other's leases.
+A Concord that is stopped or killed mid-job leaves its lease behind: it runs
+out by itself after at most 10 minutes, and the restarted Concord, once the
+inventory has answered, keeps the leases of guests that have an update journal
+and releases the others, logging each. A guest that answers 409 `busy` with a
+`lease` is therefore usually just working or waiting for its commit. Break a
+lease (guest page, "Break lease", or `DELETE /api/v1/leases/{host}/{vmid}` as
+an admin) only when you know its job is gone: breaking does not stop a job that
+is somehow still running. A lease held by this Concord's own running job or
+pending journal answers 409 and cannot be broken; finish the update with
+commit, rollback or recover. A journal file removed by hand keeps its hold
+until the next job on the guest or the Concord's restart.
 
 ## Pinning guests to hosts
 

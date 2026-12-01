@@ -936,6 +936,18 @@ async fn a_running_job_holds_its_guests_lease_until_it_ends() {
         get(&app, "/api/v1/oci/h1/121").await["lease"]["job"],
         second
     );
+    // Breaking it is refused while its job lives here: it would only unprotect it.
+    let (s, v) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/121", None).await;
+    assert_eq!(
+        (s, v["code"].clone()),
+        (StatusCode::CONFLICT, json!("busy"))
+    );
+    assert_eq!(v["job"], second);
+    assert_eq!(v["lease"]["live"], true);
+    assert_eq!(
+        get(&app, "/api/v1/leases").await["leases"][0]["job"],
+        second
+    );
     // The same guest again is refused by the in-memory map, as before.
     let (s, v) = post(&app, "/api/v1/oci/h1/121/discard-parked", json!({})).await;
     assert_eq!((s, v["job"].clone()), (StatusCode::CONFLICT, json!(second)));
@@ -999,6 +1011,188 @@ async fn a_restart_releases_the_leases_its_previous_run_left_and_no_one_elses() 
     let (s, v) = post(&app, "/api/v1/oci/h1/120/discard-parked", json!({})).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     wait_job(&app, v["job"].as_str().expect("id")).await;
+}
+
+fn write_journal(env: &Env, node: &str, vmid: u64, step: &str) {
+    std::fs::create_dir_all(env.journal_dir()).expect("dir");
+    let journal = json!({
+        "version": 1, "node": node, "vmid": vmid,
+        "reference": "docker.io/library/app1:1",
+        "old_image": image(), "new_image": image(),
+        "scratch_vmid": 9180, "storage": "local", "template_storage": "local",
+        "marker": format!("concord-oci-update scratch for {node}/{vmid}"),
+        "old_rootfs": format!("local:{vmid}/vm-{vmid}-disk-0.raw,size=1G"),
+        "old_volid": format!("local:{vmid}/vm-{vmid}-disk-0.raw"),
+        "unused_before": [], "was_running": true, "park_key": "unused0",
+        "step": step,
+    });
+    let path = env.journal_dir().join(format!("update-{node}-{vmid}.json"));
+    std::fs::write(&path, journal.to_string()).expect("journal");
+    assert!(concord_oci::update::peek_journal(&path)
+        .expect("peek")
+        .is_some());
+}
+
+fn lease_of(list: &Value, vmid: u64) -> Option<&Value> {
+    list["leases"]
+        .as_array()
+        .expect("leases")
+        .iter()
+        .find(|l| l["vmid"] == vmid)
+}
+
+#[tokio::test]
+async fn a_restart_keeps_guests_with_an_update_journal_held() {
+    let env = Env::new();
+    write_journal(&env, "node1", 120, "swap-requested");
+    write_journal(&env, "node1", 121, "verified");
+    // A journal of a node no host has reported.
+    write_journal(&env, "ghost", 130, "verified");
+    {
+        let store = Store::open(&env.dir.path().join("concord.db")).expect("store");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        for (vmid, job) in [(120, "old1"), (122, "old2"), (130, "old3")] {
+            store
+                .lease_acquire(
+                    "h1",
+                    vmid,
+                    &format!("{INSTANCE}/{job}"),
+                    "oci-update",
+                    now,
+                    600,
+                    1,
+                )
+                .expect("lease");
+        }
+    }
+    let app = env.start(FakeRegistry::new(true)).await;
+    let l = get(&app, "/api/v1/leases").await;
+    // Interrupted mid-swap, with its earlier lease taken over (not released).
+    let a = lease_of(&l, 120).expect("120 held");
+    assert_eq!(
+        (a["purpose"].clone(), a["job"].clone()),
+        (json!("oci-update"), json!("old1"))
+    );
+    assert_eq!(a["live"], true);
+    // Verified, awaiting commit, with no lease before: held all the same.
+    let b = lease_of(&l, 121).expect("121 held");
+    assert_eq!(
+        (b["purpose"].clone(), b["live"].clone()),
+        (json!("oci-update"), json!(true))
+    );
+    // No journal: the previous run's lease is released.
+    assert!(lease_of(&l, 122).is_none(), "{l}");
+    // A journal whose host is not known yet leaves its lease to run out.
+    let c = lease_of(&l, 130).expect("130 kept");
+    assert_eq!(c["live"], false);
+    // A purpose such as migration is refused on both, and neither can be broken.
+    for vmid in [120, 121] {
+        let e = app
+            .oci
+            .leases()
+            .acquire(
+                "h1",
+                vmid,
+                leases::Purpose::Migration,
+                "m1",
+                leases::DEFAULT_TTL,
+            )
+            .err()
+            .expect("refused");
+        assert!(matches!(e, leases::AcquireError::Held(_)), "{e}");
+        let (s, v) = call(
+            &app,
+            &app.admin,
+            "DELETE",
+            &format!("/api/v1/leases/h1/{vmid}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    // The stale one can be broken.
+    let (s, _) = call(&app, &app.admin, "DELETE", "/api/v1/leases/h1/130", None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_job_that_leaves_a_journal_leaves_the_guest_held() {
+    let env = Env::new();
+    write_journal(&env, "node1", 121, "verified");
+    let app = env.start(FakeRegistry::new(true)).await;
+    let before = lease_of(&get(&app, "/api/v1/leases").await, 121)
+        .expect("held")
+        .clone();
+    // A job on the guest takes over the hold and, with the journal still
+    // there at its end, hands it back.
+    let (s, v) = post(&app, "/api/v1/oci/h1/121/rollback", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_job(&app, v["job"].as_str().expect("id")).await;
+    let j = std::path::Path::new(&env.journal_dir()).join("update-node1-121.json");
+    assert!(j.exists(), "the mock PVE let the rollback finish");
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let l = get(&app, "/api/v1/leases").await;
+        let now = lease_of(&l, 121).expect("still held after its job ended");
+        assert_eq!(
+            (now["job"].clone(), now["live"].clone()),
+            (before["job"].clone(), json!(true))
+        );
+    }
+    // Once the journal is gone, the next job on the guest releases it.
+    std::fs::remove_file(&j).expect("rm");
+    let (s, v) = post(&app, "/api/v1/oci/h1/121/discard-parked", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_job(&app, v["job"].as_str().expect("id")).await;
+    for _ in 0..200 {
+        if lease_of(&get(&app, "/api/v1/leases").await, 121).is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the lease outlived the journal and the job");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_started_as_the_last_one_ends_is_never_refused_by_its_leftover_lease() {
+    let env = Env::new();
+    let app = Arc::new(env.start(FakeRegistry::new(true)).await);
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Several callers hammer one guest while its jobs come and go: a refusal
+    // may name the job that is still ending, never a lease it has not yet let
+    // go. Until 25 jobs have run, or a deadline.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let (app, started) = (app.clone(), started.clone());
+            tokio::spawn(async move {
+                while started.load(std::sync::atomic::Ordering::SeqCst) < 25
+                    && std::time::Instant::now() < deadline
+                {
+                    let (s, v) = post(&app, "/api/v1/oci/h1/121/discard-parked", json!({})).await;
+                    if s == StatusCode::ACCEPTED {
+                        started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        assert_eq!(v["code"], "busy", "{v}");
+                        assert!(v["lease"].is_null(), "{v}");
+                        // The in-memory router never waits, so without this
+                        // the callers would keep the job's own task off the
+                        // workers.
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.expect("task");
+    }
+    assert!(started.load(std::sync::atomic::Ordering::SeqCst) >= 25);
+    // Let the last job end before the directory goes.
+    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 #[tokio::test]

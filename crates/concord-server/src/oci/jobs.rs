@@ -118,6 +118,7 @@ impl Oci {
         let id = job_id();
         let key = (host.to_string(), vmid);
         let mut lease = None;
+        let mut from_held = false;
         {
             let mut active = lock(&self.active);
             if let Some(j) = active.get(&key) {
@@ -128,15 +129,23 @@ impl Oci {
                 return Err(StartError::Busy(super::ENROLLING.into()));
             }
             // Mutating jobs hold the guest in the store too, so that other
-            // subsystems and a restart see it. A check changes nothing.
+            // subsystems and a restart see it. A check changes nothing. A
+            // guest already held for its update journal hands that lease to
+            // the job (commit, rollback, recover) instead of taking another.
             if kind != Kind::Check {
-                match self
-                    .leases
-                    .acquire(host, vmid, Purpose::OciUpdate, &id, DEFAULT_TTL)
-                {
-                    Ok(g) => lease = Some(g),
-                    Err(AcquireError::Held(l)) => return Err(StartError::Leased(l)),
-                    Err(AcquireError::Store(e)) => return Err(StartError::Store(e)),
+                let held = lock(&self.held).remove(&key);
+                if let Some(g) = held {
+                    lease = Some(g);
+                    from_held = true;
+                } else {
+                    match self
+                        .leases
+                        .acquire(host, vmid, Purpose::OciUpdate, &id, DEFAULT_TTL)
+                    {
+                        Ok(g) => lease = Some(g),
+                        Err(AcquireError::Held(l)) => return Err(StartError::Leased(l)),
+                        Err(AcquireError::Store(e)) => return Err(StartError::Store(e)),
+                    }
                 }
             }
             let job = Job {
@@ -152,9 +161,14 @@ impl Oci {
                 result: None,
                 error: None,
             };
-            self.store
-                .create_job(&job)
-                .map_err(|e| StartError::Store(e.to_string()))?;
+            if let Err(e) = self.store.create_job(&job) {
+                // The journal still needs its hold; a lease taken for this
+                // job alone is released by dropping it.
+                if let Some(g) = lease.take().filter(|_| from_held) {
+                    lock(&self.held).insert(key.clone(), g);
+                }
+                return Err(StartError::Store(e.to_string()));
+            }
             active.insert(key.clone(), id.clone());
         }
         let oci = self.clone();
@@ -224,8 +238,21 @@ impl Oci {
             }
             tracing::info!(target: "audit", user = %user, job = %jid, kind = kind.as_str(),
                 %host, vmid, ok = end.ok, "job ended");
+            // The lease goes first: the guest is still `active`, so no OCI
+            // job can start in the gap and find its own predecessor's lease.
+            // While an update journal is left (verified and awaiting commit,
+            // or interrupted and needing recover) the guest stays held.
+            if let Some(g) = lease {
+                if !node.is_empty()
+                    && concord_oci::update::journal_path(&oci.settings.journal_dir, &node, vmid)
+                        .exists()
+                {
+                    lock(&oci.held).insert((host.clone(), vmid), g);
+                } else {
+                    drop(g);
+                }
+            }
             lock(&oci.active).remove(&(host, vmid));
-            drop(lease);
         });
         Ok(id)
     }
