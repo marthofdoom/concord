@@ -1,1 +1,24 @@
-[]
+[
+  {
+    "cpu": 0.01,
+    "cpus": 2,
+    "disk": 0,
+    "maxdisk": 0,
+    "maxmem": 3221225472,
+    "mem": 1610612736,
+    "memhost": 1610612736,
+    "name": "guest-101",
+    "netin": 0,
+    "netout": 0,
+    "pid": 4096,
+    "pressurecpufull": 0,
+    "pressurecpusome": 0.01,
+    "pressureiofull": 0,
+    "pressureiosome": 0,
+    "pressurememoryfull": 0,
+    "pressurememorysome": 0,
+    "status": "running",
+    "uptime": 100000,
+    "vmid": 101
+  }
+]

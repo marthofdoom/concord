@@ -1,9 +1,17 @@
 [
   {
-    "content": "iso,snippets,images,rootdir,vztmpl,backup",
+    "content": "vztmpl,images,backup,rootdir",
     "digest": "0000000000000000000000000000000000000001",
+    "is_mountpoint": "yes",
+    "nodes": "node1",
     "path": "/srv/placeholder-1",
-    "priority": 0,
+    "storage": "storage1",
+    "type": "dir"
+  },
+  {
+    "content": "rootdir,vztmpl,snippets,backup,images,iso",
+    "digest": "0000000000000000000000000000000000000001",
+    "path": "/srv/placeholder-2",
     "prune-backups": "keep-all=1",
     "storage": "local",
     "type": "dir"

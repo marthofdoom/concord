@@ -1,0 +1,13 @@
+{
+  "exitstatus": "command 'placeholder' failed: exit code 1",
+  "id": "9102",
+  "node": "node1",
+  "pid": 4096,
+  "pstart": 65536,
+  "starttime": 1767240000,
+  "status": "stopped",
+  "tokenid": "token-1",
+  "type": "vzdump",
+  "upid": "UPID:node1:00001000:00010000:6955F140:vzdump:9102:user1@pve!token-1:",
+  "user": "user1@pve"
+}

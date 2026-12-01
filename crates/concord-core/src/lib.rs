@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod addr;
 pub mod agent;
 
 /// Semantic version of the whole workspace, stamped from `Cargo.toml`.

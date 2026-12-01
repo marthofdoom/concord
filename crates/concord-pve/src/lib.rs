@@ -28,6 +28,7 @@ mod login;
 mod mock;
 #[cfg(any(test, feature = "capture"))]
 mod normalise;
+mod reads;
 #[cfg(any(test, feature = "capture"))]
 mod sanitize;
 mod task;
@@ -46,6 +47,11 @@ pub use login::{LoginOutcome, RootLogin, TfaChallenge};
 pub use mock::{Call, MockPve};
 #[cfg(any(test, feature = "capture"))]
 pub use normalise::normalise;
+pub use reads::{
+    real_log_lines, BootInfo, CpuInfo, DiskUsage, GuestRunState, HaInfo, KernelInfo, Ksm,
+    LxcStatus, MemoryUsage, NetworkIface, NodeStatusInfo, Permissions, Pressure, QemuStatus,
+    StorageInfo, TaskLogLine,
+};
 #[cfg(any(test, feature = "capture"))]
 pub use sanitize::{Leak, LeakScanner, Sanitizer, ESTATE_DIGESTS_ENV};
 pub use task::{wait_for_task, TaskOutcome, Upid, MIN_POLL_INTERVAL};
