@@ -31,7 +31,7 @@ config, and restarts the agent on the new binary.
   directory passes down, and refuses a restore that would lower
   `data_replicas`, drop `data_checksum` to `none`, turn `nocow` on or turn
   `erasure_code` on because the bind's parent has other options than when the
-  snapshot was taken; the refusal says which option to raise on that parent.
+  snapshot was taken; the refusal says what to set on that parent.
   An option the source left at the filesystem's default is compared with the
   filesystem's own value, read from sysfs. A restore now checks every bind
   before putting back any.
