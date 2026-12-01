@@ -60,23 +60,27 @@ fn flex_f64_req<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
 
 // ---- node status ----
 
-/// `GET /nodes/{node}/status`. Fields without `Option` are the ones the
-/// schema does not mark optional; `uptime`, `swap` and `ksm` are not in the
-/// schema but every captured response has them, so they are optional.
+/// `GET /nodes/{node}/status`, decoded leniently. Migration planning needs
+/// only `memory`, `cpu` and `pveversion`, so those are required; every
+/// informational sub-object is `Option`, so one that a PVE release lacks or
+/// reshapes (`current-kernel` is missing on older releases) cannot fail the
+/// whole read and with it the preflight of that host. `uptime`, `swap` and
+/// `ksm` are not in the schema but captured responses have them; `Option`
+/// here also covers schema-required fields that the types treat leniently.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct NodeStatusInfo {
     #[serde(rename = "boot-info")]
-    pub boot_info: BootInfo,
+    pub boot_info: Option<BootInfo>,
     #[serde(deserialize_with = "flex_f64_req")]
     pub cpu: f64,
-    pub cpuinfo: CpuInfo,
+    pub cpuinfo: Option<CpuInfo>,
     #[serde(rename = "current-kernel")]
-    pub current_kernel: KernelInfo,
+    pub current_kernel: Option<KernelInfo>,
     /// Load averages, as PVE's strings (`"0.00"`).
-    pub loadavg: Vec<String>,
+    pub loadavg: Option<Vec<String>>,
     pub memory: MemoryUsage,
     pub pveversion: String,
-    pub rootfs: DiskUsage,
+    pub rootfs: Option<DiskUsage>,
     pub uptime: Option<u64>,
     pub swap: Option<MemoryUsage>,
     pub ksm: Option<Ksm>,
@@ -312,6 +316,28 @@ pub struct LxcStatus {
 pub struct TaskLogLine {
     pub n: u64,
     pub t: String,
+}
+
+impl TaskLogLine {
+    /// Whether this is text PVE made up because the log is empty or
+    /// unreadable, not something the task wrote. `PVE::Tools::dump_logfile`
+    /// answers an empty log with the single line `no content`, and a log it
+    /// cannot open with `unable to open file - ...`, both with HTTP 200. A
+    /// task that writes one of these lines itself is told apart only by the
+    /// log having more lines: pass the whole page to [`real_log_lines`].
+    pub fn is_synthesised(&self) -> bool {
+        self.n == 1 && (self.t == "no content" || self.t.starts_with("unable to open file - "))
+    }
+}
+
+/// The lines of a task-log page that the task really wrote: empty when the
+/// page is PVE's single synthesised `no content` / `unable to open file`
+/// line. Use this before turning log text into progress or a failure reason.
+pub fn real_log_lines(page: &[TaskLogLine]) -> &[TaskLogLine] {
+    match page {
+        [only] if only.is_synthesised() => &[],
+        _ => page,
+    }
 }
 
 // ---- permissions ----

@@ -118,6 +118,13 @@ pub trait PveApi: Send + Sync {
 
     /// `GET /nodes/{node}/network?type=any_bridge`: the bridges a guest NIC
     /// can attach to, SDN vnets included.
+    ///
+    /// PVE filters the list by the caller's privileges: a bridge or vnet the
+    /// caller lacks `SDN.Audit` or `SDN.Use` on (the bridge's
+    /// path under the SDN zones, for local bridges) is dropped, and only `root@pam` is exempt. An empty
+    /// list can therefore mean a missing privilege, not that the node has no
+    /// bridge. Preflight must treat `[]` as "unknown, check the token's
+    /// privileges" and never as the fact "no bridge".
     async fn node_bridges(&self, node: &str) -> Result<Vec<NetworkIface>, PveError> {
         let path = api_path(&["nodes", node, "network"])?;
         let params = [("type", "any_bridge".to_string())];
@@ -146,6 +153,12 @@ pub trait PveApi: Send + Sync {
     /// `GET /nodes/{node}/tasks/{upid}/log`: up to `limit` lines after the
     /// first `start`. `limit` 0 means "to the end" in PVE, not "none". An
     /// empty page ends the log; the envelope's `total` is not exposed here.
+    ///
+    /// PVE makes up a line when it has nothing to show, and answers HTTP 200:
+    /// `no content` for an empty log, and `unable to open file - ...` when the
+    /// log cannot be opened (it does not check that the task exists). Both
+    /// come back as line 1. Run a page through [`real_log_lines`] before
+    /// reading it as task output, progress or a failure reason.
     async fn task_log(
         &self,
         node: &str,
@@ -167,10 +180,13 @@ pub trait PveApi: Send + Sync {
         decode(self.request(Method::Get, &api, &params).await?)
     }
 
-    /// `DELETE /nodes/{node}/tasks/{upid}`: asks PVE to stop a running task
-    /// (and drops a finished one's log). Needs `Sys.Modify` on the node unless
-    /// the caller owns the task. PVE answers `null`; a task that is already
-    /// gone is an HTTP error, not success.
+    /// `DELETE /nodes/{node}/tasks/{upid}`: asks PVE to kill a running task.
+    /// Needs `Sys.Modify` on the node unless the caller owns the task. PVE
+    /// never deletes a log. It answers `null` (success) when the task is no
+    /// longer running, whether it was killed by this call or had already
+    /// finished or failed; only a missing log is an error (HTTP 400, `no such
+    /// task`). `Ok` therefore means "not running any more", not "stopped by
+    /// us": read the task status afterwards before recording a cancel.
     async fn stop_task(&self, node: &str, upid: &str) -> Result<(), PveError> {
         let path = api_path(&["nodes", node, "tasks", upid])?;
         self.request(Method::Delete, &path, &[]).await?;

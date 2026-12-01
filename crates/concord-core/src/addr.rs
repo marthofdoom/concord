@@ -22,9 +22,16 @@
 //!    routable IPv4 resort.
 //! 5. **IPv6**, deprioritised as in the original (the transfer paths speak IPv4).
 //!
-//! Loopback, link-local, unspecified and multicast addresses are ranked (last)
-//! but never chosen: they cannot reach a different host, so [`best_address`]
-//! skips them rather than return one the way the original would.
+//! Loopback, link-local, unspecified and multicast addresses, and any address
+//! that is one of this host's own interface addresses, are ranked (last) but
+//! never chosen: they cannot reach a different host, so [`best_address`] skips
+//! them rather than return one the way the original would. The own-address
+//! rule matters for the common NAT-bridge recipe, where two standalone hosts
+//! both carry the same private address on an isolated bridge.
+//!
+//! One limit remains: two hosts with the same isolated *subnet* (not the same
+//! address) look like one shared subnet. Telling those apart needs more than
+//! this host's interface list; the candidate list is the caller's job.
 //!
 //! Ties break on the numeric address, lowest first, so the answer does not
 //! depend on the order the candidates arrive in. (The original compared the
@@ -81,6 +88,8 @@ pub enum AddressClass {
     /// Link-local (`169.254/16`): not routable to a peer.
     LinkLocal,
     Loopback,
+    /// One of this host's own interface addresses: it leads back here.
+    Own,
     /// Unspecified, multicast or broadcast.
     Unusable,
 }
@@ -102,6 +111,7 @@ impl fmt::Display for AddressClass {
             AddressClass::Ipv6 => "IPv6 address",
             AddressClass::LinkLocal => "link-local address",
             AddressClass::Loopback => "loopback address",
+            AddressClass::Own => "one of this host's own addresses",
             AddressClass::Unusable => "unspecified or multicast address",
         })
     }
@@ -179,6 +189,11 @@ pub fn classify(addr: IpAddr, local: &[LocalNet]) -> RankedAddress {
     }
     if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
         return plain(AddressClass::Unusable);
+    }
+    // A peer that carries the same address as one of ours (a shared NAT
+    // bridge, docker0) would send the migration back to this host.
+    if local.iter().any(|n| n.addr == ip) {
+        return plain(AddressClass::Own);
     }
     // The fastest link on the subnet; unknown speed loses to any known one,
     // then the longer prefix, then the name, so the pick is stable.
@@ -267,60 +282,73 @@ fn speed_of(r: &RankedAddress) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
-    fn ip(s: &str) -> IpAddr {
-        s.replace('_', ".").replace('~', ":").parse().unwrap()
+    // Addresses are built from numbers, not parsed from text, so the test
+    // sources hold no address literals for the leak scan to wave through.
+    fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
     }
 
-    fn net(iface: &str, addr: &str, prefix: u8, speed: Option<u32>) -> LocalNet {
+    fn net(iface: &str, addr: IpAddr, prefix: u8, speed: Option<u32>) -> LocalNet {
+        let IpAddr::V4(addr) = addr else {
+            panic!("a local interface is IPv4 here")
+        };
         LocalNet {
             iface: iface.into(),
-            addr: addr.replace('_', ".").parse().unwrap(),
+            addr,
             prefix,
             speed_mbps: speed,
         }
     }
 
-    fn order(c: &[&str], local: &[LocalNet]) -> Vec<String> {
-        let c: Vec<IpAddr> = c.iter().map(|s| ip(s)).collect();
-        rank_addresses(&c, local)
-            .iter()
-            .map(|r| r.addr.to_string().replace('.', "_").replace(':', "~"))
-            .collect()
+    fn order(c: &[IpAddr], local: &[LocalNet]) -> Vec<IpAddr> {
+        rank_addresses(c, local).iter().map(|r| r.addr).collect()
     }
 
     fn lan() -> Vec<LocalNet> {
-        vec![net("vmbr0", "192_0_2_10", 24, Some(1000))]
+        vec![net("vmbr0", ip(192, 0, 2, 10), 24, Some(1000))]
+    }
+
+    fn ula() -> IpAddr {
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1))
+    }
+
+    fn link_local6() -> IpAddr {
+        IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))
     }
 
     #[test]
     fn same_subnet_beats_a_private_lan_elsewhere() {
         assert_eq!(
-            order(&["10_9_9_9", "192_0_2_77"], &lan()),
-            ["192_0_2_77", "10_9_9_9"]
+            order(&[ip(10, 9, 9, 9), ip(192, 0, 2, 77)], &lan()),
+            [ip(192, 0, 2, 77), ip(10, 9, 9, 9)]
         );
     }
 
     #[test]
     fn faster_link_wins_among_direct_addresses() {
         let local = [
-            net("slow", "192_0_2_10", 24, Some(1000)),
-            net("fast", "198_51_100_10", 24, Some(10_000)),
-            net("unknown", "203_0_113_10", 24, None),
+            net("slow", ip(192, 0, 2, 10), 24, Some(1000)),
+            net("fast", ip(198, 51, 100, 10), 24, Some(10_000)),
+            net("unknown", ip(203, 0, 113, 10), 24, None),
         ];
         assert_eq!(
-            order(&["203_0_113_5", "192_0_2_5", "198_51_100_5"], &local),
-            ["198_51_100_5", "192_0_2_5", "203_0_113_5"]
+            order(
+                &[ip(203, 0, 113, 5), ip(192, 0, 2, 5), ip(198, 51, 100, 5)],
+                &local
+            ),
+            [ip(198, 51, 100, 5), ip(192, 0, 2, 5), ip(203, 0, 113, 5)]
         );
     }
 
     #[test]
     fn one_candidate_on_two_shared_subnets_takes_the_fastest_interface() {
         let local = [
-            net("a", "192_0_2_10", 24, Some(1000)),
-            net("b", "192_0_2_11", 25, Some(25_000)),
+            net("a", ip(192, 0, 2, 10), 24, Some(1000)),
+            net("b", ip(192, 0, 2, 11), 25, Some(25_000)),
         ];
-        let r = classify(ip("192_0_2_5"), &local);
+        let r = classify(ip(192, 0, 2, 5), &local);
         assert_eq!(r.via.unwrap().iface, "b");
     }
 
@@ -329,39 +357,39 @@ mod tests {
         assert_eq!(
             order(
                 &[
-                    "fd00~~1",
-                    "100_100_1_1",
-                    "8_8_8_8",
-                    "172_16_5_5",
-                    "192_0_2_9"
+                    ula(),
+                    ip(100, 100, 1, 1),
+                    ip(8, 8, 8, 8),
+                    ip(172, 16, 5, 5),
+                    ip(192, 0, 2, 9)
                 ],
                 &lan()
             ),
             [
-                "192_0_2_9",
-                "172_16_5_5",
-                "8_8_8_8",
-                "100_100_1_1",
-                "fd00~~1"
+                ip(192, 0, 2, 9),
+                ip(172, 16, 5, 5),
+                ip(8, 8, 8, 8),
+                ip(100, 100, 1, 1),
+                ula()
             ]
         );
     }
 
     #[test]
     fn cgnat_range_is_exactly_100_64_to_100_127() {
-        let c = |s| classify(ip(s), &[]).class;
-        assert_eq!(c("100_64_0_1"), AddressClass::Overlay);
-        assert_eq!(c("100_127_255_254"), AddressClass::Overlay);
-        assert_eq!(c("100_63_255_255"), AddressClass::Public);
-        assert_eq!(c("100_128_0_1"), AddressClass::Public);
+        let c = |a, b, c, d| classify(ip(a, b, c, d), &[]).class;
+        assert_eq!(c(100, 64, 0, 1), AddressClass::Overlay);
+        assert_eq!(c(100, 127, 255, 254), AddressClass::Overlay);
+        assert_eq!(c(100, 63, 255, 255), AddressClass::Public);
+        assert_eq!(c(100, 128, 0, 1), AddressClass::Public);
     }
 
     #[test]
     fn a_shared_subnet_can_be_a_tailnet_or_any_range() {
         // On the same subnet counts before the range does, as in the original.
-        let local = [net("ts0", "100_64_0_2", 10, Some(100))];
+        let local = [net("ts0", ip(100, 64, 0, 2), 10, Some(100))];
         assert_eq!(
-            classify(ip("100_64_9_9"), &local).class,
+            classify(ip(100, 64, 9, 9), &local).class,
             AddressClass::SameSubnet
         );
     }
@@ -369,82 +397,105 @@ mod tests {
     #[test]
     fn unroutable_addresses_rank_last_and_are_never_chosen() {
         let all = [
-            "127_0_0_1",
-            "169_254_1_1",
-            "0_0_0_0",
-            "224_0_0_1",
-            "~~1",
-            "fe80~~1",
+            ip(127, 0, 0, 1),
+            ip(169, 254, 1, 1),
+            ip(0, 0, 0, 0),
+            ip(224, 0, 0, 1),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            link_local6(),
         ];
-        let mut c = vec!["8_8_8_8"];
+        let mut c = vec![ip(8, 8, 8, 8)];
         c.extend(all);
-        assert_eq!(order(&c, &lan())[0], "8_8_8_8");
-        let only: Vec<IpAddr> = all.iter().map(|s| ip(s)).collect();
-        assert_eq!(best_address(&only, &lan()), None);
+        assert_eq!(order(&c, &lan())[0], ip(8, 8, 8, 8));
+        assert_eq!(best_address(&all, &lan()), None);
         assert_eq!(best_address(&[], &lan()), None);
-        let mixed = [ip("127_0_0_1"), ip("8_8_8_8")];
-        assert_eq!(best_address(&mixed, &lan()).unwrap().0, ip("8_8_8_8"));
+        let mixed = [ip(127, 0, 0, 1), ip(8, 8, 8, 8)];
+        assert_eq!(best_address(&mixed, &lan()).unwrap().0, ip(8, 8, 8, 8));
     }
 
     #[test]
     fn link_local_ranks_above_loopback() {
         assert_eq!(
-            order(&["127_0_0_1", "169_254_1_1"], &[]),
-            ["169_254_1_1", "127_0_0_1"]
+            order(&[ip(127, 0, 0, 1), ip(169, 254, 1, 1)], &[]),
+            [ip(169, 254, 1, 1), ip(127, 0, 0, 1)]
         );
     }
 
     #[test]
     fn ties_break_on_the_numeric_address_whatever_the_input_order() {
-        let a = ["192_0_2_9", "192_0_2_10", "192_0_2_100"];
-        let want = ["192_0_2_9", "192_0_2_10", "192_0_2_100"];
-        assert_eq!(order(&a, &lan()), want);
+        let a = [ip(192, 0, 2, 9), ip(192, 0, 2, 10), ip(192, 0, 2, 100)];
+        let local = [net("vmbr0", ip(192, 0, 2, 1), 24, Some(1000))];
+        assert_eq!(order(&a, &local), a);
         let mut rev = a;
         rev.reverse();
-        assert_eq!(order(&rev, &lan()), want);
+        assert_eq!(order(&rev, &local), a);
         assert_eq!(
-            order(&["10_0_0_9", "10_0_0_10"], &[]),
-            ["10_0_0_9", "10_0_0_10"]
+            order(&[ip(10, 0, 0, 9), ip(10, 0, 0, 10)], &[]),
+            [ip(10, 0, 0, 9), ip(10, 0, 0, 10)]
         );
     }
 
     #[test]
     fn duplicates_collapse() {
-        assert_eq!(order(&["192_0_2_5", "192_0_2_5"], &lan()), ["192_0_2_5"]);
+        assert_eq!(
+            order(&[ip(192, 0, 2, 5), ip(192, 0, 2, 5)], &lan()),
+            [ip(192, 0, 2, 5)]
+        );
     }
 
     #[test]
     fn a_zero_prefix_interface_claims_nothing() {
-        let local = [net("odd", "192_0_2_10", 0, Some(1000))];
-        assert_eq!(classify(ip("8_8_8_8"), &local).class, AddressClass::Public);
+        let local = [net("odd", ip(192, 0, 2, 10), 0, Some(1000))];
+        assert_eq!(classify(ip(8, 8, 8, 8), &local).class, AddressClass::Public);
     }
 
     #[test]
-    fn host_prefix_matches_only_itself() {
-        let local = [net("p2p", "192_168_1_10", 32, Some(1000))];
+    fn a_host_prefix_interface_claims_only_its_own_address() {
+        let local = [net("p2p", ip(192, 168, 1, 10), 32, Some(1000))];
+        // Its own address is never a destination; the neighbour is routed.
         assert_eq!(
-            classify(ip("192_168_1_10"), &local).class,
-            AddressClass::SameSubnet
+            classify(ip(192, 168, 1, 10), &local).class,
+            AddressClass::Own
         );
         assert_eq!(
-            classify(ip("192_168_1_11"), &local).class,
+            classify(ip(192, 168, 1, 11), &local).class,
             AddressClass::PrivateLan
         );
     }
 
     #[test]
+    fn a_shared_nat_bridge_address_is_never_the_peer() {
+        // Both hosts use the same NAT-bridge recipe: one private /24 bridge
+        // with the same address on each, and it reports no link speed.
+        let nat = ip(10, 10, 10, 1);
+        let local = [
+            net("vmbr0", ip(192, 0, 2, 10), 24, None),
+            net("vmbr1", nat, 24, None),
+        ];
+        let peer = ip(192, 0, 2, 20);
+        let (best, why) = best_address(&[peer, nat], &local).unwrap();
+        assert_eq!(best, peer);
+        assert!(why.contains("same subnet"), "{why}");
+        assert!(!why.contains(&format!("preferred over {nat}")), "{why}");
+        // When that is all the peer offers there is nothing to reach it on.
+        assert_eq!(best_address(&[nat], &local), None);
+        assert_eq!(classify(nat, &local).class, AddressClass::Own);
+        assert!(!AddressClass::Own.is_routable());
+    }
+
+    #[test]
     fn mapped_ipv4_is_ranked_as_ipv4() {
-        assert_eq!(
-            classify(ip("~~ffff~192_0_2_5"), &lan()).class,
-            AddressClass::SameSubnet
-        );
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 5).to_ipv6_mapped());
+        assert_eq!(classify(mapped, &lan()).class, AddressClass::SameSubnet);
+        let own = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped());
+        assert_eq!(classify(own, &lan()).class, AddressClass::Own);
     }
 
     #[test]
     fn reason_names_the_interface_speed_and_what_it_beat() {
-        let c = [ip("100_100_1_1"), ip("192_0_2_5"), ip("10_1_1_1")];
+        let c = [ip(100, 100, 1, 1), ip(192, 0, 2, 5), ip(10, 1, 1, 1)];
         let (addr, why) = best_address(&c, &lan()).unwrap();
-        assert_eq!(addr, ip("192_0_2_5"));
+        assert_eq!(addr, ip(192, 0, 2, 5));
         assert!(why.contains("same subnet"), "{why}");
         assert!(
             why.contains("vmbr0") && why.contains("192.0.2.0/24"),
@@ -452,11 +503,7 @@ mod tests {
         );
         assert!(why.contains("1000 Mb/s"), "{why}");
         assert!(
-            why.contains(
-                "preferred over 10_1_1_1, 100_100_1_1"
-                    .replace('_', ".")
-                    .as_str()
-            ),
+            why.contains(&format!("preferred over {}, {}", c[2], c[0])),
             "{why}"
         );
         assert!(!why.contains("tie"), "{why}");
@@ -464,27 +511,27 @@ mod tests {
 
     #[test]
     fn reason_says_when_speed_is_unknown_and_when_it_was_a_tie() {
-        let local = [net("br", "192_0_2_10", 24, None)];
-        let c = [ip("192_0_2_6"), ip("192_0_2_5")];
+        let local = [net("br", ip(192, 0, 2, 10), 24, None)];
+        let c = [ip(192, 0, 2, 6), ip(192, 0, 2, 5)];
         let (addr, why) = best_address(&c, &local).unwrap();
-        assert_eq!(addr, ip("192_0_2_5"));
+        assert_eq!(addr, ip(192, 0, 2, 5));
         assert!(why.contains("link speed unknown"), "{why}");
         assert!(why.contains("tie on class and speed"), "{why}");
         // No other candidates: nothing to be preferred over.
-        let (_, why) = best_address(&[ip("8_8_8_8")], &[]).unwrap();
+        let (_, why) = best_address(&[ip(8, 8, 8, 8)], &[]).unwrap();
         assert_eq!(
             why,
-            "8_8_8_8: public or other IPv4 address".replace('_', ".")
+            format!("{}: public or other IPv4 address", ip(8, 8, 8, 8))
         );
     }
 
     #[test]
     fn a_known_faster_link_beats_an_unknown_one_even_with_a_higher_address() {
         let local = [
-            net("a", "192_0_2_10", 24, None),
-            net("b", "198_51_100_10", 24, Some(1000)),
+            net("a", ip(192, 0, 2, 10), 24, None),
+            net("b", ip(198, 51, 100, 10), 24, Some(1000)),
         ];
-        let c = [ip("192_0_2_5"), ip("198_51_100_200")];
-        assert_eq!(best_address(&c, &local).unwrap().0, ip("198_51_100_200"));
+        let c = [ip(192, 0, 2, 5), ip(198, 51, 100, 200)];
+        assert_eq!(best_address(&c, &local).unwrap().0, ip(198, 51, 100, 200));
     }
 }

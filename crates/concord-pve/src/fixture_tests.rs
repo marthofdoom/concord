@@ -415,7 +415,7 @@ async fn read_calls_decode_every_captured_response() {
             let st = m.node_status(&n.node).await.unwrap();
             assert!(st.memory.total >= st.memory.used);
             assert!(st.pveversion.contains(&s.pve_version), "{}", st.pveversion);
-            assert_eq!(st.loadavg.len(), 3);
+            assert_eq!(st.loadavg.as_ref().map(Vec::len), Some(3));
 
             let stores = m.node_storages(&n.node).await.unwrap();
             assert!(!stores.is_empty());
@@ -585,7 +585,9 @@ async fn stop_task_sends_delete_and_nothing_else() {
     assert_eq!(calls[0].path, path);
     assert!(calls[0].params.is_empty());
 
-    // A task PVE no longer has, or a refusal, is an error, not success.
+    // A refusal, or a task whose log is gone (400 "no such task"), is an error.
+    // Success only means the task is not running any more: PVE answers `null`
+    // for a finished task too, so Ok is not proof that this call stopped it.
     let m = MockPve::new().on_err(
         Method::Delete,
         &path,
@@ -618,4 +620,59 @@ async fn permissions_without_a_path_sends_no_query() {
     assert!(p.has("/", "Sys.Audit"));
     // Held without propagating still counts as held.
     assert!(p.has("/vms/101", "VM.Audit"));
+}
+
+#[tokio::test]
+async fn node_status_needs_only_memory_cpu_and_version() {
+    // Hand-written, not captured: an older release without the informational
+    // sub-objects must still decode, so preflight is not lost with them.
+    let m = MockPve::new().on(
+        Method::Get,
+        "/nodes/node1/status",
+        json!({"cpu": 0.5, "memory": {"free": 1, "total": 4, "used": 3},
+               "pveversion": "pve-manager/9.0.0/abc"}),
+    );
+    let st = m.node_status("node1").await.unwrap();
+    assert!(st.boot_info.is_none() && st.current_kernel.is_none() && st.cpuinfo.is_none());
+    assert!(st.rootfs.is_none() && st.loadavg.is_none());
+    // The planning fields stay required.
+    let m = MockPve::new().on(
+        Method::Get,
+        "/nodes/node1/status",
+        json!({"cpu": 0.5, "pveversion": "x"}),
+    );
+    assert!(matches!(
+        m.node_status("node1").await,
+        Err(PveError::Decode(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_empty_guest_list_is_a_valid_answer() {
+    // Hand-written, not captured: a fresh node lists no guests (`[]`). No
+    // committed capture has this shape any more, so it is pinned here.
+    let m = MockPve::new()
+        .on(Method::Get, "/nodes/node1/qemu", json!([]))
+        .on(Method::Get, "/nodes/node1/lxc", json!([]));
+    for kind in ["qemu", "lxc"] {
+        let v = m
+            .request(Method::Get, &format!("/nodes/node1/{kind}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(v, json!([]));
+    }
+}
+
+#[test]
+fn synthesised_task_log_lines_are_not_real_output() {
+    // PVE answers these with HTTP 200 (PVE::Tools::dump_logfile).
+    let line = |n, t: &str| TaskLogLine { n, t: t.into() };
+    assert!(real_log_lines(&[line(1, "no content")]).is_empty());
+    assert!(
+        real_log_lines(&[line(1, "unable to open file - No such file or directory")]).is_empty()
+    );
+    // A real log that happens to say the same thing is kept when it has more lines.
+    let real = [line(1, "no content"), line(2, "TASK OK")];
+    assert_eq!(real_log_lines(&real), real);
+    assert!(real_log_lines(&[]).is_empty());
 }

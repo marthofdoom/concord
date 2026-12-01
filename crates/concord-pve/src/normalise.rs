@@ -525,7 +525,8 @@ fn vmid_spans(s: &str) -> Vec<(usize, usize)> {
         "CT ",
         "vm/",
         "ct/",
-        // A task log's first line: `starting new backup job: vzdump 101 ...`.
+        // A task log's first line: `starting new backup job: vzdump 101 102 ...`.
+        // Further ids of the list are picked up below as a chain.
         "vzdump ",
         // ACL paths: `/vms/101`, as in `access/permissions`.
         "vms/",
@@ -533,6 +534,9 @@ fn vmid_spans(s: &str) -> Vec<(usize, usize)> {
     let b = s.as_bytes();
     let mut v = Vec::new();
     let mut i = 0;
+    // End of the last id in a `vzdump A B C` list, so the next one that
+    // follows after a single space is a guest id too.
+    let mut chain_end: Option<usize> = None;
     while i < b.len() {
         if !b[i].is_ascii_digit() {
             i += 1;
@@ -546,11 +550,17 @@ fn vmid_spans(s: &str) -> Vec<(usize, usize)> {
         if !(3..=9).contains(&(i - start)) || b[start] == b'0' {
             continue;
         }
+        let list_prefix = s[..start]
+            .strip_suffix("vzdump ")
+            .is_some_and(|rest| !rest.ends_with(|c: char| c.is_ascii_alphanumeric()));
+        let in_chain = start > 0 && chain_end == Some(start - 1) && b[start - 1] == b' ';
         let prefixed = BEFORE.iter().any(|p| {
             s[..start]
                 .strip_suffix(p)
                 .is_some_and(|rest| !rest.ends_with(|c: char| c.is_ascii_alphanumeric()))
         });
+        chain_end = (list_prefix || in_chain).then_some(i);
+        let prefixed = prefixed || in_chain;
         let volume_dir = start >= 2
             && b[start - 1] == b':'
             && b[start - 2].is_ascii_alphanumeric()
@@ -793,6 +803,34 @@ mod tests {
         assert!(!all.contains("9001"), "{all}");
         assert_eq!(es[0].path, "/nodes/node1/qemu/101/config");
         assert_eq!(es[1..], before[1..]);
+    }
+
+    #[test]
+    fn vzdump_job_line_renumbers_every_id_of_the_list() {
+        let line = "starting new backup job: vzdump 4242 4343 4444 --mode snapshot --exclude 4545";
+        let hit: Vec<&str> = vmid_spans(line).iter().map(|&(a, b)| &line[a..b]).collect();
+        assert_eq!(hit, ["4242", "4343", "4444"]);
+        // A number after the options is not part of the list.
+        assert!(vmid_spans("vzdump --mode 4242").is_empty());
+
+        let mut es = vec![
+            entry("/nodes/node1/qemu", json!([{"vmid": 4242}, {"vmid": 4343}])),
+            entry(
+                "/nodes/node1/tasks/UPID%3Anode1%3A00000001%3A00000001%3A00000001%3Avzdump%3A%3Aroot%40pam%3A/log",
+                json!([{"n": 1, "t": line}]),
+            ),
+        ];
+        normalise(&mut es);
+        let log = es[1].result.as_ref().unwrap()[0]["t"].as_str().unwrap();
+        // Fresh ids in order of first sight; the guest list agrees on the first.
+        assert!(log.contains("vzdump 9101 9102 9103 --mode"), "{log}");
+        assert_eq!(es[0].result.as_ref().unwrap()[0]["vmid"], 9101);
+        for real in ["4242", "4343", "4444"] {
+            assert!(!log.contains(real), "{log}");
+        }
+        let mut again = es.clone();
+        normalise(&mut again);
+        assert_eq!(es, again);
     }
 
     #[test]

@@ -140,7 +140,9 @@ Captured (PVE 9.2.11, 9.2.21, 9.2.28):
 - **Pools:** `/pools` lists `{poolid, comment}`; `/pools/{id}` adds `members` holding full
   resource objects (so a guest's pool is not on the guest).
 - **A fresh node has empty `/pools`, `/nodes/{n}/qemu` and `/lxc`** (`[]`), which is a shape
-  too; the 9.2.28 set is exactly that.
+  too. The 9.2.28 set once was exactly that; since the recapture with scratch guests it has
+  none of the three empty. Only the 9.2.11 `pools.json` is still `[]`; the empty guest list
+  is pinned by a hand-written test (`an_empty_guest_list_is_a_valid_answer`), not a capture.
 
 ## Migration reads (`src/reads.rs`)
 
@@ -148,11 +150,20 @@ Typed calls on `PveApi`: `node_status`, `node_storages`, `node_bridges`,
 `qemu_status`, `lxc_status`, `task_log`, `permissions`, `stop_task`. Fields were
 checked against pve-manager 9.2's `apidoc.js` and against 9.2.28 responses.
 
+- **Node status is decoded leniently:** only `memory`, `cpu` and `pveversion` are required
+  (what planning uses); `boot-info`, `current-kernel`, `cpuinfo`, `rootfs`, `loadavg` are
+  `Option`. Several schema-required fields are `Option` on purpose (`memory.available`, `ha`).
 - **Observed, not in the schema:** a node's `uptime`, `swap`, `ksm`; QEMU and LXC
   `ha.managed`; LXC `pressurecpufull`. All are `Option`.
 - **PSI wire shapes differ:** QEMU sends pressure as numbers, LXC as strings
   (`"0.00"`). The schema says number for both. The types accept either, and
   absence (hosts before 9.2).
+- **`stop_task` semantics (read from pve-manager source, not observed):**
+  `API2/Tasks.pm` answers 400 `no such task` when the log file is missing, then
+  `RESTEnvironment::check_worker($upid, 1)` kills the process group if the task runs and
+  returns 0 if it does not. A finished or failed task is therefore **success without
+  effect**, and no log is ever deleted. `Ok` means "not running any more", not "this call
+  stopped it"; the caller reads the task status.
 - **Not captured:** `DELETE /nodes/{n}/tasks/{upid}` (`stop_task`). It is a write,
   so the capture cannot run it and nothing here ever has; it is tested against
   the mock only. Whether stopping a `remote_migrate` runs PVE's own cleanup is
@@ -161,10 +172,17 @@ checked against pve-manager 9.2's `apidoc.js` and against 9.2.28 responses.
   of the host) and with `userid`. The fixture is the `path=/vms/N` form, the one
   preflight uses. The map value is PVE's propagate flag (docs: "privilege" =>
   "propagate boolean"), so presence of the key is what `Permissions::has` tests.
+- **Task log synthesised lines:** `PVE::Tools::dump_logfile` returns `[{n:1, t:"no content"}]`
+  for an empty log and `[{n:1, t:"unable to open file - ..."}]` (HTTP 200) when the file
+  cannot be opened. `real_log_lines` drops them; callers must not read them as output.
 - **Task log:** `limit` 0 means "to the end" in PVE, not "none". The response
   envelope also carries `total`, which `PveApi::request` does not return; a
   caller pages until a short or empty page. Task-log wall-clock stamps are
   normalised to one fixed time.
+- **Bridges are privilege-filtered:** PVE drops every bridge, OVS bridge and SDN vnet the
+  caller lacks `SDN.Audit` or `SDN.Use` on (the bridge's path under the SDN zones; `Network.pm`,
+  `SDN.pm` `get_local_vnets`); only `root@pam` is exempt. `[]` means "unknown, check the
+  token's privileges", never "the node has no bridge".
 - **Bridges:** `type=any_bridge` also lists SDN vnets (`type` is `vnet`); the
   fixture estate has only `vmbr0`, so the vnet shape is read from the schema,
   not observed.

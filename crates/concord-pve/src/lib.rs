@@ -48,8 +48,9 @@ pub use mock::{Call, MockPve};
 #[cfg(any(test, feature = "capture"))]
 pub use normalise::normalise;
 pub use reads::{
-    BootInfo, CpuInfo, DiskUsage, GuestRunState, HaInfo, KernelInfo, Ksm, LxcStatus, MemoryUsage,
-    NetworkIface, NodeStatusInfo, Permissions, Pressure, QemuStatus, StorageInfo, TaskLogLine,
+    real_log_lines, BootInfo, CpuInfo, DiskUsage, GuestRunState, HaInfo, KernelInfo, Ksm,
+    LxcStatus, MemoryUsage, NetworkIface, NodeStatusInfo, Permissions, Pressure, QemuStatus,
+    StorageInfo, TaskLogLine,
 };
 #[cfg(any(test, feature = "capture"))]
 pub use sanitize::{Leak, LeakScanner, Sanitizer, ESTATE_DIGESTS_ENV};
