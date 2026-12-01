@@ -1142,3 +1142,128 @@ fn an_uncontested_txg_ordered_record_still_force_exports_the_stale_host() {
     assert_eq!(rec.contested, None);
     assert!(should_force_export(Some(&answer(&rec, 3)), "f", 3));
 }
+
+fn keep(host: &str) -> ContestDecision {
+    ContestDecision::Operator {
+        keep_hostid: host.into(),
+        keep_host: format!("host-{host}"),
+        by: "op".into(),
+    }
+}
+
+#[test]
+fn resolve_to_a_host_without_txg_does_not_let_the_loser_reclaim_it() {
+    // A owns at 70; A's txg-80 report is still pending; B imports at 90 without a txg.
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Normal, 1, 100, 70));
+    assert_eq!(
+        rec.apply(&report_no_txg("b", ImportKind::Forced, 1, 200)),
+        ApplyOutcome::Unordered
+    );
+    assert!(rec.resolve(keep("b"), 300));
+    assert_eq!((rec.owner_hostid.as_str(), rec.owner_txg), ("b", None));
+    // A's late 80 is not an uncontested owner change.
+    assert_eq!(
+        rec.apply(&report("a", ImportKind::Normal, 2, 150, 80)),
+        ApplyOutcome::Unordered
+    );
+    assert_eq!(rec.owner_hostid, "b");
+    assert!(rec.contested.is_some());
+    for h in ["a", "b"] {
+        assert!(!should_force_export(Some(&answer(&rec, 2)), h, 1), "{h}");
+    }
+}
+
+#[test]
+fn the_kept_hosts_first_report_after_resolve_sets_owner_txg() {
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Normal, 1, 100, 70));
+    rec.apply(&report_no_txg("b", ImportKind::Forced, 1, 200));
+    assert!(rec.resolve(keep("b"), 300));
+    assert_eq!(
+        rec.apply(&report("b", ImportKind::Forced, 2, 310, 90)),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(rec.owner_txg, Some(90));
+    // A's 80 is now below the owner's txg.
+    assert_eq!(
+        rec.apply(&report("a", ImportKind::Normal, 2, 150, 80)),
+        ApplyOutcome::Ignored
+    );
+    assert_eq!(rec.owner_hostid, "b");
+    assert!(should_force_export(Some(&answer(&rec, 2)), "a", 2));
+    assert!(!should_force_export(Some(&answer(&rec, 2)), "b", 2));
+}
+
+#[test]
+fn resolve_takes_owner_txg_from_the_kept_hosts_own_report() {
+    // No-txg record, B reports 80, then resolve keeps B: owner_txg is B's 80.
+    let mut rec = contested_spot2();
+    assert!(rec.resolve(keep("b"), 500));
+    assert_eq!(rec.owner_txg, Some(80));
+    // A's lower txg cannot reclaim; a higher one legitimately can.
+    assert_eq!(
+        rec.apply(&report("a", ImportKind::Normal, 2, 300, 75)),
+        ApplyOutcome::Ignored
+    );
+    assert_eq!(rec.owner_hostid, "b");
+    assert!(rec.contested.is_none());
+    assert_eq!(
+        rec.apply(&report("a", ImportKind::Forced, 3, 400, 81)),
+        ApplyOutcome::Applied
+    );
+}
+
+#[test]
+fn a_lost_host_cannot_reclaim_with_a_txg_below_the_kept_hosts_latest() {
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Normal, 1, 100, 70));
+    // Split brain at 70; B then reports 85 (a different host, higher: B becomes owner).
+    rec.apply(&report("b", ImportKind::Forced, 1, 200, 70));
+    assert_eq!(
+        rec.apply(&report("b", ImportKind::Forced, 2, 210, 85)),
+        ApplyOutcome::Applied
+    );
+    // A reports 78: ignored, but recorded as its latest; resolve then keeps B at 85.
+    rec.apply(&report("a", ImportKind::Normal, 2, 220, 78));
+    assert_eq!(rec.contested.as_ref().unwrap().host_txgs["a"], 78);
+    assert!(rec.resolve(keep("b"), 300));
+    assert_eq!(rec.owner_txg, Some(85));
+    for t in [70, 78, 84, 85] {
+        let before = rec.clone();
+        let o = rec.apply(&report("a", ImportKind::Normal, 3, 400, t));
+        assert_ne!(o, ApplyOutcome::Applied, "txg {t}");
+        assert_eq!(rec.owner_hostid, "b", "txg {t}");
+        assert_eq!(rec.owner_txg, before.owner_txg, "txg {t}");
+    }
+    // Resolve to the host that had the LOWER txg: owner_txg is that host's, so the other host's
+    // higher report (not lower) is the only way back.
+    let mut r2 = PoolOwnership::from_report(&report("a", ImportKind::Normal, 1, 100, 70));
+    r2.apply(&report("b", ImportKind::Forced, 1, 200, 70));
+    r2.apply(&report("b", ImportKind::Forced, 2, 210, 85));
+    assert!(r2.resolve(keep("a"), 300));
+    assert_eq!(r2.owner_txg, Some(70));
+    assert_eq!(
+        r2.apply(&report("b", ImportKind::Forced, 3, 400, 85)),
+        ApplyOutcome::Applied,
+        "higher than the kept host's txg is a genuine later import"
+    );
+}
+
+#[test]
+fn a_new_owner_during_a_contest_can_be_kept() {
+    let mut rec = PoolOwnership::from_report(&report("a", ImportKind::Normal, 1, 100, 70));
+    assert_eq!(
+        rec.apply(&report("b", ImportKind::Forced, 1, 200, 70)),
+        ApplyOutcome::SplitBrain
+    );
+    assert_eq!(
+        rec.apply(&report("c", ImportKind::Forced, 1, 300, 90)),
+        ApplyOutcome::Applied
+    );
+    let c = rec.contested.as_ref().expect("still contested");
+    assert_eq!(c.hosts, ["a", "b", "c"]);
+    assert_eq!(rec.owner_hostid, "c");
+    assert!(rec.resolve(keep("c"), 400));
+    assert_eq!(rec.owner_hostid, "c");
+    assert_eq!(rec.owner_txg, Some(90));
+    assert_eq!(rec.previous_hostid.as_deref(), Some("a"));
+    assert!(rec.contested.is_none());
+}

@@ -330,14 +330,19 @@ a report with `PoolOwnership::apply(report) -> ApplyOutcome`, for every report, 
   nothing, and a record that has no txg takes its owner's first txg. A pool with no record yet takes the first
   report as it comes.
 
-**Contested pools.** `PoolOwnership.contested` is `{since, reason: unordered|split_brain|no_txg_record, hosts}`
-(`hosts` are the hostids: the owner on record and every host that reported against it). While it is set,
+**Contested pools.** `PoolOwnership.contested` is `{since, reason: unordered|split_brain|no_txg_record, hosts, host_txgs}`
+(`hosts` are the hostids: the owner on record, every host that reported against it, and a host that became
+owner by a higher txg while contested; `host_txgs` maps each of them to the highest txg it reported, absent
+when it never reported one). While it is set,
 `should_force_export` is false for every host: no agent force-exports the pool, the asking host's included and
 the recorded owner's. The controller's alert for the pool stays open
 and names every host in `hosts`; the agents do nothing. A later higher-txg report still orders the owner but
 never clears the contest. Only an explicit decision does, through `PoolOwnership::resolve(decision)`: an
 operator's call (`keep_hostid`, `by`) or fence evidence (a confirmed fence record `id` for `fenced_hostid`, with
-`keep_hostid` keeping the pool). The kept host must be one of the contested hosts. The decision is recorded on
+`keep_hostid` keeping the pool). The kept host must be one of the contested hosts. When the owner changes, `owner_txg` becomes the kept
+host's latest reported txg from `host_txgs` (absent if it never reported one), never the loser's: a late
+report from the host that lost is then ordered against the kept host's txg, so it cannot take the pool back
+unless its txg is higher, and without a comparable txg it contests the pool again. The decision is recorded on
 the record (`resolved: {contest, decision, at}`) and the previous owner is ineligible until it confirms, as for
 any owner change. Force-export stays possible only for a clear, txg-ordered, uncontested record naming another
 owner. The route that carries a decision is open for C3/C8.
@@ -361,7 +366,7 @@ only be higher than the import's own, which does not change who imported later.
 **Stale-host guard.** The real USB hazard is disks returning to a host that still has the pool imported or
 SUSPENDED after a cable pull while another host wrote to it. Ownership is a **controller-side record**,
 `concord_core::appliance::PoolOwnership`, in the controller's state store keyed by pool guid:
-`{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed, owner_txg, contested, resolved}` (`at` is information only; `owner_txg` is the pool txg of the import that made the owner, absent when its report had none; `contested` and `resolved` are described above). The board keeps no
+`{owner_hostid, owner_host, previous_hostid, previous_host, at, previous_confirmed, owner_txg, contested, resolved}` (`at` is information only; `owner_txg` is the pool txg of the import that made the owner, or the kept host's latest reported txg after a contest is resolved to it, absent when it has none; `contested` and `resolved` are described above). The board keeps no
 marker and serves none. "Taken over elsewhere" means the record's `owner_hostid` differs from the asking
 host's hostid. Every import, normal or forced (on a board or on a PVE host's agent), reaches the record as an
 import report applied with `PoolOwnership::apply`, so a reverse migration (the board imports the exported pool

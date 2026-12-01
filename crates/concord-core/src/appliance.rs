@@ -945,6 +945,9 @@ pub struct PoolOwnership {
     /// The previous host reported the pool is not imported there.
     pub previous_confirmed: bool,
     /// The pool's txg at that import; `None` when the report that created the record had none.
+    /// When `resolve` moves the owner it is the kept host's latest reported txg (`None` if that
+    /// host never reported one, so its next report with a txg sets it and any other host's report
+    /// is `Unordered` meanwhile).
     pub owner_txg: Option<u64>,
     /// Set when ownership cannot be told from the reports; see [`Contest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -975,8 +978,14 @@ pub struct Contest {
     /// The `at` of the report that opened it; information only.
     pub since: u64,
     pub reason: ContestReason,
-    /// Hostids involved: the owner on record and every host that reported against it.
+    /// Hostids involved: the owner on record, every host that reported against it, and any host
+    /// that became owner by a higher txg while contested.
     pub hosts: Vec<String>,
+    /// The highest txg each host in `hosts` has reported (absent: it never reported one). It
+    /// becomes the record's `owner_txg` when [`PoolOwnership::resolve`] keeps that host, so a late
+    /// report from the host that lost is ordered against the kept host's txg, not its own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_txgs: BTreeMap<String, u64>,
 }
 
 /// What ends a contest: an operator's call, or fence evidence for the host that loses the pool.
@@ -1047,18 +1056,40 @@ impl PoolOwnership {
             ApplyOutcome::Unordered if self.owner_txg.is_none() => ContestReason::NoTxgRecord,
             ApplyOutcome::Unordered => ContestReason::Unordered,
             ApplyOutcome::SplitBrain => ContestReason::SplitBrain,
-            _ => return outcome,
+            _ => {
+                self.note_contest_txg(report);
+                return outcome;
+            }
         };
         let owner = self.owner_hostid.clone();
+        let owner_txg = self.owner_txg;
         let c = self.contested.get_or_insert_with(|| Contest {
             since: report.at,
             reason,
-            hosts: vec![owner],
+            hosts: vec![owner.clone()],
+            host_txgs: owner_txg.map(|t| (owner, t)).into_iter().collect(),
         });
         if !c.hosts.contains(&report.hostid) {
             c.hosts.push(report.hostid.clone());
         }
+        self.note_contest_txg(report);
         outcome
+    }
+
+    /// While contested: keep every contested host's latest txg, and add a host that just became
+    /// owner (a higher txg orders the owner during a contest) so `resolve` can keep it.
+    fn note_contest_txg(&mut self, report: &ImportReport) {
+        let owner = self.owner_hostid.clone();
+        let Some(c) = &mut self.contested else {
+            return;
+        };
+        if !c.hosts.contains(&owner) {
+            c.hosts.push(owner);
+        }
+        if let (Some(t), true) = (report.txg, c.hosts.contains(&report.hostid)) {
+            let e = c.host_txgs.entry(report.hostid.clone()).or_insert(t);
+            *e = (*e).max(t);
+        }
     }
 
     /// End a contest by an explicit decision, recording it. The kept host must be one of the
@@ -1090,6 +1121,7 @@ impl PoolOwnership {
             return false;
         }
         if keep != self.owner_hostid {
+            self.owner_txg = c.host_txgs.get(&keep).copied();
             self.previous_hostid = Some(std::mem::replace(&mut self.owner_hostid, keep));
             self.previous_host = Some(std::mem::replace(&mut self.owner_host, keep_host));
             self.previous_confirmed = false;
