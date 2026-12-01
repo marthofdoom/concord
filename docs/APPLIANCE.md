@@ -129,22 +129,27 @@ certificate fingerprint recorded at enrolment.
   from a timer (the controller pauses a running scrub before any OS update).
 - **The daemon imports pools itself**, at boot for the pools listed as expected
   and on request through the API, always by `/dev/disk/by-id` with the altroot
-  `/pool` and no cache file. Nothing is forced without evidence, upgraded or changed: no
+  `/pool` and no cache file. Nothing is upgraded or changed: no
   pool or dataset property is touched, so a pool exported from the appliance
   imports back on its old host unchanged. An import is refused when a disk is
-  missing, the pool uses a feature the appliance's ZFS lacks, it carries a
-  deduplication table (fatal on this little RAM), or it was not cleanly
-  exported and its last importer was a different host. A pool this board
+  missing, the pool uses a feature the appliance's ZFS lacks, or it carries a
+  deduplication table (fatal on this little RAM); the plain import also refuses
+  a pool that was not cleanly exported and was last imported by a different host,
+  and never uses `-f`. A pool this board
   imported last comes back normally after a power cut, as ZFS itself allows
   without `-f`; the agent exports every pool it imported when it stops. A clean
   export is preferred, never a precondition, since a failed host cannot export:
   a foreign pool left imported is brought in by the tier-A takeover route
-  (`zpool import -f`). A pool whose every disk is USB cannot be cabled to two
-  hosts at once, so it needs one confirmation and no fence evidence, and the
-  board imports it by itself at boot (unless fenced), so moving the cable is
-  the migration; a pool more than one host can reach needs fence evidence
-  and is never forced unattended. A stale-host guard keeps a host that still
-  holds the pool from taking it back (APPLIANCE-API.md).
+  (`zpool import -f`), which applies every import refusal too. A pool whose
+  every disk is USB cannot be cabled to two hosts at once, so its takeover needs
+  one confirmation and no fence evidence; at boot the daemon forces such a pool
+  itself only when it is listed as expected and the board is not fenced, so
+  moving the cable is the migration, and it reports the forced import on the
+  node card for the controller to record. Any other foreign pool is reported,
+  never imported. A pool more than one host can reach needs fence evidence and
+  is never forced unattended. Pool ownership is the controller's record, and a
+  host that still holds a pool another host took over is told to drop it
+  (APPLIANCE-API.md).
 - Datasets therefore mount under `/pool/<their own mountpoint>`. `/pool` is a
   small memory-backed mount in the image, so ZFS can create the mountpoints on
   the read-only root. A guest's binds name a dataset by identity, never by path.
@@ -240,11 +245,14 @@ container or a VM.
   node card the appliance serves. The orchestration itself is a later piece of
   work.
 - **The fence record lives on the board.** Before any twin starts, the
-  controller writes `/state/concord/fenced` through the action API
-  (`POST /v1/appliance/fence`, reason, controller id, time) whenever the board
-  is reachable. At every boot, before it imports a pool or starts a guest, the
+  controller fences the board through the action API (`POST
+  /v1/appliance/fence`, reason, controller id) whenever it is reachable. That
+  is an action, not a flag: the board shuts its guests down and exports its
+  pools, then writes `/state/concord/fenced` with the time, and the fallback
+  preflight accepts the fence only when that task completed (an unreachable
+  board needs the owner's explicit off or unplugged confirmation). At every boot, before it imports a pool or starts a guest, the
   daemon asks the controllers in its allow list whether it is fenced and keeps
-  a "fenced" answer; if none answers, the local record decides. While fenced it
+  a "fenced" answer, never clearing a local record on "not fenced"; if none answers, the local record decides. While fenced it
   imports nothing and starts nothing but still serves reads and reports
   `fenced` on the node card. Only an admin unfence (`POST
   /v1/appliance/unfence`, after the reverse migration) clears it. The boot

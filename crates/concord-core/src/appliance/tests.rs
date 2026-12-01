@@ -593,14 +593,216 @@ fn importable_pool_import_state_and_takeover_request() {
     .unwrap();
     assert!(s.single_attach);
     let pool: Pool = serde_json::from_str(
-        r#"{"name":"t","guid":"1","state":"SUSPENDED","taken_over_by":"other-host"}"#,
+        r#"{"name":"t","guid":"1","state":"ONLINE","taken_over_from":{"hostid":"a1","host":"old","at":5}}"#,
     )
     .unwrap();
-    assert_eq!(pool.taken_over_by.as_deref(), Some("other-host"));
+    let from = pool.taken_over_from.unwrap();
+    assert_eq!(
+        (from.hostid.as_str(), from.host.as_str(), from.at),
+        ("a1", "old", 5)
+    );
     for e in [
         serde_json::json!({"kind": "owner_confirmation", "token": "t"}),
         serde_json::json!({"kind": "old_host_not_imported"}),
     ] {
         serde_json::from_value::<TakeoverEvidence>(e).unwrap();
     }
+}
+
+// --- §17 rules -------------------------------------------------------------------------------
+
+fn rebooting(target: SlotId) -> UpdateRecord {
+    serde_json::from_value(serde_json::json!({
+        "id": "u1", "version": "2", "target_slot": target.to_string(), "state": "rebooting"
+    }))
+    .unwrap()
+}
+
+fn st(text: &str) -> BootctlStatus {
+    BootctlStatus::from_text(text).unwrap()
+}
+
+#[test]
+fn reconcile_waits_until_the_boot_is_settled() {
+    // Fixture 2: the target's own trial boot, unconfirmed (old slot still active).
+    let rec = rebooting(SlotId::A);
+    assert_eq!(reconcile_update(&rec, &st(TRIAL_BOOT), false, false), None);
+    // Fixture 4: mid-trial after an auto-switch; also not resolved yet.
+    let rec_b = rebooting(SlotId::B);
+    assert_eq!(
+        reconcile_update(&rec_b, &st(AUTOSWITCH_TRIAL_B), false, false),
+        None
+    );
+    // Settled by the deadline plus grace alone resolves it.
+    assert!(reconcile_update(&rec_b, &st(AUTOSWITCH_TRIAL_B), false, true).is_some());
+}
+
+#[test]
+fn reconcile_only_touches_rebooting_records() {
+    let mut rec = rebooting(SlotId::A);
+    rec.state = UpdateState::Installed;
+    assert_eq!(reconcile_update(&rec, &st(NORMAL), true, true), None);
+}
+
+#[test]
+fn reconcile_order_fixture_5_is_auto_switched_exactly() {
+    // Booted A, last_trial_failed=B, auto_switched=yes: matches both the auto_switched and the
+    // rolled_back rule; auto_switched wins.
+    let rec = rebooting(SlotId::B);
+    assert_eq!(
+        reconcile_update(&rec, &st(AFTER_AUTOSWITCH), true, false),
+        Some(UpdateState::AutoSwitched)
+    );
+}
+
+#[test]
+fn reconcile_succeeded_rolled_back_and_failed() {
+    // Target A confirmed active (status of a normal boot on A).
+    assert_eq!(
+        reconcile_update(&rebooting(SlotId::A), &st(NORMAL), true, false),
+        Some(UpdateState::Succeeded)
+    );
+    // Rolled back without an auto-switch: old slot A booted, target B failed.
+    let rolled = AFTER_AUTOSWITCH.replace("auto_switched=yes", "auto_switched=no");
+    assert_eq!(
+        reconcile_update(&rebooting(SlotId::B), &st(&rolled), true, false),
+        Some(UpdateState::RolledBack)
+    );
+    // Nothing matches: the old slot booted and no trial failed is recorded.
+    assert_eq!(
+        reconcile_update(&rebooting(SlotId::B), &st(NORMAL), true, false),
+        Some(UpdateState::Failed)
+    );
+    // Succeeded outranks a stale auto_switched flag the operator has not acked.
+    let stale = NORMAL.replace("auto_switched=no", "auto_switched=yes");
+    assert_eq!(
+        reconcile_update(&rebooting(SlotId::A), &st(&stale), true, false),
+        Some(UpdateState::Succeeded)
+    );
+}
+
+fn importable(single_attach: bool, state: ImportState) -> ImportablePool {
+    serde_json::from_value(serde_json::json!({
+        "name": "tank", "guid": "1", "state": "ONLINE", "last_hostid": "old",
+        "cleanly_exported": false, "single_attach": single_attach,
+        "import_state": state,
+        "vdevs": [{"by_id": "usb-DISK_A", "present": true}]
+    }))
+    .unwrap()
+}
+
+fn takeover(confirmed: bool, evidence: Option<TakeoverEvidence>) -> TakeoverRequest {
+    TakeoverRequest {
+        guid: "1".into(),
+        last_hostid: "old".into(),
+        confirmed,
+        evidence,
+        readonly: false,
+        mount: true,
+    }
+}
+
+#[test]
+fn plain_import_refuses_every_foreign_unexported_pool() {
+    for single in [true, false] {
+        let p = importable(single, ImportState::ForeignUnexported);
+        assert_eq!(
+            import_refusals(&p, ImportRoute::Plain, false),
+            vec![ImportRefusal::UseTakeover]
+        );
+    }
+    for ok in [ImportState::Exported, ImportState::OwnUnexported] {
+        let p = importable(false, ok);
+        assert!(import_refusals(&p, ImportRoute::Plain, false).is_empty());
+    }
+}
+
+#[test]
+fn takeover_applies_every_import_refusal() {
+    let mut p = importable(true, ImportState::ForeignUnexported);
+    p.vdevs[0].present = false;
+    p.features_unsupported = vec!["x".into()];
+    p.ddt_entries = 3;
+    let req = takeover(true, None);
+    let r = import_refusals(&p, ImportRoute::Takeover(&req), true);
+    assert_eq!(
+        r,
+        vec![
+            ImportRefusal::Fenced,
+            ImportRefusal::MissingVdev("usb-DISK_A".into()),
+            ImportRefusal::FeaturesUnsupported(vec!["x".into()]),
+            ImportRefusal::DedupTable,
+        ]
+    );
+}
+
+#[test]
+fn takeover_own_refusals() {
+    let single = importable(true, ImportState::ForeignUnexported);
+    let multi = importable(false, ImportState::ForeignUnexported);
+    let ok = takeover(true, None);
+    assert!(import_refusals(&single, ImportRoute::Takeover(&ok), false).is_empty());
+    assert_eq!(
+        import_refusals(&multi, ImportRoute::Takeover(&ok), false),
+        vec![ImportRefusal::NoEvidence]
+    );
+    let with = takeover(true, Some(TakeoverEvidence::OldHostNotImported));
+    assert!(import_refusals(&multi, ImportRoute::Takeover(&with), false).is_empty());
+    let unconfirmed = takeover(false, None);
+    assert_eq!(
+        import_refusals(&single, ImportRoute::Takeover(&unconfirmed), false),
+        vec![ImportRefusal::NotConfirmed]
+    );
+    let mut stale = takeover(true, None);
+    stale.last_hostid = "newer".into();
+    assert_eq!(
+        import_refusals(&single, ImportRoute::Takeover(&stale), false),
+        vec![ImportRefusal::StaleLastHostid]
+    );
+}
+
+#[test]
+fn boot_auto_takeover_is_expected_single_attach_foreign_and_unfenced() {
+    let p = importable(true, ImportState::ForeignUnexported);
+    assert!(boot_auto_takeover(&p, true, false));
+    assert!(!boot_auto_takeover(&p, false, false), "not expected");
+    assert!(!boot_auto_takeover(&p, true, true), "fenced");
+    let multi = importable(false, ImportState::ForeignUnexported);
+    assert!(
+        !boot_auto_takeover(&multi, true, false),
+        "not single-attach"
+    );
+    let own = importable(true, ImportState::OwnUnexported);
+    assert!(!boot_auto_takeover(&own, true, false), "not foreign");
+}
+
+#[test]
+fn a_controller_answer_never_clears_a_local_fence() {
+    assert!(boot_fenced(true, Some(false)));
+    assert!(boot_fenced(true, None));
+    assert!(boot_fenced(false, Some(true)));
+    assert!(!boot_fenced(false, Some(false)));
+    assert!(!boot_fenced(false, None));
+}
+
+#[test]
+fn force_export_needs_a_controller_naming_another_owner() {
+    let rec = PoolOwnership {
+        owner_hostid: "new".into(),
+        owner_host: "fallback".into(),
+        previous_hostid: Some("old".into()),
+        previous_host: Some("board".into()),
+        at: 1,
+        previous_confirmed: false,
+    };
+    assert!(should_force_export(Some(&rec), "old"));
+    assert!(!should_force_export(Some(&rec), "new"), "this host owns it");
+    assert!(!should_force_export(None, "old"), "no controller answer");
+    assert!(rec.previous_ineligible("old"));
+    assert!(!rec.previous_ineligible("new"));
+    let confirmed = PoolOwnership {
+        previous_confirmed: true,
+        ..rec
+    };
+    assert!(!confirmed.previous_ineligible("old"));
 }

@@ -537,11 +537,21 @@ pub struct Pool {
     /// Information only: there is no upgrade endpoint.
     #[serde(default)]
     pub upgrade_available: bool,
-    /// Set by a controller after it took the pool over on another host: the stale-host guard.
-    /// While set, this board refuses `zpool clear` and onlining of the pool's vdevs, and
-    /// force-exports the pool if it finds it imported, until the controller learns it is gone.
+    /// Set when this board's daemon force-imported the pool by itself at boot (the unattended
+    /// takeover of an expected single-attach pool). The controller reads it, records the takeover
+    /// in its own state ([`PoolOwnership`]) and tells the previous host to drop the pool. It is a
+    /// report, not the ownership record, and no agent acts on it.
     #[serde(default)]
-    pub taken_over_by: Option<String>,
+    pub taken_over_from: Option<TakenOverFrom>,
+}
+
+/// The host a pool was force-imported from, as the pool's last-importer label named it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenOverFrom {
+    pub hostid: String,
+    pub host: String,
+    /// Unix seconds of the forced import.
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -625,8 +635,9 @@ pub enum UpdateState {
     Cancelled,
     /// The board switched slots by itself during or after the trial (`auto_switched=yes`).
     AutoSwitched,
-    /// The update did not complete and no trial ran or none can be told apart from this: the
-    /// image failed its sha256, or the trial could not be requested. `message` says why.
+    /// The update did not complete: the image failed its sha256, the trial could not be
+    /// requested, or, once the boot was settled, the board's state matched none of
+    /// `succeeded`, `auto_switched` or `rolled_back` ([`reconcile_update`]). `message` says why.
     Failed,
     /// A newer appliance reports a state this controller does not know.
     #[serde(other)]
@@ -675,6 +686,45 @@ pub struct UpdateRecord {
     pub finished_at: Option<u64>,
     #[serde(default)]
     pub message: Option<String>,
+}
+
+/// Seconds past the trial deadline after which a boot counts as settled even if boot-confirm
+/// never finished.
+pub const RECONCILE_GRACE_S: u64 = 120;
+
+/// Resolve a `rebooting` update record from the boot state, or `None` while it must stay open.
+///
+/// A record is never resolved during an unconfirmed trial: on the target's trial boot the board
+/// reads `booted_trial=1` with the old slot still `active` until boot-confirm runs, so resolving
+/// at start-up would call a good update failed (and that state is terminal). It resolves only once
+/// the boot is settled: `boot_confirm_done`, or the trial deadline plus [`RECONCILE_GRACE_S`]
+/// passed (`deadline_grace_passed`). Then, in this order, the first rule that matches wins:
+/// the target booted and is the confirmed active slot (`Succeeded`); `auto_switched=yes`
+/// (`AutoSwitched`); `last_trial_failed` names the target (`RolledBack`); otherwise `Failed`.
+/// The order matters: a real auto-switch (booted A, `last_trial_failed=B`, `auto_switched=yes`)
+/// matches both of the middle rules and is `AutoSwitched`.
+pub fn reconcile_update(
+    record: &UpdateRecord,
+    status: &BootctlStatus,
+    boot_confirm_done: bool,
+    deadline_grace_passed: bool,
+) -> Option<UpdateState> {
+    if record.state != UpdateState::Rebooting || !(boot_confirm_done || deadline_grace_passed) {
+        return None;
+    }
+    let target = record.target_slot;
+    if status.booted_slot() == Some(target)
+        && status.active() == Some(target)
+        && status.trial().is_none()
+    {
+        Some(UpdateState::Succeeded)
+    } else if status.auto_switched() {
+        Some(UpdateState::AutoSwitched)
+    } else if status.last_trial_failed() == Some(target) {
+        Some(UpdateState::RolledBack)
+    } else {
+        Some(UpdateState::Failed)
+    }
 }
 
 /// The emergency x86 fallback of one appliance: the controller's own view, never served by the
@@ -733,6 +783,125 @@ pub struct ImportablePool {
     pub ddt_entries: u64,
 }
 
+/// Why a board refuses to import a pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportRefusal {
+    /// An expected vdev is not attached.
+    MissingVdev(String),
+    /// The pool uses features this ZFS lacks.
+    FeaturesUnsupported(Vec<String>),
+    /// A dedup table exists: fatal on under 1 GiB of RAM.
+    DedupTable,
+    /// The board is fenced: it imports nothing.
+    Fenced,
+    /// Not exported and last imported by another host: the plain import never forces; use takeover.
+    UseTakeover,
+    /// Takeover only: `confirmed` is false.
+    NotConfirmed,
+    /// Takeover only: the pool is reachable by more than one host and no evidence was given.
+    NoEvidence,
+    /// Takeover only: `last_hostid` is not the pool's current one (an old listing).
+    StaleLastHostid,
+}
+
+/// Which route asks for the import.
+#[derive(Clone, Copy, Debug)]
+pub enum ImportRoute<'a> {
+    Plain,
+    Takeover(&'a TakeoverRequest),
+}
+
+/// Every reason the board refuses `pool` on `route`; empty means allowed. The takeover applies
+/// every import refusal (the plain ones) plus its own; the plain import additionally refuses a
+/// foreign unexported pool, because `-f` is used only by the takeover route and the boot rule.
+/// The dataset `dedup` property is checked by the board once the pool is readable and is not
+/// part of the listing.
+pub fn import_refusals(
+    pool: &ImportablePool,
+    route: ImportRoute<'_>,
+    fenced: bool,
+) -> Vec<ImportRefusal> {
+    let mut out = Vec::new();
+    if fenced {
+        out.push(ImportRefusal::Fenced);
+    }
+    for v in pool.vdevs.iter().filter(|v| !v.present) {
+        out.push(ImportRefusal::MissingVdev(v.by_id.clone()));
+    }
+    if !pool.features_unsupported.is_empty() {
+        out.push(ImportRefusal::FeaturesUnsupported(
+            pool.features_unsupported.clone(),
+        ));
+    }
+    if pool.ddt_entries > 0 {
+        out.push(ImportRefusal::DedupTable);
+    }
+    match route {
+        ImportRoute::Plain => {
+            if pool.import_state == ImportState::ForeignUnexported {
+                out.push(ImportRefusal::UseTakeover);
+            }
+        }
+        ImportRoute::Takeover(req) => {
+            if !req.confirmed {
+                out.push(ImportRefusal::NotConfirmed);
+            }
+            if !pool.single_attach && req.evidence.is_none() {
+                out.push(ImportRefusal::NoEvidence);
+            }
+            if pool.last_hostid.as_deref() != Some(req.last_hostid.as_str()) {
+                out.push(ImportRefusal::StaleLastHostid);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the daemon force-imports `pool` by itself at boot: only a pool listed as expected in
+/// `/state/concord/appliance.toml` that is single-attach and foreign-unexported, and never on a
+/// fenced board. Any other foreign pool is reported, not imported. The same refusals as an import
+/// still apply ([`import_refusals`] with [`ImportRoute::Plain`] minus `UseTakeover`).
+pub fn boot_auto_takeover(pool: &ImportablePool, expected: bool, fenced: bool) -> bool {
+    expected && !fenced && pool.single_attach && pool.import_state == ImportState::ForeignUnexported
+}
+
+/// The board's fence state at boot. A controller's "not fenced" answer (or no answer) never
+/// clears a local record: only `unfence` does, so the result is fenced if either says so.
+pub fn boot_fenced(local_record: bool, controller_says_fenced: Option<bool>) -> bool {
+    local_record || controller_says_fenced == Some(true)
+}
+
+/// Who owns a pool, as the CONTROLLER records it, keyed by pool guid in its state store. The
+/// board keeps no such marker and never serves one: "taken over elsewhere" means this record's
+/// `owner_hostid` differs from the asking host's hostid. Every successful import (normal or
+/// forced, including a board's boot-time forced import reported as [`TakenOverFrom`]) updates
+/// the owner; `previous_confirmed` is set when the previous host reports the pool not imported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolOwnership {
+    pub owner_hostid: String,
+    pub owner_host: String,
+    pub previous_hostid: Option<String>,
+    pub previous_host: Option<String>,
+    /// Unix seconds of the takeover.
+    pub at: u64,
+    /// The previous host reported the pool is not imported there.
+    pub previous_confirmed: bool,
+}
+
+impl PoolOwnership {
+    /// Until the previous host confirms, it is ineligible for the pool.
+    pub fn previous_ineligible(&self, hostid: &str) -> bool {
+        !self.previous_confirmed && self.previous_hostid.as_deref() == Some(hostid)
+    }
+}
+
+/// What an agent may do about an imported pool after asking the controller: force-export only
+/// when the controller answered with a record naming another owner. No answer, no record, or
+/// this host as owner means do nothing, and a marker cached locally is never a reason.
+pub fn should_force_export(controller_answer: Option<&PoolOwnership>, own_hostid: &str) -> bool {
+    controller_answer.is_some_and(|o| o.owner_hostid != own_hostid)
+}
+
 /// How a pool in the importable listing may be brought in. A clean export is the preferred path
 /// and never a precondition: a failed host cannot export.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -743,10 +912,11 @@ pub enum ImportState {
     /// Not exported, but this board imported it last (a power cut): imports normally, as ZFS
     /// allows without `-f`.
     OwnUnexported,
-    /// Not exported and last imported by another host. A multi-host-reachable pool is never
-    /// imported unattended and needs a takeover with fence evidence ([`TakeoverRequest`]); a
-    /// `single_attach` pool is imported at boot by the daemon unless the board is fenced, and
-    /// its takeover needs one confirmation only.
+    /// Not exported and last imported by another host. The plain import refuses it; only the
+    /// takeover route forces it, and the daemon's unattended boot forces it only for an
+    /// expected `single_attach` pool ([`boot_auto_takeover`]). A pool reachable by more than one
+    /// host needs a takeover with fence evidence ([`TakeoverRequest`]) and is never forced
+    /// unattended.
     ForeignUnexported,
     /// A state a newer appliance reports.
     #[default]
