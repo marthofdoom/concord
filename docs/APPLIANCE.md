@@ -301,6 +301,30 @@ container or a VM.
 
 ## Building and flashing
 
+- The daemon is the `concord-agent` crate cross-built for `aarch64-unknown-linux-gnu`, dynamically
+  linked against glibc and run on Debian trixie (glibc 2.41). One binary serves both boards: it is
+  compiled for the Cortex-A53 with `aes`, `sha2` and `crc`, which the SG-1100's A53s and the UDM's A57s
+  all have (an A57 runs A53-tuned code). These flags live in `.cargo/config.toml` and apply to the
+  arm64 target only, never to the x86_64 builds. The cross gcc is needed because `ring` (TLS)
+  compiles C and assembly; `ring` still picks its crypto routines at run time from what the CPU reports.
+  To build it on a Debian or Ubuntu machine:
+
+      apt-get install gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu
+      rustup target add aarch64-unknown-linux-gnu
+      env -u RUSTFLAGS cargo build --release --locked --target aarch64-unknown-linux-gnu -p concord-agent
+      scripts/check-glibc.sh target/aarch64-unknown-linux-gnu/release/concord-agent
+
+  `env -u RUSTFLAGS` because an exported `RUSTFLAGS` replaces the target's flags from the config file.
+  `check-glibc.sh` refuses a binary whose highest imported glibc symbol version is newer than 2.41, so
+  build on a machine whose glibc is not newer than the boards': CI and the release build use
+  Ubuntu 24.04 (glibc 2.39).
+- CI cross-builds and lints this target on every pull request, checks the glibc ceiling and that the
+  build stamped its commit (`repoid`), and starts the binary under `qemu-aarch64` set to a Cortex-A53.
+  Only start-up runs there: the tests run natively, so nothing yet runs the appliance's own code on arm64
+  hardware, and the first run on a board remains the real check.
+- A release attaches the binary as `concord-agent-arm64`, listed in `SHA256SUMS` like the other files;
+  the image build (P1) takes it from there. It is not installed by `concord-agent-install.sh`, which
+  is the x86_64 PVE host installer.
 - One build script per supported board, run on an ordinary Linux machine.
 - The first boot of a new image is always **from removable media or the
   network, never by overwriting the board's built-in storage**, so a failed

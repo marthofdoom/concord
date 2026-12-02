@@ -5,7 +5,7 @@
 #   release.sh version                          print the workspace version
 #   release.sh check-tag TAG [--main-ref REF]   tag == workspace version, annotated, on main
 #   release.sh notes VERSION                    print that CHANGELOG.md section; refuse if absent
-#   release.sh assemble --version V --template-dir D --concordctl FILE --agent FILE --out DIR
+#   release.sh assemble --version V --template-dir D --concordctl FILE --agent FILE --agent-arm64 FILE --out DIR
 #   release.sh verify DIR VERSION               refuse a missing, empty, extra or altered file
 #   release.sh publish TAG DIR                  draft, upload, re-download, compare, then publish
 #
@@ -26,7 +26,7 @@ version() {
 # The exact set of files a release holds, for a given version.
 expected_files() {
 	printf '%s\n' "concord-$1-amd64.tar.xz" "concord-$1-amd64.tar.xz.sha256" deploy.sh \
-		concord.ct.example.toml concordctl concord-agent concord-agent-install.sh SHA256SUMS
+		concord.ct.example.toml concordctl concord-agent concord-agent-arm64 concord-agent-install.sh SHA256SUMS
 }
 
 # The tag must name the very commit being built: a moved tag, a stale checkout
@@ -63,24 +63,33 @@ notes() {
 	printf '%s\n' "$out"
 }
 
+# An arm64 ELF: the magic, and e_machine (offset 18, little-endian) = 183. The arm64 agent is
+# named for its architecture, and the x86_64 one must never ship under that name.
+is_arm64_elf() {
+	[[ $(od -An -tx1 -N4 -- "$1" | tr -d ' \n') == 7f454c46 && $(od -An -tx1 -j18 -N2 -- "$1" | tr -d ' \n') == b700 ]]
+}
+
 assemble() {
-	local v= tdir= ctl= agent= out=
+	local v= tdir= ctl= agent= arm= out=
 	while (($#)); do
 		case $1 in
 		--version) v=$2; shift 2 ;;
 		--template-dir) tdir=$2; shift 2 ;;
 		--concordctl) ctl=$2; shift 2 ;;
 		--agent) agent=$2; shift 2 ;;
+		--agent-arm64) arm=$2; shift 2 ;;
 		--out) out=$2; shift 2 ;;
 		*) die "unknown argument: $1" ;;
 		esac
 	done
-	[[ -n $v && -n $tdir && -n $ctl && -n $agent && -n $out ]] ||
-		die "assemble needs --version --template-dir --concordctl --agent --out"
+	[[ -n $v && -n $tdir && -n $ctl && -n $agent && -n $arm && -n $out ]] ||
+		die "assemble needs --version --template-dir --concordctl --agent --agent-arm64 --out"
 	local t=concord-$v-amd64.tar.xz
 	[[ -s $tdir/$t && -s $tdir/$t.sha256 ]] || die "template or its .sha256 missing or empty in $tdir"
 	[[ -s $ctl ]] || die "concordctl missing or empty: $ctl"
 	[[ -s $agent ]] || die "concord-agent missing or empty: $agent"
+	[[ -s $arm ]] || die "arm64 concord-agent missing or empty: $arm"
+	is_arm64_elf "$arm" || die "$arm is not an arm64 ELF binary"
 	[[ ! -e $out ]] || [[ -d $out && -z $(ls -A "$out") ]] || die "$out must not exist or must be empty"
 	mkdir -p "$out"
 	cp "$tdir/$t" "$out/$t"
@@ -90,10 +99,11 @@ assemble() {
 	install -m 0644 "$root/deploy/ct/concord.ct.example.toml" "$out/concord.ct.example.toml"
 	install -m 0755 "$ctl" "$out/concordctl"
 	install -m 0755 "$agent" "$out/concord-agent"
+	install -m 0755 "$arm" "$out/concord-agent-arm64"
 	# Under its release name: install.sh then insists on SHA256SUMS beside it.
 	install -m 0755 "$root/deploy/agent/install.sh" "$out/concord-agent-install.sh"
 	(cd "$out" && sha256sum -- "$t" "$t.sha256" deploy.sh concord.ct.example.toml concordctl \
-		concord-agent concord-agent-install.sh >SHA256SUMS)
+		concord-agent concord-agent-arm64 concord-agent-install.sh >SHA256SUMS)
 	verify "$out" "$v"
 }
 

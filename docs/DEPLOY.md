@@ -8,7 +8,9 @@ Everything lives in `deploy/ct/`.
 
 Each GitHub release holds `concord-X-amd64.tar.xz` (the template), its
 `.sha256`, `deploy.sh`, `concord.ct.example.toml`, a static `concordctl`, the
-host agent `concord-agent` with its installer `concord-agent-install.sh`, and
+host agent `concord-agent` with its installer `concord-agent-install.sh`, the
+same agent built for the arm64 appliance boards, `concord-agent-arm64` (not for
+PVE hosts; [APPLIANCE.md](APPLIANCE.md#building-and-flashing)), and
 `SHA256SUMS` over all of them. Download them into one new directory that
 only root can write to (for example `install -d -m 0700 /root/concord-X`), so
 the files cannot change between the check and their use. Check before running
