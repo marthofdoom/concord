@@ -30,18 +30,29 @@ fn stamp(s: &str) -> Option<String> {
 }
 
 fn main() {
-    // HEAD changes on checkout; the branch's ref changes on commit. A path that does not exist
-    // would make cargo re-run this on every build, so only existing ones are named.
-    let mut watch = vec!["HEAD".to_string()];
-    if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        watch.push(r);
+    // Cargo re-runs this only when a named path changes, so every place where a commit can move
+    // what HEAD resolves to is named. HEAD itself: checkouts, and commits on a detached HEAD.
+    // `refs/heads`, which cargo scans recursively: a commit writes the branch's loose ref there even
+    // when the branch was packed, so naming only that ref's file would miss it. `packed-refs`, which
+    // a gc rewrites. A reftable repository's stacks: a worktree's own (its HEAD) and the common one
+    // (its branches). `--git-path` gives a worktree's HEAD and stack and the common dir's refs.
+    // A named path that does not exist makes cargo re-run this on every build, so only existing
+    // ones are named; a later commit also changes one that is. The whole git dir is
+    // not named: its index changes on most git commands, which would re-run this needlessly.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut watch: Vec<_> = ["HEAD", "refs/heads", "packed-refs", "reftable"]
+        .iter()
+        .filter_map(|w| git(&["rev-parse", "--git-path", w]))
+        .map(|p| dir.join(p))
+        .collect();
+    if let Some(c) = git(&["rev-parse", "--git-common-dir"]) {
+        watch.push(dir.join(c).join("reftable"));
     }
-    for w in watch {
-        if let Some(p) = git(&["rev-parse", "--git-path", &w]) {
-            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(p);
-            if p.exists() {
-                println!("cargo:rerun-if-changed={}", p.display());
-            }
+    let mut seen = Vec::new();
+    for p in watch {
+        if p.exists() && !seen.contains(&p) {
+            println!("cargo:rerun-if-changed={}", p.display());
+            seen.push(p);
         }
     }
 

@@ -54,6 +54,10 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # The agent's build.rs re-stamps the commit after a commit, whatever form the refs are in.
+      - name: repoid stamp tests
+        run: scripts/tests/repoid.sh
+
       # Generic patterns only; nobody's name list belongs in CI.
       - name: Leak scan
         run: cargo run -p concord-pve --locked --features capture --example leakscan
