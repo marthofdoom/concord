@@ -877,3 +877,296 @@ async fn the_fallback_hears_every_listed_guest_before_it_is_asked() {
     );
     assert_eq!(*fb.asked.lock().unwrap(), [("a".to_string(), 7)]);
 }
+
+// ---- appliances ----
+
+fn status_json(machine: &str) -> Value {
+    json!({
+        "cpu": 0.1,
+        "memory": {"total": 1000, "used": 400, "free": 600, "available": 600},
+        "pveversion": "concord-appliance/1.0.0",
+        "current-kernel": {"machine": machine, "release": "6.12", "sysname": "Linux", "version": "#1"},
+    })
+}
+
+/// The node card as the daemon serves it, with `guests` as (vmid, arch).
+fn card_json(arch: &str, guests: &[(u32, &str)]) -> Value {
+    json!({
+        "api": 1, "version": "1.0.0", "node": "board", "role": "appliance",
+        "identity": {"cert_fingerprint": "AA:BB", "base_mac": "02:00:00:00:00:01"},
+        "board": {"profile": "p", "model": "m", "arch": arch, "cpus": 2, "ram_bytes": 1},
+        "bootctl_status": {"keys": {"state": "valid"}},
+        "health": {"healthy": true},
+        "guests": guests.iter().map(|(v, a)| json!({"vmid": v, "arch": a})).collect::<Vec<_>>(),
+        "a_field_a_newer_daemon_adds": 7,
+    })
+}
+
+/// A board on the mirror routes with one container, 200, whose config names no `arch`.
+fn board_mock() -> MockPve {
+    let m = base(nodes_json(&[("board", "online")]))
+        .on(Method::Get, "/nodes/board/status", status_json("aarch64"))
+        .on(Method::Get, "/cluster/replication", json!([]));
+    let m = lst(m, "board", "qemu", json!([]));
+    let m = lst(
+        m,
+        "board",
+        "lxc",
+        json!([{"vmid":200,"name":"files","status":"running"}]),
+    );
+    guest(m, "board", "lxc", 200, "running")
+}
+
+fn kinds(names: &[&str]) -> Vec<(String, concord_core::HostKind)> {
+    names
+        .iter()
+        .map(|n| (n.to_string(), concord_core::HostKind::Appliance))
+        .collect()
+}
+
+fn board_poller(m: Arc<dyn PveApi>, config: InventoryConfig) -> (Poller, InventoryHandle) {
+    let (p, h) = Poller::new(vec![("sg1100".into(), m)], config);
+    (p.with_kinds(kinds(&["sg1100"])), h)
+}
+
+#[tokio::test]
+async fn an_appliance_is_polled_through_the_mirror_and_its_card_is_kept() {
+    let m = board_mock().on(
+        Method::Get,
+        "/appliance",
+        card_json("arm64", &[(200, "arm64")]),
+    );
+    let (mut p, h) = board_poller(arc(m), cfg());
+    p.run_cycle().await;
+    let s = snap(&h);
+    let host = &s.hosts[0];
+    assert_eq!(host.status, HostStatus::Ok);
+    assert_eq!(host.kind, concord_core::HostKind::Appliance);
+    assert_eq!(host.arch.as_deref(), Some("arm64"));
+    assert_eq!(host.node.as_deref(), Some("board"));
+    let card = host.appliance.as_ref().expect("card");
+    assert_eq!(card.board.arch, "arm64");
+    assert!(host.appliance_error.is_none());
+    // The guest is the board's, and the board says what it is: its config has no `arch` key.
+    assert_eq!(host.guests.len(), 1);
+    assert_eq!(host.guests[0].kind, GuestKind::Lxc);
+    assert_eq!(host.guests[0].arch.as_deref(), Some("arm64"));
+    // The overview carries what the host list shows.
+    let sum = host.summary();
+    assert_eq!((sum.kind, sum.arch.as_deref()), (host.kind, Some("arm64")));
+    let j = serde_json::to_value(host).unwrap();
+    assert_eq!(j["kind"], "appliance");
+    assert_eq!(serde_json::from_value::<Host>(j).unwrap(), *host);
+}
+
+#[tokio::test]
+async fn the_card_names_the_arch_when_the_kernels_status_cannot_be_read() {
+    let m = base(nodes_json(&[("board", "online")]))
+        .on(Method::Get, "/cluster/replication", json!([]))
+        .on(Method::Get, "/appliance", card_json("arm64", &[]));
+    let m = lst(
+        lst(m, "board", "qemu", json!([])),
+        "board",
+        "lxc",
+        json!([]),
+    );
+    let (mut p, h) = board_poller(arc(m), cfg());
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert_eq!(host.status, HostStatus::Ok, "{:?}", host.error);
+    assert_eq!(host.arch.as_deref(), Some("arm64"));
+}
+
+#[tokio::test]
+async fn without_a_card_the_arch_is_the_kernels_and_a_guest_keeps_its_configs() {
+    // The card is down; the kernel's machine names the architecture, and a container's own
+    // `arch` key is what it says.
+    let m = base(nodes_json(&[("board", "online")]))
+        .on(Method::Get, "/nodes/board/status", status_json("aarch64"))
+        .on(Method::Get, "/appliance", json!({"not": "a card"}))
+        .on(Method::Get, "/cluster/replication", json!([]));
+    let m = lst(m, "board", "qemu", json!([]));
+    let m = lst(m, "board", "lxc", json!([{"vmid":200,"status":"running"}]))
+        .on(
+            Method::Get,
+            "/nodes/board/lxc/200/config",
+            json!({"arch": "arm64", "memory": 128}),
+        )
+        .on(
+            Method::Get,
+            "/nodes/board/lxc/200/status/current",
+            json!({"vmid": 200, "status": "running"}),
+        );
+    let (mut p, h) = board_poller(arc(m), cfg());
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert_eq!(host.status, HostStatus::Ok, "{:?}", host.error);
+    assert_eq!(host.arch.as_deref(), Some("arm64"));
+    assert!(host.appliance.is_none());
+    assert!(host
+        .appliance_error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("card:")));
+    assert_eq!(host.guests[0].arch.as_deref(), Some("arm64"));
+}
+
+#[tokio::test]
+async fn a_card_that_fails_leaves_the_host_ok_and_the_last_card_in_place() {
+    let m = board_mock()
+        .on(
+            Method::Get,
+            "/appliance",
+            card_json("arm64", &[(200, "arm64")]),
+        )
+        .on_err(
+            Method::Get,
+            "/appliance",
+            PveError::NotSupported("no card today".into()),
+        )
+        .on(
+            Method::Get,
+            "/appliance",
+            card_json("arm64", &[(200, "arm64")]),
+        );
+    let (mut p, h) = board_poller(arc(m), cfg());
+    p.run_cycle().await;
+    let first = snap(&h).hosts[0].appliance.clone().expect("card");
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert_eq!(host.status, HostStatus::Ok);
+    assert_eq!(
+        host.appliance.as_ref(),
+        Some(&first),
+        "the last card is kept"
+    );
+    assert!(host
+        .appliance_error
+        .as_deref()
+        .is_some_and(|e| e.contains("no card today")));
+    assert_eq!(host.summary().appliance_error, host.appliance_error);
+    // A card read again clears the reason.
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert!(host.appliance.is_some() && host.appliance_error.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_that_never_answers_costs_the_card_and_not_the_host() {
+    /// The mirror answers; the card never does.
+    struct HungCard(MockPve);
+    #[async_trait]
+    impl PveApi for HungCard {
+        async fn request(
+            &self,
+            m: Method,
+            p: &str,
+            q: &[(&str, String)],
+        ) -> Result<Value, PveError> {
+            if p == "/appliance" {
+                return std::future::pending().await;
+            }
+            self.0.request(m, p, q).await
+        }
+    }
+    let config = InventoryConfig {
+        host_deadline: Duration::from_secs(30),
+        ..cfg()
+    };
+    let (mut p, h) = board_poller(Arc::new(HungCard(board_mock())), config);
+    let started = tokio::time::Instant::now();
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert_eq!(host.status, HostStatus::Ok, "{:?}", host.error);
+    assert_eq!(host.guests.len(), 1);
+    assert!(host.appliance.is_none());
+    assert!(host
+        .appliance_error
+        .as_deref()
+        .is_some_and(|e| e.contains("no answer")));
+    // Bounded by the card's own clock, well inside the host deadline.
+    assert!(
+        started.elapsed() <= Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_pve_host_is_polled_exactly_as_before() {
+    let mock = Arc::new(simple(&[1]));
+    let (mut p, h) = Poller::new(vec![("a".into(), mock.clone() as Arc<dyn PveApi>)], cfg());
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert_eq!(host.kind, concord_core::HostKind::Pve);
+    assert!(host.appliance.is_none() && host.appliance_error.is_none());
+    assert!(
+        mock.calls().iter().all(|c| c.path != "/appliance"),
+        "a PVE host is never asked for a card"
+    );
+    // Its JSON has none of the appliance fields.
+    let j = serde_json::to_value(&host).unwrap();
+    for key in ["kind", "appliance", "appliance_error"] {
+        assert!(j.get(key).is_none(), "{key} in {j}");
+    }
+}
+
+#[tokio::test]
+async fn a_pve_hosts_arch_is_read_once_and_a_failed_read_is_not_fatal() {
+    let set = FixtureSet::committed("9.2.21").expect("fixture");
+    let mock = Arc::new(set.mock());
+    let (mut p, h) = Poller::new(vec![("a".into(), mock.clone() as Arc<dyn PveApi>)], cfg());
+    p.run_cycle().await;
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert_eq!(host.status, HostStatus::Ok);
+    assert_eq!(
+        host.arch.as_deref(),
+        Some("amd64"),
+        "from the captured kernel"
+    );
+    let reads = mock
+        .calls()
+        .iter()
+        .filter(|c| c.path == "/nodes/node1/status")
+        .count();
+    assert_eq!(reads, 1, "known after the first poll, so not asked again");
+
+    // A token that may not read node status: the host is still fine, arch unknown, asked again.
+    let m = Arc::new(simple(&[1]).on_err(
+        Method::Get,
+        "/nodes/n1/status",
+        PveError::Http {
+            status: 403,
+            message: "Permission check failed".into(),
+            errors: None,
+        },
+    ));
+    let (mut p, h) = Poller::new(vec![("b".into(), m.clone() as Arc<dyn PveApi>)], cfg());
+    p.run_cycle().await;
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert_eq!((host.status, host.arch.clone()), (HostStatus::Ok, None));
+    assert_eq!(
+        m.calls()
+            .iter()
+            .filter(|c| c.path == "/nodes/n1/status")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn kernels_machines_are_named_as_pve_names_an_arch() {
+    use crate::poller::pve_arch;
+    for (machine, arch) in [
+        ("x86_64", "amd64"),
+        ("aarch64", "arm64"),
+        ("armv7l", "armhf"),
+        ("i686", "i386"),
+        ("riscv64", "riscv64"),
+        (" AARCH64\n", "arm64"),
+        ("sparc64", "sparc64"),
+    ] {
+        assert_eq!(pve_arch(machine), arch, "{machine}");
+    }
+}

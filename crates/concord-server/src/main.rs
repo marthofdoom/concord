@@ -95,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let poller = tokio::spawn(
         poller
+            .with_kinds(config.hosts.iter().map(|h| (h.name.clone(), h.kind)))
             .with_config_fallback(std::sync::Arc::new(AgentConfigs::new(agents.clone())))
             .run(),
     );

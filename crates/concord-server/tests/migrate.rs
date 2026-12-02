@@ -126,8 +126,11 @@ async fn app(token_on_target: bool) -> App {
     let inv: Vec<(String, Arc<dyn PveApi>)> = vec![
         ("h1".into(), Arc::new(inventory_host("node1", true))),
         ("h2".into(), Arc::new(inventory_host("node1", false))),
+        // An appliance: it has a guest 101 as h1 does, and no MigHost.
+        ("h3".into(), Arc::new(inventory_host("board", true))),
     ];
-    let (mut poller, inventory) = Poller::new(inv, InventoryConfig::default());
+    let (poller, inventory) = Poller::new(inv, InventoryConfig::default());
+    let mut poller = poller.with_kinds([("h3".to_string(), concord_core::HostKind::Appliance)]);
     poller.run_cycle().await;
     let src_mock = mock(&world("9.2.28", "192.0.2.1", true));
     let tgt_mock = mock(&world("9.2.21", "192.0.2.2", false));
@@ -284,5 +287,24 @@ async fn it_needs_a_login_and_cannot_be_posted() {
     assert!(
         s == StatusCode::METHOD_NOT_ALLOWED || s == StatusCode::NOT_FOUND,
         "{s}"
+    );
+}
+
+#[tokio::test]
+async fn an_appliance_is_refused_as_source_or_target_with_the_reason() {
+    let a = app(true).await;
+    for uri in [
+        "/api/v1/guests/h3/101/migrate/preflight?target=h2",
+        "/api/v1/guests/h1/101/migrate/preflight?target=h3",
+    ] {
+        let (s, v) = call(&a, "GET", uri, Some(&a.reader)).await;
+        assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{uri}: {v}");
+        let why = v["error"].as_str().expect("error");
+        assert!(why.contains("h3") && why.contains("appliance"), "{why}");
+    }
+    // The PVE pair is as before.
+    assert_eq!(
+        call(&a, "GET", URI, Some(&a.reader)).await.0,
+        StatusCode::OK
     );
 }

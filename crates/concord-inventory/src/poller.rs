@@ -5,8 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use concord_core::agent::GuestConfigView;
+use concord_core::appliance::ApplianceView;
 use concord_core::guest_config::clean_view;
-use concord_core::GuestKind;
+use concord_core::{GuestKind, HostKind};
 use concord_pve::{api_path, Method, NodeStatus, PveApi, PveError};
 use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
@@ -41,6 +42,11 @@ impl Default for InventoryConfig {
         }
     }
 }
+
+/// Longest the node-card read of an appliance may take. It runs beside the PVE-shaped reads,
+/// inside the same host deadline, and ends on its own clock so a slow card costs the card and
+/// never the host's poll.
+const CARD_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Longest the fallback reads of one host's restricted containers may take
 /// together in one cycle. What is not read by then stays unknown until the next
@@ -108,9 +114,13 @@ impl Poller {
                     name: name.clone(),
                     node: None,
                     status: HostStatus::Pending,
+                    kind: HostKind::Pve,
                     error: None,
                     pve_version: None,
+                    arch: None,
                     last_success: None,
+                    appliance: None,
+                    appliance_error: None,
                     guests: Vec::new(),
                 },
                 name,
@@ -127,6 +137,18 @@ impl Poller {
             },
             InventoryHandle { rx },
         )
+    }
+
+    /// Says which hosts are appliances, by the operator's name for them; every other host is
+    /// polled as a PVE node. An appliance is read through the same `PveApi` and its node card
+    /// is read beside it; a name that is not a host is ignored.
+    pub fn with_kinds(mut self, kinds: impl IntoIterator<Item = (String, HostKind)>) -> Self {
+        for (name, kind) in kinds {
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.name == name) {
+                h.last.kind = kind;
+            }
+        }
+        self
     }
 
     /// Reads the configs PVE refuses to the read-only token through `f`.
@@ -245,9 +267,95 @@ fn conflicts(hosts: &[Host]) -> Vec<Conflict> {
 }
 
 async fn poll_host(client: Arc<dyn PveApi>, prev: &Host, conc: usize) -> Host {
-    match poll_host_inner(&client, prev, conc).await {
-        Ok(h) => h,
+    // The card is read beside the PVE-shaped reads, not after them, so it takes none of the
+    // host's deadline from them; its own timeout bounds it.
+    let card = async {
+        match prev.kind {
+            HostKind::Appliance => Some(read_card(&client).await),
+            HostKind::Pve => None,
+        }
+    };
+    let (polled, card) = tokio::join!(poll_host_inner(&client, prev, conc), card);
+    match polled {
+        Ok(mut h) => {
+            if let Some(card) = card {
+                apply_card(&mut h, prev, card);
+            }
+            h
+        }
         Err(e) => failed(prev, clean(e)),
+    }
+}
+
+/// `GET /appliance`, decoded, within [`CARD_TIMEOUT`].
+async fn read_card(client: &Arc<dyn PveApi>) -> Result<ApplianceView, String> {
+    let read = async {
+        let v = client
+            .request(Method::Get, "/appliance", &[])
+            .await
+            .map_err(clean)?;
+        serde_json::from_value::<ApplianceView>(v).map_err(|e| format!("card: {}", clean(e)))
+    };
+    tokio::time::timeout(CARD_TIMEOUT, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "card: no answer within {}s",
+                CARD_TIMEOUT.as_secs()
+            ))
+        })
+}
+
+/// A card that was read replaces the last one; one that was not leaves the last in place with
+/// the reason beside it, because a card that did not answer is not evidence the board changed
+/// (the same rule as a guest's config). The board's own architecture and its own list of what
+/// each guest is win over what was inferred.
+fn apply_card(h: &mut Host, prev: &Host, card: Result<ApplianceView, String>) {
+    match card {
+        Ok(view) => {
+            h.arch = Some(view.board.arch.clone());
+            for g in h.guests.iter_mut().filter(|g| g.kind == GuestKind::Lxc) {
+                if let Some(e) = view.guests.iter().find(|e| e.vmid.0 == g.vmid) {
+                    g.arch = Some(e.arch.clone());
+                }
+            }
+            h.appliance = Some(view);
+            h.appliance_error = None;
+        }
+        Err(why) => {
+            h.appliance = prev.appliance.clone();
+            h.appliance_error = Some(why);
+        }
+    }
+}
+
+/// A kernel's `machine` as PVE names an architecture in a guest's `arch`. One this does not
+/// know is kept as reported, lower-cased: it must survive, not fail the poll.
+pub(crate) fn pve_arch(machine: &str) -> String {
+    match machine.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => "amd64".into(),
+        "aarch64" | "arm64" => "arm64".into(),
+        "i386" | "i486" | "i586" | "i686" => "i386".into(),
+        "armv7l" | "armv8l" | "armhf" => "armhf".into(),
+        "riscv64" => "riscv64".into(),
+        "riscv32" => "riscv32".into(),
+        other => other.to_string(),
+    }
+}
+
+/// The host's architecture. Read once per node: it cannot change under a running Concord (a
+/// reinstalled host is a new certificate, which is a new configuration and a restart), so a
+/// known one is kept and only an unknown one, or another node's, is asked for. A failed read
+/// is not fatal and not repeated beyond the next poll.
+async fn host_arch(client: &Arc<dyn PveApi>, node: &str, prev: &Host) -> Option<String> {
+    let same_node = prev.node.as_deref() == Some(node);
+    if same_node && prev.arch.is_some() {
+        return prev.arch.clone();
+    }
+    match client.node_status(node).await {
+        Ok(s) => s.current_kernel.map(|k| pve_arch(&k.machine)),
+        // Nothing known for this node (a known one returned above), and nothing to keep.
+        Err(_) => None,
     }
 }
 
@@ -382,13 +490,22 @@ async fn poll_host_inner(
     }
     guests.sort_by_key(|g| (g.vmid, g.node.clone()));
 
+    let node = live.first().map(|n| n.node.clone());
+    let arch = match &node {
+        Some(n) => host_arch(client, n, prev).await,
+        None => prev.arch.clone(),
+    };
     Ok(Host {
         name: prev.name.clone(),
-        node: live.first().map(|n| n.node.clone()),
+        node,
         status: HostStatus::Ok,
+        kind: prev.kind,
         error: note,
         pve_version,
+        arch,
         last_success: Some(now_secs()),
+        appliance: prev.appliance.clone(),
+        appliance_error: prev.appliance_error.clone(),
         guests,
     })
 }
@@ -673,11 +790,16 @@ async fn detail(
             Item::default()
         }
     };
+    let arch = match (&config, kind) {
+        (Some(c), GuestKind::Lxc) => c.get("arch").and_then(Value::as_str).map(str::to_owned),
+        _ => None,
+    };
     Ok(Guest {
         vmid,
         kind,
         node,
         name: cur.name.or(item.name),
+        arch,
         status: cur
             .status
             .or(item.status)

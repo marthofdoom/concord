@@ -2,7 +2,8 @@
 //! field is `Option` wherever PVE omits it (stopped guests have no `pid`,
 //! offline nodes no `uptime`) rather than defaulted to a made-up zero.
 
-use concord_core::GuestKind;
+use concord_core::appliance::ApplianceView;
+use concord_core::{GuestKind, HostKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -37,11 +38,30 @@ pub struct Host {
     /// The PVE node name, once known.
     pub node: Option<String>,
     pub status: HostStatus,
+    /// A PVE node or an island appliance. Not serialised for a PVE host, so its JSON is
+    /// what it was before appliances.
+    #[serde(default, skip_serializing_if = "HostKind::is_pve")]
+    pub kind: HostKind,
     /// Why the host is unreachable; already free of credentials.
     pub error: Option<String>,
+    /// The version the host reports: PVE's, or the appliance daemon's own.
     pub pve_version: Option<String>,
+    /// The host's CPU architecture as PVE names it in a guest's `arch` (`amd64`, `arm64`),
+    /// from the kernel it reports (`current-kernel.machine`), or the board's own card. A
+    /// machine this does not know is kept as the host spelled it. Absent until a read of it
+    /// has succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     /// Unix seconds of the last fully successful poll.
     pub last_success: Option<u64>,
+    /// An appliance's node card (`GET /v1/appliance`), as of the last poll that read it. When
+    /// `appliance_error` is set this is the card from before it, and is stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appliance: Option<ApplianceView>,
+    /// Why the card could not be read this poll. The host itself can still be `ok`: the card
+    /// is context, not inventory, so its failure never takes the host out of the estate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appliance_error: Option<String>,
     pub guests: Vec<Guest>,
 }
 
@@ -51,9 +71,16 @@ pub struct HostSummary {
     pub name: String,
     pub node: Option<String>,
     pub status: HostStatus,
+    #[serde(default, skip_serializing_if = "HostKind::is_pve")]
+    pub kind: HostKind,
     pub error: Option<String>,
     pub pve_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     pub last_success: Option<u64>,
+    /// The card, stale: see [`Host::appliance_error`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appliance_error: Option<String>,
     pub guest_count: usize,
     pub stale_guests: usize,
 }
@@ -64,9 +91,12 @@ impl Host {
             name: self.name.clone(),
             node: self.node.clone(),
             status: self.status,
+            kind: self.kind,
             error: self.error.clone(),
             pve_version: self.pve_version.clone(),
+            arch: self.arch.clone(),
             last_success: self.last_success,
+            appliance_error: self.appliance_error.clone(),
             guest_count: self.guests.len(),
             stale_guests: self.guests.iter().filter(|g| g.stale).count(),
         }
@@ -82,6 +112,11 @@ pub struct Guest {
     pub node: String,
     /// Absent in PVE's list for guests with no name set.
     pub name: Option<String>,
+    /// A container's architecture as its config spells it (`amd64`, `arm64`); for a guest on an
+    /// appliance, the board's own entry for it. Absent for a VM (QEMU's `arch` names machines
+    /// differently) and while no config has been read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     /// PVE's status string verbatim (`running`, `stopped`, `paused`, ...): an
     /// unknown value must survive rather than fail the poll.
     pub status: String,

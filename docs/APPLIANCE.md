@@ -277,6 +277,22 @@ fingerprint = "AA:BB:..."                  # printed by `init` on the board
 - **Not enrolled with `deploy.sh`.** The server's host-enrolment codes are refused for an
   appliance, and the root-password sign-in (`pve_root_login`) is never offered to one.
 
+What the controller then shows. The board is polled with the same poller as a PVE host, through
+the mirror, and its node card (`GET /v1/appliance`) is read beside that, with its own 8-second limit
+inside the host's deadline.
+
+- `GET /api/v1/hosts` lists it with `kind: "appliance"` (a PVE host has no `kind` key), the
+  `arch` PVE names (`arm64`; for a PVE host `amd64`, from the kernel it reports, read once), its
+  daemon version in `pve_version`, and its guest count. `GET /api/v1/estate` also carries the whole
+  card as `appliance`.
+- Its containers are in the guest list and `GET /api/v1/guests/{host}/{vmid}` like any other, with
+  `arch` as the board gives it for that guest (a container's `arch` from its config on a PVE host).
+- **A card that cannot be read is not a host that cannot be read.** The host stays `ok`, the last
+  card stays in place, and `appliance_error` says why (also in `/api/v1/hosts`). A card is replaced only
+  by a newer one. If the mirror reads fail the host is `unreachable` as any host is, with its last
+  guests marked stale.
+- A migration preflight naming an appliance as source or target answers `501` with the reason.
+
 ## Backups
 
 The appliance has no `vzdump`. Its guests are backed up through PBS once PBS
