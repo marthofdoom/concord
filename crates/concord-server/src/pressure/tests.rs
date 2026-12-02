@@ -346,7 +346,7 @@ async fn rig(agent: Result<Arc<dyn ReportSource>, String>) -> (Sampler, Arc<Samp
     let host = SamplerHost {
         name: "h1".into(),
         pve,
-        agent,
+        agent: fixed_agent(agent),
     };
     (
         Sampler::new(
@@ -429,7 +429,7 @@ async fn a_restarted_sampler_still_sees_the_reboot_that_happened_meanwhile() {
         vec![SamplerHost {
             name: "h1".into(),
             pve,
-            agent: Ok(q("b2")),
+            agent: fixed_agent(Ok(q("b2"))),
         }],
         inventory,
         store.clone(),
@@ -480,7 +480,7 @@ async fn nothing_is_sampled_before_the_inventory_has_a_cycle() {
         vec![SamplerHost {
             name: "h1".into(),
             pve,
-            agent: Err("x".into()),
+            agent: fixed_agent(Err("x".into())),
         }],
         inventory,
         store.clone(),

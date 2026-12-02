@@ -23,9 +23,9 @@
   "rules_version": 0,
   "verdicts": [
     {
+      "current": true,
       "host": "h1",
-      "reason": "ties unknown (config): only an operator's preflight may move it",
-      "verdict": "deny"
+      "verdict": "allow"
     },
     {
       "host": "h2",

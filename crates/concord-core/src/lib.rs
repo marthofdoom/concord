@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub mod addr;
 pub mod agent;
 pub mod appliance;
+pub mod guest_config;
 pub mod pressure;
 
 /// Semantic version of the whole workspace, stamped from `Cargo.toml`.

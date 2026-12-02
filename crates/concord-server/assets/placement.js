@@ -63,6 +63,12 @@ export function profileView(view) {
 }
 
 export function verdictView(v) {
+  // The host it runs on: whether it may stay, never "may it run there".
+  if (v.current === true) {
+    if (v.verdict === "deny") return { cls: "bad", glyph: "✕", text: "running here, not allowed", detail: v.reason || "" };
+    const rank = v.verdict === "prefer" ? ", preferred #" + ((v.rank ?? 0) + 1) : v.not_preferred ? ", not preferred" : "";
+    return { cls: "ok", glyph: "●", text: "running here" + rank, detail: "" };
+  }
   if (v.verdict === "deny") return { cls: "bad", glyph: "✕", text: "no", detail: v.reason || "" };
   if (v.verdict === "prefer") return { cls: "ok", glyph: "★", text: "preferred #" + ((v.rank ?? 0) + 1), detail: "" };
   return { cls: v.not_preferred ? "muted" : "ok", glyph: v.not_preferred ? "○" : "●", text: v.not_preferred ? "allowed, not preferred" : "allowed", detail: "" };
@@ -76,12 +82,17 @@ export function ruleView(r) {
   return { source: r.source === "auto" ? "detected" : "operator", kind: r.kind, what, why, removable: r.source === "user" };
 }
 
-// Why the hardware ties could not be looked for. Older servers say nothing of
-// the cause: `config_restricted` is then absent and the wording stays neutral.
+// Why the configuration's ties could not be looked for, when the profile's own
+// reasons do not already say it. The server words it, once, for every surface.
 export function configNote(view) {
-  return view.config_restricted === true
-    ? "Proxmox refuses this container's configuration to Concord's read-only token because the container sets environment variables, so hardware ties in it could not be looked for."
-    : "Concord has no configuration for this guest, so hardware ties in it could not be looked for.";
+  return typeof view.config_note === "string" && view.config_note ? view.config_note : null;
+}
+
+// Where the configuration was read, when not from Proxmox's API.
+export function configSource(view) {
+  return view.config_source === "host_agent"
+    ? "Its configuration was read by the host agent, because Proxmox refuses it to Concord's read-only token."
+    : null;
 }
 
 export function recoveryView(view) {
@@ -214,7 +225,8 @@ export function createPlacementPanel(deps) {
       h("h2", { text: "Placement" }),
       h("p", {}, h("span", { class: "badge " + p.cls }, h("span", { "aria-hidden": "true", text: p.glyph }), " " + p.text), " " + p.note),
       p.reasons.length ? h("ul", { class: "tally" }, p.reasons.map((r) => h("li", {}, h("span", { class: "mono", text: r.key }), h("span", { class: "muted", text: r.reason })))) : null,
-      !v.config_known ? h("p", { class: "banner warn", text: configNote(v) }) : null,
+      configNote(v) ? h("p", { class: "banner warn", text: configNote(v) }) : null,
+      configSource(v) ? h("p", { class: "muted", text: configSource(v) }) : null,
       h("p", { class: rec.cls, text: "If its host is lost: " + rec.text }),
       h("h3", { text: "Rules" }),
       rows.length ? h("div", { class: "tablewrap" }, h("table", { class: "dense" },

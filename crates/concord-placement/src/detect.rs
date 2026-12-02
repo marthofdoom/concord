@@ -31,9 +31,21 @@ pub struct GuestFacts<'a> {
     /// A replication job covers the guest.
     pub replicated: bool,
     /// Why `config` is `None`, when PVE refused it to the read-only token (a
-    /// container that sets `env`) rather than the poll failing. Only changes
-    /// the wording of the reason.
+    /// container that sets `env`) and the host agent did not supply it, rather
+    /// than the poll failing. Only changes the wording of the reason.
     pub config_restricted: bool,
+}
+
+/// Why a guest's ties are unknown when its configuration is missing, in the one
+/// wording every surface shows (the API's reasons, `concordctl pin show`, the
+/// console). `restricted`: PVE refused the container's configuration to the
+/// read-only token and the host agent did not supply it either.
+pub fn config_unknown_reason(restricted: bool) -> &'static str {
+    if restricted {
+        "PVE refuses this container's configuration to the read-only token because it sets environment variables, and the host agent did not supply it, so what ties it to its host is not known"
+    } else {
+        "Concord has no configuration for this guest, so what ties it to its host is not known"
+    }
 }
 
 /// One reason a guest is tied to its host, or why its ties are unknown.
@@ -273,14 +285,7 @@ pub fn profile(f: &GuestFacts<'_>) -> Profile {
             lxc_ties(&Map::new(), f.lxc_keys, &mut ties);
         }
         opaque(f, &mut unknown);
-        unknown.push(tie(
-            "config",
-            if f.config_restricted {
-                "PVE refuses this container's configuration to the read-only token because it sets environment variables, so what ties it to its host is not known"
-            } else {
-                "Concord has no configuration for this guest, so what ties it to its host is not known"
-            },
-        ));
+        unknown.push(tie("config", config_unknown_reason(f.config_restricted)));
     }
     let sort = |v: &mut Vec<Tie>| {
         v.sort_by(|a, b| a.key.cmp(&b.key));

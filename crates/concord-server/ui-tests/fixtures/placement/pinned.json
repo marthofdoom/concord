@@ -33,6 +33,7 @@
       "verdict": "deny"
     },
     {
+      "current": true,
       "host": "h2",
       "verdict": "allow"
     }

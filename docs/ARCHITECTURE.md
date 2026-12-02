@@ -105,7 +105,10 @@ because host paths cannot be read through the API. Its shape:
   `GET /v1/paths/{vmid}/{mpN}` (whether that bind's source exists on this host,
   and on what filesystem; a symlinked source, or a missing one under a
   symlinked parent, is a 422). The path route takes the guest and the index
-  only, never a path: the config stays the source.
+  only, never a path: the config stays the source. A third read-only route,
+  `GET /v1/config/{vmid}` (a container's config, for the guests PVE refuses to
+  the read-only token), takes only a guest id (100 to 999999999); see
+  "Configs PVE refuses" under §1.
 - **It never takes a path from the caller.** The caller names binds by `mpN`
   index and the source it expects; the agent reads `/etc/pve/lxc/{vmid}.conf`
   itself (current section only), and refuses a mismatch, a volume or device
@@ -315,6 +318,61 @@ nothing.
 
 Everything else reads inventory, never the API directly, so a decision is always
 made against one coherent snapshot rather than a half-refreshed estate.
+
+**Configs PVE refuses.** pve-container 6.1.14 refuses the whole `/config` of a
+container that sets `env` to a token without `VM.Config.Options`, which is a write
+privilege Concord's read-only token will not be given (`delete_read_restricted_options`,
+`PVE/LXC.pm:1655-1676`). Every OCI container is one. For these the poller asks the
+host's own agent, once per guest per cycle, after the host has been read, at most four
+at a time and six seconds in all, out of what is left of the host's poll deadline (what
+is not read in time stays unknown until the next cycle; a host that answered is never
+reported dead for it).
+The agent reads `/etc/pve/lxc/{vmid}.conf` on the host (`PVE::AbstractConfig::config_file`,
+`AbstractConfig.pm:43-47`, with `LXC/Config.pm:64`), as PVE parses it (`parse_pct_config`,
+`LXC/Config.pm:1128-1224`; `lxc.environment.runtime` lines are what the API calls
+`env`, `:1184-1189`) and merges it as PVE's own `GET .../config` does for every other
+container (`load_current_config` without `current`, `AbstractConfig.pm:230-253`,
+from `API2/LXC/Config.pm:94`): each value of the `[pve:pending]` section replaces the
+main one, then each key of its `delete:` line (`,` `;` or blanks between keys, a
+leading `!` dropped, `AbstractConfig.pm:75-92`) is removed unless its value reads as
+false, and snapshot sections are left out. A change waiting on a running container, a
+bind mount or a device among them (`LXC/Config.pm:1748-1758`), therefore counts before the restart that applies
+it, as it does for every other container. Two points depart from the GET, both toward
+more ties: pending raw `lxc.*` settings, which the GET leaves out but the next start
+installs (`LXC/Config.pm:1885`), are named; and a pending section PVE's parser would
+not take line by line (a line it skips, a delete entry that is not a key, a second
+pending header) makes the guest Unknown, with `(unrecognised)`. It then answers
+with exactly what the
+inventory already shows every API user for any container: the keys on the allowlist
+(`concord_core::guest_config`, shared with the inventory), the names of the keys it
+withheld, and the names of the raw `lxc.*` settings. **`env`, `lxc.environment*`
+values, `hookscript`, `entrypoint`, the description and every key off the allowlist
+are never sent, by value or in an error or a log.** The server runs the answer
+through the same filter again, so an agent can neither widen what is shown nor
+hide a tie behind an unknown name. The guest then has `config`, and
+`config_from_agent` says where it came from (`config_restricted` stays true: PVE did
+refuse it); placement's reasons and rules say so too ("config read by the host
+agent"). With no agent for the host, an agent that does not answer within three
+seconds, or one that predates the route, the guest stays Unknown, as it was.
+
+A failed read (no answer, a 5xx) does not drop what the last good one said, for up to
+five minutes; an answer that the host has no such guest does, and so does a host's
+guest list on which the vmid is gone or names another guest: another kind, another
+name, or an uptime lower than before (PVE's list has no creation time, `PVE::LXC::vmstatus`,
+`LXC.pm:261-415`, so a stopped or restarted guest is treated as new too; a guest
+destroyed and recreated stopped under the same name between two polls is not told
+apart). A failure keeps the agent from being asked again for a minute (the whole host's
+agent for an error that is not about the guest, the one guest otherwise), so a dark
+agent costs one timeout a minute and a hiccup does not flap a guest's ties. At most
+512 configs are held.
+
+**Where each host's agent is.** One lookup (`AgentDirectory`, `crates/concord-server/src/agents.rs`)
+serves the pressure sampler, the migration preflight and the config reads above: the
+agent in `[hosts.updates]`, or else the one the host enrolled with (read from the
+state store at each lookup, so an enrolment made or removed while the server runs is
+used at once). The file wins over an enrolment, as it does for OCI updates. OCI
+updates themselves keep their own updater (it carries the same agent, with a timeout
+long enough for a bind copy) and do not go through the lookup.
 
 ### 2. Expected state and reconciliation
 
@@ -615,8 +673,8 @@ elsewhere. The inventory keeps the last known `ha` when `status/current`
 fails, so the rule does not flap.
 
 **Unknown.** Where Concord cannot tell what ties a guest, it must not say
-"floating": PVE withholds the config (the `env` 403, §7, or a first-cycle
-failure), or the guest carries settings whose values are unseen and that may
+"floating": PVE withholds the config (the `env` 403, §7, unless the host's agent
+supplies it, §1; or a first-cycle failure), or the guest carries settings whose values are unseen and that may
 hide a host device: raw `lxc.net.*`, `lxc.include` and `lxc.hook.*`, and a
 QEMU `args` or `hookscript` (either kind's `hookscript`). A config key that
 this Concord version does not know (the inventory names it only as
@@ -635,6 +693,12 @@ after that is the operator's call. On host loss `recovery` returns
 `DecideFromBackup`: CON-22 must read the config out of the guest's backup, run
 `profile` on it and ask again (floating then restarts at once, tied waits).
 An operator's `hard` pin without `recovery_override` still blocks first.
+
+`Unknown` stops a guest being *moved*; it says nothing against the host it already
+runs on. The placement answer therefore marks that host `current` and judges it with
+`allowed_here` (the rules alone, as a preflight would), so the console and
+`concordctl pin show` read "running here" and not "no". The other hosts stay denied
+("ties unknown (...): only an operator's preflight may move it").
 
 **Evaluator.** `allowed(rules, profile, host)` is `Allow`, `Prefer(rank)` or
 `Deny(reason)`. Any hard rule denies every other host; a tied guest with no

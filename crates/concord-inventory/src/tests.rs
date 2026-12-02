@@ -660,3 +660,220 @@ async fn replication_jobs_mark_their_guests_and_an_unreadable_list_changes_nothi
     p.run_cycle().await;
     assert_eq!(flags(&snap(&h)), [false, true]);
 }
+
+// ---- the host agent as a fallback for the configs PVE refuses ----
+
+use concord_core::agent::GuestConfigView;
+
+/// Answers per vmid, and says how often it was asked.
+struct FakeAgent {
+    answers: std::collections::HashMap<u32, Result<GuestConfigView, String>>,
+    asked: std::sync::Mutex<Vec<(String, u32)>>,
+    /// Each `listed` call: the host, its guests' ids, and how many reads had been
+    /// asked for by then.
+    listed: std::sync::Mutex<Vec<(String, Vec<u32>, usize)>>,
+    /// Never answers.
+    hangs: bool,
+}
+
+impl FakeAgent {
+    fn new(answers: Vec<(u32, Result<GuestConfigView, String>)>) -> Arc<Self> {
+        Arc::new(FakeAgent {
+            answers: answers.into_iter().collect(),
+            asked: Default::default(),
+            listed: Default::default(),
+            hangs: false,
+        })
+    }
+}
+
+#[async_trait]
+impl ConfigFallback for FakeAgent {
+    fn listed(&self, host: &str, guests: &[Guest]) {
+        let asked = self.asked.lock().unwrap().len();
+        self.listed.lock().unwrap().push((
+            host.into(),
+            guests.iter().map(|g| g.vmid).collect(),
+            asked,
+        ));
+    }
+
+    async fn restricted_config(&self, host: &str, vmid: u32) -> Result<GuestConfigView, String> {
+        self.asked.lock().unwrap().push((host.into(), vmid));
+        if self.hangs {
+            std::future::pending::<()>().await;
+        }
+        self.answers
+            .get(&vmid)
+            .cloned()
+            .unwrap_or_else(|| Err("no such guest".into()))
+    }
+}
+
+fn view(config: Value, omitted: &[&str], lxc: &[&str]) -> GuestConfigView {
+    GuestConfigView {
+        config: config.as_object().cloned().unwrap_or_default(),
+        omitted: omitted.iter().map(|s| s.to_string()).collect(),
+        lxc_keys: lxc.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// A host `a` with containers 7 (sets `env`: PVE refuses its config) and 8 (readable),
+/// and a VM 9, which the fallback is never asked about.
+fn restricted_estate() -> MockPve {
+    let m = base(nodes_json(&[("n1", "online")]))
+        .on(
+            Method::Get,
+            "/nodes/n1/lxc",
+            json!([{"vmid":7,"status":"running"},{"vmid":8,"status":"running"}]),
+        )
+        .on(
+            Method::Get,
+            "/nodes/n1/qemu",
+            json!([{"vmid":9,"status":"running"}]),
+        )
+        .on_err(Method::Get, "/nodes/n1/lxc/7/config", e403(ENV_403))
+        .on(
+            Method::Get,
+            "/nodes/n1/lxc/8/config",
+            json!({"hostname": "ok"}),
+        )
+        .on(
+            Method::Get,
+            "/nodes/n1/qemu/9/config",
+            json!({"memory": 512}),
+        );
+    [("lxc", 7), ("lxc", 8), ("qemu", 9)]
+        .into_iter()
+        .fold(m, |m, (k, v)| {
+            m.on(
+                Method::Get,
+                &format!("/nodes/n1/{k}/{v}/status/current"),
+                json!({"vmid": v, "status": "running"}),
+            )
+        })
+}
+
+async fn poll_with(fb: Arc<dyn ConfigFallback>) -> Vec<Guest> {
+    let (p, h) = Poller::new(vec![("a".into(), arc(restricted_estate()))], cfg());
+    let mut p = p.with_config_fallback(fb);
+    p.run_cycle().await;
+    snap(&h).hosts[0].guests.clone()
+}
+
+#[tokio::test]
+async fn a_refused_config_is_read_from_the_host_agent() {
+    let fb = FakeAgent::new(vec![(
+        7,
+        Ok(view(
+            json!({"hostname": "media", "mp0": "/srv/media,mp=/media"}),
+            &["env", "lxc"],
+            &["lxc.mount.entry"],
+        )),
+    )]);
+    let guests = poll_with(fb.clone()).await;
+    let g = guests.iter().find(|g| g.vmid == 7).unwrap();
+    assert!(g.config_from_agent);
+    // PVE did refuse it; the agent supplied what it refused.
+    assert!(g.config_restricted);
+    let c = g.config.as_ref().expect("config from the agent");
+    assert_eq!(c["mp0"], "/srv/media,mp=/media");
+    assert_eq!(g.config_omitted, ["env", "lxc"]);
+    assert_eq!(g.lxc_keys, ["lxc.mount.entry"]);
+    // Only the guest PVE refused is asked about, with the operator's host name.
+    assert_eq!(*fb.asked.lock().unwrap(), [("a".to_string(), 7)]);
+    let ok = guests.iter().find(|g| g.vmid == 8).unwrap();
+    assert!(!ok.config_from_agent && !ok.config_restricted);
+}
+
+#[tokio::test]
+async fn what_the_agent_sends_goes_through_the_allowlist_again() {
+    let fb = FakeAgent::new(vec![(
+        7,
+        Ok(view(
+            json!({"hostname": "media", "env": "APP_CLAIM=hunter2", "cipassword": "hunter2",
+                   "invented": "hunter2", "mp0": {"nested": "hunter2"}}),
+            &["hunter2-key", "env"],
+            &["lxc.mount.entry", "hunter2", "lxc.Bad"],
+        )),
+    )]);
+    let guests = poll_with(fb).await;
+    let g = guests.iter().find(|g| g.vmid == 7).unwrap();
+    let all = serde_json::to_string(g).unwrap();
+    assert!(!all.contains("hunter2"), "{all}");
+    assert_eq!(
+        g.config.as_ref().unwrap().keys().collect::<Vec<_>>(),
+        ["hostname"]
+    );
+    assert_eq!(g.lxc_keys, ["lxc.mount.entry"]);
+    // A name the controller does not know is `(unrecognised)`, so a tie cannot
+    // be hidden behind one.
+    assert!(g.config_omitted.contains(&"(unrecognised)".to_string()));
+}
+
+#[tokio::test]
+async fn an_agent_that_fails_leaves_the_guest_as_pve_left_it() {
+    let fb = FakeAgent::new(vec![(7, Err("host agent: connection refused".into()))]);
+    let guests = poll_with(fb).await;
+    let g = guests.iter().find(|g| g.vmid == 7).unwrap();
+    assert!(g.config_restricted && !g.config_from_agent);
+    assert!(g.config.is_none() && g.config_omitted.is_empty() && g.lxc_keys.is_empty());
+    // Not an error of the guest: the same as today without an agent.
+    assert!(g.detail_error.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_never_answers_does_not_hold_the_poll() {
+    let fb = Arc::new(FakeAgent {
+        answers: Default::default(),
+        asked: Default::default(),
+        listed: Default::default(),
+        hangs: true,
+    });
+    let long = InventoryConfig {
+        host_deadline: Duration::from_secs(30),
+        ..cfg()
+    };
+    let (p, h) = Poller::new(vec![("a".into(), arc(restricted_estate()))], long);
+    let mut p = p.with_config_fallback(fb.clone());
+    let at = tokio::time::Instant::now();
+    p.run_cycle().await;
+    // The fallback phase is bounded, well inside the host deadline.
+    assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+    let s = snap(&h);
+    assert_eq!(s.hosts[0].status, HostStatus::Ok);
+    let g = s.hosts[0].guests.iter().find(|g| g.vmid == 7).unwrap();
+    assert!(g.config_restricted && g.config.is_none());
+    // The rest of the host is as it was.
+    assert!(s.hosts[0]
+        .guests
+        .iter()
+        .find(|g| g.vmid == 8)
+        .unwrap()
+        .config
+        .is_some());
+}
+
+#[tokio::test]
+async fn without_a_fallback_a_refused_config_is_unknown_as_before() {
+    let (mut p, h) = Poller::new(vec![("a".into(), arc(restricted_estate()))], cfg());
+    p.run_cycle().await;
+    let s = snap(&h);
+    let g = s.hosts[0].guests.iter().find(|g| g.vmid == 7).unwrap();
+    assert!(g.config_restricted && !g.config_from_agent && g.config.is_none());
+    let v = serde_json::to_value(g).unwrap();
+    assert!(v.get("config_from_agent").is_none());
+}
+
+#[tokio::test]
+async fn the_fallback_hears_every_listed_guest_before_it_is_asked() {
+    let fb = FakeAgent::new(vec![]);
+    poll_with(fb.clone()).await;
+    // All of the host's guests, VMs too: an id that is a VM now is not the
+    // container it was.
+    assert_eq!(
+        *fb.listed.lock().unwrap(),
+        [("a".to_string(), vec![7, 8, 9], 0)]
+    );
+    assert_eq!(*fb.asked.lock().unwrap(), [("a".to_string(), 7)]);
+}

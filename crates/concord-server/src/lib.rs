@@ -7,6 +7,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod agents;
 pub mod auth;
 pub mod cli;
 mod host_guard;

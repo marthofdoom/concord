@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_core::agent::{
-    bind_source, valid_snapshot_id, BindInfo, GuestBinds, MountCopy, PathCheck, SnapshotInfo,
-    SnapshotRequest,
+    bind_source, valid_snapshot_id, BindInfo, GuestBinds, GuestConfigView, MountCopy, PathCheck,
+    SnapshotInfo, SnapshotRequest,
 };
 
 use crate::fsops::{self, Manifest};
@@ -451,6 +451,16 @@ impl Store {
             margin: self.margin,
             snapshots: self.snapshots(vmid)?,
         })
+    }
+
+    /// The guest's config as the controller may be told of it: allowlisted keys
+    /// only, never `env` (see `config_view`). The caller names the guest by its id;
+    /// the file is the host's own. The refusal names the guest, never what is in
+    /// its config.
+    pub fn config_view(&self, vmid: u32) -> Result<GuestConfigView, AgentError> {
+        valid_vmid(vmid)?;
+        let text = self.host.config(vmid).map_err(NotFound)?;
+        Ok(crate::config_view::view(&text))
     }
 
     /// Whether the guest's bind `mpN` has its source on this host. The

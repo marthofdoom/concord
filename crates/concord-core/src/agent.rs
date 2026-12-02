@@ -209,6 +209,26 @@ pub struct PathCheck {
     pub fs_type: Option<String>,
 }
 
+/// `GET /v1/config/{vmid}`: a container's config as the agent reads it from the
+/// host, for the guests PVE refuses to a read-only token.
+///
+/// Only keys on the inventory's allowlist (`guest_config`) carry a value. `env`
+/// (a container's `lxc.environment.runtime` lines), `hookscript`, `entrypoint`,
+/// the description and every other key that can hold a secret are named in
+/// `omitted` and never sent; so are the values of the raw `lxc.*` settings, of
+/// which only the names are in `lxc_keys`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestConfigView {
+    /// Allowlisted keys and their values, in the shape of PVE's own `/config`
+    /// answer (every value a string).
+    pub config: serde_json::Map<String, serde_json::Value>,
+    /// Names of the keys left out, sorted; `(unrecognised)` stands for any
+    /// key the allowlist does not know.
+    pub omitted: Vec<String>,
+    /// Names of the raw `lxc.*` settings, sorted.
+    pub lxc_keys: Vec<String>,
+}
+
 /// The body of every error answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {

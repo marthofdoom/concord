@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+async-trait = "0.1"
 concord-core = { path = "../concord-core" }
 concord-pve = { path = "../concord-pve" }
 futures-util = { version = "0.3", default-features = false, features = ["std", "alloc"] }
@@ -18,6 +19,5 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-async-trait = "0.1"
 concord-pve = { path = "../concord-pve", features = ["mock", "capture"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

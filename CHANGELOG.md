@@ -23,11 +23,40 @@
 - The appliance's `GET /v1/version` now carries `repoid`: the first 12 hex digits of the git commit
   the binary was built from, empty when the build had no git checkout. It applies to every build of
   `concord-agent`, x86_64 included.
+- Placement reads the configuration of containers PVE refuses to the read-only
+  token (those that set environment variables, so every OCI container) from the
+  host's own agent, which reads it on the host: new agent route
+  `GET /v1/config/{vmid}`. Such a guest is no longer Unknown for that reason alone:
+  Floating, or tied by what its config shows. The agent merges pending changes in as
+  PVE's own `GET .../config` does for every other container (a bind mount or device
+  changed on a running container counts before the restart), and a pending section it
+  cannot read exactly leaves the guest Unknown. The route serves only the keys the
+  inventory already shows every API user; **`env`, `lxc.environment*` values,
+  `hookscript`, `entrypoint`, the description and every unlisted key are never sent**,
+  and the server filters the answer again. A guest read this way has
+  `config_from_agent` in the API, the console and `concordctl guest` say so, and
+  placement's automatic rules read "(config read by the host agent)". A host with no
+  agent, or one that does not answer, leaves the guest Unknown as before.
+  **The host agents must be upgraded to use this**: an agent from 0.3.1 or earlier
+  has no such route, and its guests stay Unknown. The server needs no configuration.
 
 ### Fixed
 
 - `concord-agent` no longer fails to lint on arm64, where `c_char` is unsigned: the `uname` and hostname
   reads now convert the bytes in a way that is correct on both signednesses.
+- The pressure sampler and the migration preflight found a host's agent only in
+  `[hosts.updates]`, so a host enrolled with `deploy.sh --enroll --server` had no host
+  PSI and its preflight skipped the agent's path checks. They now share one lookup
+  with the config reads, which also finds the enrolled agent, at each use, so an
+  enrolment made while the server runs is used from then on.
+- The placement panel, `concordctl pin show` and the API worded a missing
+  configuration twice, differently (the reason of the Unknown profile and a banner
+  under it). It is said once, in one wording, from the server
+  (`profile.reasons`; `config_note` only where the profile does not already say it).
+- The host a guest runs on read "no" in the placement table when the guest's ties are
+  unknown. It is now marked `current` and reads "running here" (the console and
+  `concordctl pin show`); the other hosts still read "only an operator's preflight may
+  move it".
 
 ## 0.3.1 (2026-12-01)
 

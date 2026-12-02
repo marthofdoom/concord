@@ -126,6 +126,7 @@ async fn start(target_free: u64) -> Server {
             api: s.clone(),
             migrate: Ok(s),
             agent: None,
+            agents: None,
             api_ip: None,
         },
         MigHost {
@@ -133,6 +134,7 @@ async fn start(target_free: u64) -> Server {
             api: t.clone(),
             migrate: Ok(t),
             agent: None,
+            agents: None,
             api_ip: None,
         },
     ];

@@ -150,7 +150,7 @@ pub(super) fn parse_list(kind: &str, v: &Value) -> Result<Vec<RawGuest>, String>
 /// Reads one host. The calls run together; each fails on its own.
 pub async fn collect(h: &SamplerHost, node: Option<&str>) -> Collected {
     let agent = async {
-        match &h.agent {
+        match (h.agent)() {
             Err(why) => AgentOutcome::NotConfigured(why.clone()),
             Ok(a) => match a.report().await {
                 Ok(f) => AgentOutcome::Ok(Box::new(f)),

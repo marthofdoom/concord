@@ -3,6 +3,9 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
+use concord_core::agent::GuestConfigView;
+use concord_core::guest_config::clean_view;
 use concord_core::GuestKind;
 use concord_pve::{api_path, Method, NodeStatus, PveApi, PveError};
 use futures_util::future::join_all;
@@ -39,6 +42,30 @@ impl Default for InventoryConfig {
     }
 }
 
+/// Longest the fallback reads of one host's restricted containers may take
+/// together in one cycle. What is not read by then stays unknown until the next
+/// cycle; it never holds the host's poll.
+const FALLBACK_PHASE: Duration = Duration::from_secs(6);
+/// Fallback reads in flight at once on one host.
+const FALLBACK_CONCURRENCY: usize = 4;
+
+/// Where the config of a container PVE refuses to the read-only token can be had
+/// from instead: the host's own agent, which reads it host-side. The poller asks
+/// once per restricted guest per cycle and runs what comes back through the same
+/// allowlist as PVE's own answer, so an implementation cannot widen what is
+/// shown.
+#[async_trait]
+pub trait ConfigFallback: Send + Sync {
+    /// The config of `vmid` on `host` (the operator's name for it). An `Err` leaves
+    /// the guest as PVE left it: restricted, its ties unknown.
+    async fn restricted_config(&self, host: &str, vmid: u32) -> Result<GuestConfigView, String>;
+
+    /// Every guest `host`'s read just listed, before any of them is asked about, so
+    /// what is held for a guest that has gone, or whose id another guest now has,
+    /// can be dropped. Called only for a host that answered.
+    fn listed(&self, host: &str, guests: &[Guest]);
+}
+
 /// Read side of the inventory. Cheap to clone.
 #[derive(Clone)]
 pub struct InventoryHandle {
@@ -61,6 +88,7 @@ struct HostEntry {
 
 pub struct Poller {
     hosts: Vec<HostEntry>,
+    fallback: Option<Arc<dyn ConfigFallback>>,
     cfg: InventoryConfig,
     cycle: u64,
     tx: watch::Sender<Option<Arc<EstateSnapshot>>>,
@@ -92,12 +120,19 @@ impl Poller {
         (
             Self {
                 hosts,
+                fallback: None,
                 cfg,
                 cycle: 0,
                 tx,
             },
             InventoryHandle { rx },
         )
+    }
+
+    /// Reads the configs PVE refuses to the read-only token through `f`.
+    pub fn with_config_fallback(mut self, f: Arc<dyn ConfigFallback>) -> Self {
+        self.fallback = Some(f);
+        self
     }
 
     /// Polls forever. Spawn it; it ends with the runtime.
@@ -116,9 +151,27 @@ impl Poller {
         let futs = self.hosts.iter().map(|h| {
             let client = h.client.clone();
             let prev = h.last.clone();
+            let fallback = self.fallback.clone();
             async move {
+                let started = tokio::time::Instant::now();
                 match tokio::time::timeout(deadline, poll_host(client, &prev, conc)).await {
-                    Ok(host) => host,
+                    Ok(mut host) => {
+                        // After the host is read, and out of what is left of its
+                        // deadline: the fallback can make a config known, never make a
+                        // host that answered look dead.
+                        if let (Some(f), HostStatus::Ok) = (&fallback, host.status) {
+                            f.listed(&host.name, &host.guests);
+                            let left = deadline.saturating_sub(started.elapsed());
+                            read_restricted(
+                                f.as_ref(),
+                                &host.name,
+                                &mut host.guests,
+                                left.min(FALLBACK_PHASE),
+                            )
+                            .await;
+                        }
+                        host
+                    }
                     Err(_) => failed(
                         &prev,
                         format!("poll did not finish within {}s", deadline.as_secs()),
@@ -338,6 +391,48 @@ async fn poll_host_inner(
         last_success: Some(now_secs()),
         guests,
     })
+}
+
+/// Fills in the configs PVE refused, from `f`. Bounded: a few reads at a time and
+/// `phase` in all, with what finished kept; the poll goes on whatever the answers
+/// are.
+async fn read_restricted(
+    f: &dyn ConfigFallback,
+    host: &str,
+    guests: &mut [Guest],
+    phase: Duration,
+) {
+    let want: Vec<(usize, u32)> = guests
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            g.config_restricted && g.config.is_none() && !g.stale && g.kind == GuestKind::Lxc
+        })
+        .map(|(i, g)| (i, g.vmid))
+        .collect();
+    if want.is_empty() {
+        return;
+    }
+    let mut reads = stream::iter(want)
+        .map(|(i, vmid)| async move { (i, vmid, f.restricted_config(host, vmid).await) })
+        .buffer_unordered(FALLBACK_CONCURRENCY);
+    let until = tokio::time::Instant::now() + phase;
+    while let Ok(Some((i, vmid, read))) = tokio::time::timeout_at(until, reads.next()).await {
+        match read {
+            Ok(v) => {
+                // Through the allowlist again: this is not PVE's answer.
+                let c = clean_view(v.config, &v.omitted, &v.lxc_keys);
+                let g = &mut guests[i];
+                g.config = Some(c.config);
+                g.config_omitted = c.omitted;
+                g.lxc_keys = c.lxc_keys;
+                g.config_from_agent = true;
+            }
+            Err(why) => {
+                tracing::debug!(%host, vmid, reason = %clean(why), "no config from the host agent");
+            }
+        }
+    }
 }
 
 /// A number, or a numeric string: PVE's `check_type` hands numbers back as
@@ -597,6 +692,7 @@ async fn detail(
         config,
         config_omitted,
         config_restricted,
+        config_from_agent: false,
         lxc_keys,
         ha: ha_managed(cur.ha.as_ref()),
         replicated: false,

@@ -46,5 +46,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 # The appliance routes are checked against the controller's own decoders and config filter.
 concord-inventory = { path = "../concord-inventory" }
+# A config view is checked by the profile the controller would give it.
+concord-placement = { path = "../concord-placement" }
 concord-pve = { path = "../concord-pve" }
 tempfile = "3"
