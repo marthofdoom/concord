@@ -291,7 +291,41 @@ inside the host's deadline.
   card stays in place, and `appliance_error` says why (also in `/api/v1/hosts`). A card is replaced only
   by a newer one. If the mirror reads fail the host is `unreachable` as any host is, with its last
   guests marked stale.
-- A migration preflight naming an appliance as source or target answers `501` with the reason.
+- A migration preflight naming an appliance as source or target answers `501`, with the code
+  `not_supported` and the reason. So does every OCI route that names an appliance host
+  (`/api/v1/oci/{host}/...`): OCI updates are not supported on one.
+- **The node card.** `GET /api/v1/hosts/{host}/appliance` (`404` for a host that is not an
+  appliance) and `GET /api/v1/appliances` (every appliance) serve it from the inventory's last poll:
+  the board, the image slots (which one runs, which is confirmed, a trial), health, memory with the
+  ARC and zram, the pools (state, how full, the slowest disk link, each disk's state) and the alerts
+  of [APPLIANCE-API.md](APPLIANCE-API.md#alerts), most severe first. Each alert has an `id` that
+  names it for as long as it lasts (`trial_failed:A`, `pool_unhealthy:<pool guid>`,
+  `health_check:<name>`), a `kind`, a `level`, a `message` and whether it is `ackable`. A card the
+  poll could not read is `stale` with `appliance_error` beside it, and is the last card read.
+  Temperatures are not on the card the API serves (they are on the board's own status page), so the
+  console and `concordctl` say that instead of showing a blank.
+- **Ack.** `POST /api/v1/hosts/{host}/appliance/ack` with `{"alert": "<id>"}` (admin only) asks the
+  board to clear its acknowledgeable alerts (`POST /v1/appliance/ack`, with the action token). It
+  names an alert that is on the card now and can be acknowledged (`404` otherwise, `409
+  not_ackable`), is refused while the card is stale (`409 card_stale`) or the board has no action
+  token (`409 read_only`), and answers `501 not_supported` with the board's own reason from a daemon
+  that has no such route yet. The board clears every acknowledgeable alert together (an update that
+  was rolled back and a slot switch), so the answer says so; the card shows it at the next poll.
+- **A slow disk link.** A disk of an imported pool linked slower than the board's fastest USB port
+  raises `pool_slow_link` (a warning), because on the SG-1100 that is a cable in the wrong port.
+- **The console** draws the node card on the Hosts page, under the table, and on the host's page;
+  `concordctl appliance status|pools|ack --host H` and `concordctl appliance probe` print the same
+  facts in the same words (`probe` asks a board directly, read-only, with `--appliance-url`,
+  `--appliance-fingerprint` and `--appliance-token-file`, before the server is configured to).
+- **Architecture.** A guest is never offered a host of another architecture. An appliance is only
+  offered a guest known to match: the placement view denies an x86 guest the arm board, and a
+  migration preflight fails its `architecture` check, with both architectures named. A guest's
+  architecture on an appliance is the board's own entry for it, from the last card read even when
+  the latest read failed; on a PVE host it is its config's `arch`, and `amd64` only for a container
+  whose config was read and has no such line (PVE's default for the key). Anything else is not
+  known, and an appliance is not offered a guest whose architecture is not known.
+- **Pressure.** The sampler reads an appliance's host report through its own client
+  (`GET /v1/host/report`, inventory token), so the board's PSI is recorded like any host's.
 
 ## Backups
 

@@ -19,12 +19,12 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
-use concord_core::GuestKind;
+use concord_core::{GuestKind, HostKind};
 use concord_inventory::{EstateSnapshot, Guest, HostStatus, InventoryHandle};
 use concord_placement::{
-    allowed_here, allowed_with, auto_rules, config_unknown_reason, profile, recovery,
-    validate_user_rules, GuestFacts, Occupancy, Profile, Recovery, Rule, RuleInput, Source,
-    Verdict,
+    allowed_here, allowed_with, arch_refusal, auto_rules, config_unknown_reason, profile, recovery,
+    validate_user_rules, ArchFit, GuestFacts, Occupancy, Profile, Recovery, Rule, RuleInput,
+    Source, Verdict,
 };
 use concord_store::{Event, Store, StoreError};
 use serde::{Deserialize, Serialize};
@@ -284,6 +284,7 @@ fn view(store: &Store, snap: &EstateSnapshot, host: &str, g: &Guest) -> Result<V
     let prefers = rules
         .iter()
         .any(|r| r.kind == concord_placement::RuleKind::Prefer);
+    let source = snap.hosts.iter().find(|h| h.name == host);
     let verdicts = snap
         .hosts
         .iter()
@@ -292,7 +293,17 @@ fn view(store: &Store, snap: &EstateSnapshot, host: &str, g: &Guest) -> Result<V
             let verdict = if current {
                 allowed_here(&rules, &p, &h.name, &occ)
             } else {
-                allowed_with(&rules, &p, &h.name, &occ)
+                // No pin or preference makes a guest run on another architecture, so that
+                // comes first; and an x86 guest is never proposed for the arm board.
+                let fit = ArchFit {
+                    guest: source.and_then(|s| s.guest_arch(g)),
+                    host: h.arch.as_deref(),
+                    appliance: h.kind == HostKind::Appliance,
+                };
+                match arch_refusal(&h.name, fit) {
+                    Some(reason) => Verdict::Deny { reason },
+                    None => allowed_with(&rules, &p, &h.name, &occ),
+                }
             };
             HostVerdict {
                 host: h.name.clone(),

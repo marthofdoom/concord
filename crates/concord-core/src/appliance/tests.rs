@@ -1548,3 +1548,107 @@ fn an_ownership_record_round_trips_with_its_claims_and_floor() {
     let back: PoolOwnership = serde_json::from_value(json).unwrap();
     assert_eq!(back, rec);
 }
+
+// ---- pool_slow_link and the node card ----
+
+fn board_with_usb(pool_disk_mbps: &[u32], ports: &[u32]) -> ApplianceView {
+    let mut v = view(NORMAL);
+    v.board.usb_ports = ports
+        .iter()
+        .enumerate()
+        .map(|(i, m)| UsbPort {
+            label: format!("USB{i}"),
+            bus: format!("usb{i}"),
+            max_mbps: *m,
+        })
+        .collect();
+    v.board.storage = pool_disk_mbps
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            serde_json::from_value(serde_json::json!({
+                "name": format!("sd{i}"), "role": "data", "transport": "usb", "bytes": 1,
+                "pool": "tank",
+                "usb": {"vendor_id": "152d", "product_id": "0578", "speed_mbps": m}
+            }))
+            .unwrap()
+        })
+        .collect();
+    v.pools = vec![pool("ONLINE", "ONLINE")];
+    v
+}
+
+#[test]
+fn alert_pool_member_slower_than_the_fastest_usb_port() {
+    let v = board_with_usb(&[5000, 480], &[480, 5000]);
+    let a = alerts(&v);
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0].level, AlertLevel::Warning);
+    assert_eq!(
+        a[0].kind,
+        AlertKind::PoolSlowLink {
+            pool: "tank".into(),
+            link_mbps: 480,
+            fastest_mbps: 5000
+        }
+    );
+    assert!(!a[0].ackable);
+    assert!(a[0].message.contains("480") && a[0].message.contains("5000"));
+    assert_eq!(a[0].kind.word(), "pool_slow_link");
+    // Every member on the fast port, or a board with no USB port to compare against: nothing.
+    assert!(alerts(&board_with_usb(&[5000, 5000], &[480, 5000])).is_empty());
+    assert!(alerts(&board_with_usb(&[480], &[])).is_empty());
+    // A member whose speed is not known does not raise it.
+    let mut unknown = board_with_usb(&[5000], &[5000]);
+    unknown.board.storage[0].usb.as_mut().unwrap().speed_mbps = None;
+    assert!(alerts(&unknown).is_empty());
+}
+
+#[test]
+fn the_node_card_names_slots_pools_and_alerts_by_identity() {
+    let mut v = board_with_usb(&[5000, 480], &[5000]);
+    v.bootctl_status = BootctlStatus::from_text(TRIAL_FAILED_A).unwrap();
+    v.slots.insert(
+        "A".into(),
+        serde_json::from_str(r#"{"version":"1.0.1","installed_at":10}"#).unwrap(),
+    );
+    v.pools = vec![pool("DEGRADED", "UNAVAIL")];
+    v.health.checks = vec![HealthCheck {
+        name: "state_rw".into(),
+        ok: false,
+        detail: "read-only".into(),
+    }];
+    let c = node_card::NodeCard::from_view(&v);
+    assert_eq!(c.board.arch, "arm64");
+    assert_eq!(c.image.booted_slot, Some(SlotId::B));
+    assert_eq!(c.image.last_trial_failed, Some(SlotId::A));
+    let a = c.image.slots.iter().find(|s| s.slot == SlotId::A).unwrap();
+    assert_eq!(a.version.as_deref(), Some("1.0.1"));
+    assert!(!a.booted);
+    let b = c.image.slots.iter().find(|s| s.slot == SlotId::B).unwrap();
+    assert!(b.booted);
+    // The pool is named by guid in alert ids, by name for people, and its slowest link is read.
+    assert_eq!(c.pools[0].guid, "1");
+    assert_eq!(c.pools[0].link_mbps, Some(480));
+    assert_eq!(
+        c.pools[0]
+            .devices
+            .iter()
+            .map(|d| (d.name.as_str(), d.state.as_str()))
+            .collect::<Vec<_>>(),
+        [("usb-DISK_A", "ONLINE"), ("usb-DISK_B", "UNAVAIL")]
+    );
+    let ids: Vec<&str> = c.alerts.iter().map(|a| a.id.as_str()).collect();
+    assert!(ids.contains(&"trial_failed:A"), "{ids:?}");
+    assert!(ids.contains(&"pool_unhealthy:1"), "{ids:?}");
+    assert!(ids.contains(&"pool_slow_link:1"), "{ids:?}");
+    assert!(ids.contains(&"health_check:state_rw"), "{ids:?}");
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "ids are unique");
+    assert!(c.alert("trial_failed:A").unwrap().ackable);
+    assert!(!c.alert("pool_unhealthy:1").unwrap().ackable);
+    assert!(c.alert("trial_failed:B").is_none());
+    assert_eq!(c.health.failing[0].name, "state_rw");
+}

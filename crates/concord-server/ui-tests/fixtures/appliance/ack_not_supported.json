@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "not_supported",
+    "error": "this agent version serves the appliance API's read side only; no action route exists yet"
+  },
+  "status": 501
+}

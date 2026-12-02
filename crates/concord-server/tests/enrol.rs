@@ -1087,3 +1087,35 @@ async fn an_appliance_is_never_enrolled_and_a_kept_enrolment_of_it_is_not_used()
         "{h4}"
     );
 }
+
+#[tokio::test]
+async fn oci_routes_say_not_supported_for_an_appliance_and_not_for_a_pve_host() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    for (m, uri) in [
+        ("POST", "/api/v1/oci/h4/120/update"),
+        ("POST", "/api/v1/oci/h4/120/plan"),
+        ("POST", "/api/v1/oci/h4/120/adopt"),
+        ("GET", "/api/v1/oci/h4/120"),
+    ] {
+        let (s, v, _) = call(&app, Some(&app.admin), m, uri, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{uri}: {v}");
+        assert_eq!(v["code"], "not_supported", "{uri}: {v}");
+        let why = v["error"].as_str().expect("reason");
+        assert!(why.contains("h4") && why.contains("appliance"), "{why}");
+    }
+    // A PVE host with updates off is still the 409 it was.
+    let (s, v, _) = call(
+        &app,
+        Some(&app.admin),
+        "POST",
+        "/api/v1/oci/h1/120/update",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("updates_disabled")),
+        "{v}"
+    );
+}

@@ -48,6 +48,11 @@ impl Default for InventoryConfig {
 /// never the host's poll.
 const CARD_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Longest the read of a node's kernel (for its architecture) may take. It is repeated each poll
+/// until it has answered once, so a node that is slow to answer it costs this much a poll, not
+/// more.
+const ARCH_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Longest the fallback reads of one host's restricted containers may take
 /// together in one cycle. What is not read by then stays unknown until the next
 /// cycle; it never holds the host's poll.
@@ -313,18 +318,28 @@ async fn read_card(client: &Arc<dyn PveApi>) -> Result<ApplianceView, String> {
 fn apply_card(h: &mut Host, prev: &Host, card: Result<ApplianceView, String>) {
     match card {
         Ok(view) => {
-            h.arch = Some(view.board.arch.clone());
-            for g in h.guests.iter_mut().filter(|g| g.kind == GuestKind::Lxc) {
-                if let Some(e) = view.guests.iter().find(|e| e.vmid.0 == g.vmid) {
-                    g.arch = Some(e.arch.clone());
-                }
-            }
+            take_arch_from(h, &view);
             h.appliance = Some(view);
             h.appliance_error = None;
         }
         Err(why) => {
+            // The kept card still names the board's and its guests' architecture: a read that
+            // failed is no reason to fall back to what the kernel or a config line implies.
+            if let Some(kept) = &prev.appliance {
+                take_arch_from(h, kept);
+            }
             h.appliance = prev.appliance.clone();
             h.appliance_error = Some(why);
+        }
+    }
+}
+
+/// The board's own architecture and its own entry for each container, over what was inferred.
+fn take_arch_from(h: &mut Host, view: &ApplianceView) {
+    h.arch = Some(view.board.arch.clone());
+    for g in h.guests.iter_mut().filter(|g| g.kind == GuestKind::Lxc) {
+        if let Some(e) = view.guests.iter().find(|e| e.vmid.0 == g.vmid) {
+            g.arch = Some(e.arch.clone());
         }
     }
 }
@@ -352,10 +367,12 @@ async fn host_arch(client: &Arc<dyn PveApi>, node: &str, prev: &Host) -> Option<
     if same_node && prev.arch.is_some() {
         return prev.arch.clone();
     }
-    match client.node_status(node).await {
-        Ok(s) => s.current_kernel.map(|k| pve_arch(&k.machine)),
+    // Its own short clock: this read only names the architecture, and a node that is slow to
+    // answer it must not take the host's deadline from the reads that fill the inventory.
+    match tokio::time::timeout(ARCH_TIMEOUT, client.node_status(node)).await {
+        Ok(Ok(s)) => s.current_kernel.map(|k| pve_arch(&k.machine)),
         // Nothing known for this node (a known one returned above), and nothing to keep.
-        Err(_) => None,
+        Ok(Err(_)) | Err(_) => None,
     }
 }
 

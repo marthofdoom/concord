@@ -30,7 +30,7 @@ export async function bootApp({ role = "admin", hash = "#/", routes = {} }) {
   const dom = installDom({ hash, fetchImpl, timers });
   const dir = mkdtempSync(join(tmpdir(), "concord-ui-"));
   let src = readFileSync(new URL("app.js", assets), "utf8");
-  for (const m of ["logic", "leases", "placement", "pressure", "migrate", "dom"]) {
+  for (const m of ["logic", "leases", "placement", "pressure", "migrate", "appliance", "dom"]) {
     src = src.replace(`"/ui/${m}.js"`, JSON.stringify(new URL(`${m}.js`, assets).href));
   }
   const file = join(dir, "app.js");

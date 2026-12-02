@@ -1,0 +1,72 @@
+{
+  "body": {
+    "appliances": [
+      {
+        "arch": "amd64",
+        "card": {
+          "alerts": [],
+          "board": {
+            "arch": "amd64",
+            "cpus": 2,
+            "model": "Example Board 1",
+            "ram_bytes": 997195776,
+            "soc": "Example SoC"
+          },
+          "fenced": null,
+          "health": {
+            "failing": [],
+            "healthy": false
+          },
+          "image": {
+            "active": "A",
+            "auto_switched": false,
+            "booted_slot": "A",
+            "booted_trial": false,
+            "last_trial_failed": null,
+            "slots": [
+              {
+                "active": true,
+                "booted": true,
+                "installed_at": null,
+                "slot": "A",
+                "trial": false,
+                "version": null
+              },
+              {
+                "active": false,
+                "booted": false,
+                "installed_at": null,
+                "slot": "B",
+                "trial": false,
+                "version": null
+              }
+            ],
+            "state": "valid",
+            "trial": null,
+            "trial_tries_left": 0
+          },
+          "memory": {
+            "agent_rss": 1000,
+            "arc_max": 0,
+            "arc_size": 0,
+            "guests_maxmem_sum": 402653184,
+            "mem_total": 997195776,
+            "os_used": 1000,
+            "unallocated": 1000,
+            "zram_bytes": 0
+          },
+          "node": "board1",
+          "pools": [],
+          "version": "0.3.2"
+        },
+        "host": "sg1100",
+        "last_success": 1,
+        "stale": false,
+        "status": "ok"
+      }
+    ],
+    "cycle": 1,
+    "taken_at": 1
+  },
+  "status": 200
+}

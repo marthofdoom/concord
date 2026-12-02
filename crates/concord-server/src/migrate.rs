@@ -21,13 +21,13 @@ use concord_core::HostKind;
 use concord_inventory::{EstateSnapshot, InventoryHandle};
 use concord_migrate::{AgentFault, Endpoint, HostAgent, Request};
 use concord_oci::update::HttpAgent;
-use concord_placement::{Rule, Source};
+use concord_placement::{ArchFit, Rule, Source};
 use concord_pve::{ApiToken, HttpPveClient, PveApi};
 use concord_store::Store;
 use serde::Deserialize;
 
 use crate::agents::AgentDirectory;
-use crate::{error, placement};
+use crate::{error, not_supported, placement};
 
 /// Per PVE read. Longer than the inventory's: a permission or content listing
 /// can wait on the host's own storage.
@@ -169,10 +169,9 @@ fn endpoint(
     // Before anything else about the host: it has no migration clients (`hosts`), and the
     // reason is the answer, not "no such host".
     if h.kind == HostKind::Appliance {
-        return Err(Box::new(error(
-            StatusCode::NOT_IMPLEMENTED,
-            format!("{name} is an appliance: migration is not supported on it"),
-        )));
+        return Err(Box::new(not_supported(format!(
+            "{name} is an appliance: migration is not supported on it"
+        ))));
     }
     let node = h.node.clone().ok_or_else(|| {
         Box::new(error(
@@ -262,6 +261,16 @@ async fn preflight(
             );
         }
     };
+    // Both hosts are in the snapshot: `endpoint` found them there.
+    let (from, to) = (
+        snap.hosts.iter().find(|h| h.name == host),
+        snap.hosts.iter().find(|h| h.name == target.host),
+    );
+    let arch = ArchFit {
+        guest: from.and_then(|h| h.guest_arch(guest)),
+        host: to.and_then(|h| h.arch.as_deref()),
+        appliance: to.is_some_and(|h| h.kind == HostKind::Appliance),
+    };
     let report = concord_migrate::preflight(&Request {
         source: &source,
         target: &target,
@@ -271,6 +280,7 @@ async fn preflight(
         // The unreliable-host flag does not exist yet (design section 3);
         // this is where its reason for the target goes.
         target_flag: None,
+        arch,
     })
     .await;
     Json(report).into_response()

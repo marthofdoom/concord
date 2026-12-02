@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use concord_core::agent::{CpuFacts, HostFacts, NicFacts, PathCheck, Pressure};
 use concord_core::GuestKind;
 use concord_inventory::Guest;
-use concord_placement::{Occupancy, Rule, RuleKind, Source};
+use concord_placement::{ArchFit, Occupancy, Rule, RuleKind, Source};
 use concord_pve::{FixtureSet, Method, MockPve, NodeStatusInfo, PveApi, PveError, StorageInfo};
 use serde_json::{json, Map, Value};
 
@@ -1031,6 +1031,16 @@ fn endpoint(host: &str, paths: &Paths, token: bool) -> (Endpoint, Arc<MockPve>) 
 }
 
 async fn run(a: &Endpoint, b: &Endpoint, g: &Guest, rules: &[Rule]) -> crate::Report {
+    run_arch(a, b, g, rules, ArchFit::default()).await
+}
+
+async fn run_arch(
+    a: &Endpoint,
+    b: &Endpoint,
+    g: &Guest,
+    rules: &[Rule],
+    arch: ArchFit<'_>,
+) -> crate::Report {
     preflight(&Request {
         source: a,
         target: b,
@@ -1038,6 +1048,7 @@ async fn run(a: &Endpoint, b: &Endpoint, g: &Guest, rules: &[Rule]) -> crate::Re
         user_rules: rules,
         occupancy: &Occupancy::new(),
         target_flag: None,
+        arch,
     })
     .await
 }
@@ -1051,6 +1062,49 @@ fn qemu_world() -> (Paths, Paths) {
         json!([dir("local", 500 * GIB, "images,rootdir", false)]),
     );
     (src, tgt)
+}
+
+#[tokio::test]
+async fn a_guest_is_refused_a_target_of_another_architecture_with_both_named() {
+    let (src, tgt) = qemu_world();
+    let (a, _) = endpoint("a", &src, true);
+    let (b, _) = endpoint("b", &tgt, true);
+    let g = guest(GuestKind::Qemu, 101, qemu_cfg());
+    let fit = |guest, host| ArchFit {
+        guest,
+        host,
+        appliance: false,
+    };
+    let r = run_arch(&a, &b, &g, &[], fit(Some("amd64"), Some("arm64"))).await;
+    let c = named(&r.checks, "architecture");
+    assert_eq!(c.status, Status::Fail);
+    assert!(
+        c.reason.contains("amd64") && c.reason.contains("arm64"),
+        "{}",
+        c.reason
+    );
+    assert!(c.fix.is_some());
+    assert!(!r.ok);
+    // The same architecture, or nothing known on a PVE target, adds no check at all.
+    for f in [fit(Some("amd64"), Some("amd64")), fit(None, None)] {
+        let r = run_arch(&a, &b, &g, &[], f).await;
+        assert!(r.checks.iter().all(|c| c.name != "architecture"));
+        assert!(r.ok);
+    }
+    // An appliance is offered a guest only when it is known to match.
+    let unknown = ArchFit {
+        guest: None,
+        host: Some("arm64"),
+        appliance: true,
+    };
+    assert_eq!(
+        named(
+            &run_arch(&a, &b, &g, &[], unknown).await.checks,
+            "architecture"
+        )
+        .status,
+        Status::Fail
+    );
 }
 
 #[tokio::test]

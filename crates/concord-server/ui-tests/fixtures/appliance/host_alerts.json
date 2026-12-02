@@ -1,0 +1,136 @@
+{
+  "body": {
+    "appliance": {
+      "arch": "amd64",
+      "card": {
+        "alerts": [
+          {
+            "ackable": true,
+            "id": "trial_failed:A",
+            "kind": "trial_failed",
+            "level": "alert",
+            "message": "update to slot A rolled back"
+          },
+          {
+            "ackable": false,
+            "id": "pool_unhealthy:1111",
+            "kind": "pool_unhealthy",
+            "level": "alert",
+            "message": "pool tank is DEGRADED: usb-DISK_B"
+          },
+          {
+            "ackable": false,
+            "id": "pool_slow_link:1111",
+            "kind": "pool_slow_link",
+            "level": "warning",
+            "message": "pool tank has a disk linked at 480 Mbit/s, below the board's fastest USB port (5000 Mbit/s): move it to the faster port"
+          },
+          {
+            "ackable": false,
+            "id": "pool_slow_link:2222",
+            "kind": "pool_slow_link",
+            "level": "warning",
+            "message": "pool scratch has a disk linked at 480 Mbit/s, below the board's fastest USB port (5000 Mbit/s): move it to the faster port"
+          }
+        ],
+        "board": {
+          "arch": "amd64",
+          "cpus": 2,
+          "model": "Example Board 1",
+          "ram_bytes": 997195776,
+          "soc": "Example SoC"
+        },
+        "fenced": null,
+        "health": {
+          "failing": [],
+          "healthy": false
+        },
+        "image": {
+          "active": "B",
+          "auto_switched": false,
+          "booted_slot": "B",
+          "booted_trial": false,
+          "last_trial_failed": "A",
+          "slots": [
+            {
+              "active": false,
+              "booted": false,
+              "installed_at": null,
+              "slot": "A",
+              "trial": false,
+              "version": null
+            },
+            {
+              "active": true,
+              "booted": true,
+              "installed_at": null,
+              "slot": "B",
+              "trial": false,
+              "version": null
+            }
+          ],
+          "state": "valid",
+          "trial": null,
+          "trial_tries_left": 0
+        },
+        "memory": {
+          "agent_rss": 1000,
+          "arc_max": 0,
+          "arc_size": 0,
+          "guests_maxmem_sum": 402653184,
+          "mem_total": 997195776,
+          "os_used": 1000,
+          "unallocated": 1000,
+          "zram_bytes": 0
+        },
+        "node": "board1",
+        "pools": [
+          {
+            "alloc": 2000,
+            "devices": [
+              {
+                "name": "usb-DISK_A",
+                "state": "ONLINE"
+              },
+              {
+                "name": "usb-DISK_B",
+                "state": "UNAVAIL"
+              }
+            ],
+            "free": 4000,
+            "guid": "1111",
+            "link_mbps": 480,
+            "name": "tank",
+            "scan": null,
+            "size": 6000,
+            "state": "DEGRADED"
+          },
+          {
+            "alloc": 1,
+            "devices": [
+              {
+                "name": "usb-STICK",
+                "state": "ONLINE"
+              }
+            ],
+            "free": 99,
+            "guid": "2222",
+            "link_mbps": 480,
+            "name": "scratch",
+            "scan": null,
+            "size": 100,
+            "state": "ONLINE"
+          }
+        ],
+        "version": "0.3.2"
+      },
+      "host": "sg1100",
+      "last_success": 1,
+      "stale": false,
+      "status": "ok"
+    },
+    "cycle": 1,
+    "taken_at": 1
+  },
+  "status": 200
+}

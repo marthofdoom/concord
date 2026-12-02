@@ -184,6 +184,7 @@ fn kind_word(k: &AlertKind) -> &'static str {
         AlertKind::StateInvalid => "state_invalid",
         AlertKind::PoolUnhealthy { .. } => "pool_unhealthy",
         AlertKind::HealthCheck { .. } => "health_check",
+        AlertKind::PoolSlowLink { .. } => "pool_slow_link",
     }
 }
 

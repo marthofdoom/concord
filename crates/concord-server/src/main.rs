@@ -11,6 +11,7 @@ use clap::Parser;
 use concord_config::{Config, Secrets};
 use concord_inventory::{InventoryConfig, Poller};
 use concord_server::agents::{AgentConfigs, AgentDirectory};
+use concord_server::appliance::{self, ApplianceState};
 use concord_server::cli::{self, Cli};
 use concord_server::leases;
 use concord_server::migrate::{self, MigrateState};
@@ -69,6 +70,9 @@ async fn main() -> anyhow::Result<()> {
     // migration preflight and the configs PVE refuses to the read-only token.
     let agents = std::sync::Arc::new(AgentDirectory::new(&config, &secrets, store.clone()));
     let sampler_hosts = pressure::hosts(&config, &agents, &hosts);
+    // The appliances' own clients, which send the action token for the one write the console and
+    // `concordctl` have: the acknowledgement of an alert.
+    let appliance_clients = std::sync::Arc::new(appliance::clients(&config, &hosts));
     let migrate_hosts = std::sync::Arc::new(migrate::hosts(&config, &secrets, &agents)?);
     drop(secrets);
 
@@ -149,6 +153,10 @@ async fn main() -> anyhow::Result<()> {
         harness,
         server_fingerprint: tls.as_ref().map(|t| t.fingerprint),
     };
+    let appliances = ApplianceState {
+        inventory: inventory.clone(),
+        clients: appliance_clients,
+    };
     let oci = Oci::new(store, inventory.clone(), resolver, oci_hosts, settings)?;
     oci.load_enrolments().await?;
     let _checks = oci.spawn_checks();
@@ -161,7 +169,8 @@ async fn main() -> anyhow::Result<()> {
                 .merge(oci::routes(oci.clone()))
                 .merge(placement::routes(pins))
                 .merge(pressure_routes)
-                .merge(migrate::routes(moves)),
+                .merge(migrate::routes(moves))
+                .merge(appliance::routes(appliances)),
             oci::public_routes(oci),
         ),
         addr,

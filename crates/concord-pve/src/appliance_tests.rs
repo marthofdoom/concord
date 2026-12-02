@@ -220,6 +220,19 @@ fn the_allowlist_matches_whole_paths_only() {
         assert!(check_route(Method::Put, &format!("/nodes/b1/lxc/200/status/{a}")).is_err());
         assert!(check_route(Method::Delete, &format!("/nodes/b1/lxc/200/status/{a}")).is_err());
     }
+    // The acknowledgement of an alert is the one board-level write, and only as a POST of that
+    // exact path.
+    check_route(Method::Post, "/appliance/ack").unwrap();
+    for (m, p) in [
+        (Method::Get, "/appliance/ack"),
+        (Method::Put, "/appliance/ack"),
+        (Method::Delete, "/appliance/ack"),
+        (Method::Post, "/appliance/ack/x"),
+        (Method::Post, "/appliance"),
+        (Method::Post, "/appliance/unfence"),
+    ] {
+        assert!(check_route(m, p).is_err(), "{m:?} {p} was allowed");
+    }
     assert!(check_route(Method::Post, "/nodes/b1/lxc/200/status/suspend").is_err());
     assert!(check_route(Method::Post, "/nodes/b1/lxc/200/status/start/x").is_err());
 }

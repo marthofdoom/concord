@@ -58,8 +58,10 @@ const READS: &[&[Seg]] = &[
 ];
 
 /// Writes, which need the action token: the guest power actions of the contract's "Guest
-/// actions". The rest of the write side is added by the change that calls it.
+/// actions", and the acknowledgement of an alert (`POST /v1/appliance/ack`, "OS update", step 5).
+/// The rest of the write side is added by the change that calls it.
 const WRITES: &[&[Seg]] = &[
+    &[Lit("appliance"), Lit("ack")],
     &[
         Lit("nodes"),
         Any,

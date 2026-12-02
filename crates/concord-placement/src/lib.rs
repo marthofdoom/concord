@@ -10,10 +10,12 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod arch;
 mod detect;
 mod eval;
 mod rules;
 
+pub use arch::{arch_refusal, ArchFit};
 pub use detect::{auto_rules, config_unknown_reason, profile, GuestFacts, Profile, Tie};
 pub use eval::{
     allowed, allowed_here, allowed_preflight, allowed_with, may_remove_copy, preferred_hosts,

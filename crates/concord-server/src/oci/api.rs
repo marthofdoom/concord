@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use super::jobs::{Kind, StartError, UpdateRequest};
 use super::{mounts, now, read_config, GuestView, Oci, Updater};
 use crate::users::Role;
-use crate::{error, Identity};
+use crate::{error, not_supported, Identity};
 
 /// A dry run reads the guest, its storages, the registry and the host
 /// agent, which may size the configuration binds. The request layer allows
@@ -91,6 +91,12 @@ fn body<T: DeserializeOwned + Default>(b: &Bytes) -> Result<T, Rej> {
 fn guest_path(oci: &Oci, host: &str, vmid: &str) -> Result<u32, Rej> {
     if !oci.knows(host) {
         return Err(Box::new(error(StatusCode::NOT_FOUND, "no such host")));
+    }
+    // Before anything else about the guest: the reason is the answer, not "no such guest".
+    if oci.is_appliance(host) {
+        return Err(Box::new(not_supported(format!(
+            "{host} is an appliance: OCI updates are not supported on it"
+        ))));
     }
     vmid.parse::<u32>()
         .ok()

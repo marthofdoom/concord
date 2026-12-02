@@ -1092,6 +1092,131 @@ async fn a_card_that_never_answers_costs_the_card_and_not_the_host() {
 }
 
 #[tokio::test]
+async fn a_failed_card_read_still_names_the_arch_from_the_card_kept() {
+    // The container's config has no `arch` line and the kernel says aarch64 in both cycles: what
+    // the second cycle shows of the guest's arch can only come from the card kept from the first.
+    let m = board_mock()
+        .on(
+            Method::Get,
+            "/appliance",
+            card_json("arm64", &[(200, "arm64")]),
+        )
+        .on_err(
+            Method::Get,
+            "/appliance",
+            PveError::Decode("garbled".into()),
+        );
+    let (mut p, h) = board_poller(arc(m), cfg());
+    p.run_cycle().await;
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert!(host.appliance_error.is_some(), "the second read failed");
+    assert_eq!(host.arch.as_deref(), Some("arm64"));
+    assert_eq!(host.guests[0].arch.as_deref(), Some("arm64"));
+}
+
+#[tokio::test]
+async fn an_appliance_guest_the_board_never_named_has_no_arch_and_is_not_defaulted() {
+    // No card has ever been read, and the config says nothing: unknown stays unknown.
+    let m = board_mock().on(Method::Get, "/appliance", json!({"not": "a card"}));
+    let (mut p, h) = board_poller(arc(m), cfg());
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert!(host.appliance.is_none());
+    assert_eq!(host.guests[0].arch, None);
+    assert_eq!(host.guest_arch(&host.guests[0]), None);
+}
+
+#[tokio::test]
+async fn amd64_is_the_default_only_for_a_pve_container_whose_config_was_read() {
+    let (mut p, h) = Poller::new(vec![("a".into(), arc(simple(&[1])))], cfg());
+    p.run_cycle().await;
+    let mut host = snap(&h).hosts[0].clone();
+    let ct = |config: Option<serde_json::Map<String, Value>>, arch: Option<&str>| Guest {
+        vmid: 9,
+        kind: GuestKind::Lxc,
+        node: "n1".into(),
+        name: None,
+        arch: arch.map(str::to_string),
+        status: "running".into(),
+        cpus: None,
+        maxmem: None,
+        mem: None,
+        uptime: None,
+        template: false,
+        tags: vec![],
+        stale: false,
+        config,
+        config_omitted: vec![],
+        config_restricted: false,
+        config_from_agent: false,
+        lxc_keys: vec![],
+        ha: false,
+        replicated: false,
+        detail_error: None,
+    };
+    let read = Some(serde_json::Map::new());
+    // PVE: no `arch` line in a config that was read is amd64 (PVE::LXC::Config); its own wins.
+    assert_eq!(host.guest_arch(&ct(read.clone(), None)), Some("amd64"));
+    assert_eq!(
+        host.guest_arch(&ct(read.clone(), Some("arm64"))),
+        Some("arm64")
+    );
+    // A config that was withheld says nothing: not a default.
+    assert_eq!(host.guest_arch(&ct(None, None)), None);
+    // A VM's arch is not read.
+    let mut vm = ct(read.clone(), None);
+    vm.kind = GuestKind::Qemu;
+    assert_eq!(host.guest_arch(&vm), None);
+    // On an appliance the default does not apply: only the board's entry names it.
+    host.kind = concord_core::HostKind::Appliance;
+    assert_eq!(host.guest_arch(&ct(read, None)), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_status_that_never_answers_costs_the_arch_and_not_the_host() {
+    /// Everything answers but the node's status.
+    struct HungStatus(MockPve);
+    #[async_trait]
+    impl PveApi for HungStatus {
+        async fn request(
+            &self,
+            m: Method,
+            p: &str,
+            q: &[(&str, String)],
+        ) -> Result<Value, PveError> {
+            if p == "/nodes/n1/status" {
+                return std::future::pending().await;
+            }
+            self.0.request(m, p, q).await
+        }
+    }
+    let config = InventoryConfig {
+        host_deadline: Duration::from_secs(30),
+        ..cfg()
+    };
+    let (mut p, h) = Poller::new(
+        vec![(
+            "a".into(),
+            Arc::new(HungStatus(simple(&[1]))) as Arc<dyn PveApi>,
+        )],
+        config,
+    );
+    let started = tokio::time::Instant::now();
+    p.run_cycle().await;
+    let host = snap(&h).hosts[0].clone();
+    assert_eq!(host.status, HostStatus::Ok, "{:?}", host.error);
+    assert_eq!(host.arch, None);
+    assert_eq!(host.guests.len(), 1);
+    // Its own short clock, far inside the host's deadline.
+    assert!(
+        started.elapsed() <= Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn a_pve_host_is_polled_exactly_as_before() {
     let mock = Arc::new(simple(&[1]));
     let (mut p, h) = Poller::new(vec![("a".into(), mock.clone() as Arc<dyn PveApi>)], cfg());

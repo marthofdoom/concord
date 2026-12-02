@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "not_ackable",
+    "error": "pool_unhealthy:1111 cannot be acknowledged: pool tank is DEGRADED: usb-DISK_B"
+  },
+  "status": 409
+}
