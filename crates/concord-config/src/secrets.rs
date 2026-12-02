@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::env::VarError;
 use std::path::{Path, PathBuf};
 
+use concord_core::HostKind;
 use concord_pve::Secret;
 use zeroize::Zeroizing;
 
@@ -11,11 +12,13 @@ use crate::{error_line, read_private, Config, ConfigError};
 pub const SECRETS_FILE_ENV: &str = "CONCORD_SECRETS_FILE";
 
 /// Token secrets by host name, and for hosts with updates the update token's
-/// and the host agent's. Printing it shows names only, since [`Secret`]
-/// redacts itself.
+/// and the host agent's. For an appliance `hosts` holds its inventory token (a
+/// read-only bearer token) and `action` its action token. Printing it shows
+/// names only, since [`Secret`] redacts itself.
 #[derive(Clone, Debug)]
 pub struct Secrets {
     hosts: BTreeMap<String, Secret>,
+    action: BTreeMap<String, Secret>,
     update: BTreeMap<String, Secret>,
     agent: BTreeMap<String, AgentToken>,
     migrate: BTreeMap<String, Secret>,
@@ -52,6 +55,13 @@ pub fn token_env_var(host: &str) -> String {
 /// the key `"<host>/update"`.
 pub fn update_env_var(host: &str) -> String {
     format!("CONCORD_UPDATE_TOKEN_{}", env_name(host))
+}
+
+/// The variable that overrides one appliance's action token; in the file, the key
+/// `"<host>/action"`. The appliance's inventory token is the host's own secret
+/// ([`token_env_var`], the key `"<host>"`).
+pub fn action_env_var(host: &str) -> String {
+    format!("CONCORD_ACTION_TOKEN_{}", env_name(host))
 }
 
 /// The variable that overrides one host's migration token secret; in the file,
@@ -107,6 +117,7 @@ impl Secrets {
         };
         let mut out = Secrets {
             hosts: BTreeMap::new(),
+            action: BTreeMap::new(),
             update: BTreeMap::new(),
             agent: BTreeMap::new(),
             migrate: BTreeMap::new(),
@@ -117,6 +128,16 @@ impl Secrets {
                 .or_else(|| raw.remove(&h.name).map(take))
                 .ok_or_else(|| missing(&h.name))?;
             out.hosts.insert(h.name.clone(), secret);
+            // Optional: without it the appliance is read and never written, because the
+            // client refuses a write it has no action token for.
+            if h.kind == HostKind::Appliance {
+                let action = lookup(env, &action_env_var(&h.name))?
+                    .map(Secret::new)
+                    .or_else(|| raw.remove(&format!("{}/action", h.name)).map(take));
+                if let Some(s) = action {
+                    out.action.insert(h.name.clone(), s);
+                }
+            }
             // Missing ones are not an error here: updates are then off on
             // that host, and say why, while the rest of Concord runs.
             // Also optional: without it the migration preflight says so.
@@ -150,6 +171,11 @@ impl Secrets {
 
     pub fn get(&self, host: &str) -> Option<&Secret> {
         self.hosts.get(host)
+    }
+
+    /// The action token of an appliance, if one was provided.
+    pub fn action(&self, host: &str) -> Option<&Secret> {
+        self.action.get(host)
     }
 
     /// The update token's secret of a host with updates configured.

@@ -180,6 +180,13 @@ one run that fails may remove the permission or user just before the other
 creates its token. That run then fails its check or, if it had already passed,
 its token sees no guests; set the permission again or enroll again.
 
+## Add an appliance
+
+An [island appliance](APPLIANCE.md) is not added with `--enroll` and `--add-host`, which make a PVE
+token on a PVE host. Its entry (`kind = "appliance"`, with no `token_id`) and its two secrets
+(`"<name>"` and `"<name>/action"`) are written by hand in the config and the secrets file, then
+Concord is restarted; [APPLIANCE.md](APPLIANCE.md#telling-the-controller-about-a-board) has them.
+
 ## Remove a host
 
     bash ./deploy.sh --remove-host 9100 pve2

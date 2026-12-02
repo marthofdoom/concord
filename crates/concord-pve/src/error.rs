@@ -57,6 +57,11 @@ pub enum PveError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// The appliance cannot do this: it answered 501 `not_supported`, or the request
+    /// is not a route the appliance contract has (never sent). The text is the reason.
+    #[error("not supported: {0}")]
+    NotSupported(String),
+
     /// A confining wrapper (the CON-49 test harness) refused the request
     /// before it reached the network. Distinct from `InvalidRequest` so a
     /// caller can tell "the guard said no" from "the request was malformed".
@@ -81,6 +86,12 @@ fn render_errors(errors: &Option<serde_json::Value>) -> String {
 /// `Connect`/`Timeout` themselves.
 impl From<PveError> for concord_core::Error {
     fn from(e: PveError) -> Self {
-        concord_core::Error::Api(e.to_string())
+        match e {
+            PveError::NotSupported(reason) => concord_core::Error::NotSupported {
+                operation: "appliance request",
+                reason,
+            },
+            e => concord_core::Error::Api(e.to_string()),
+        }
     }
 }

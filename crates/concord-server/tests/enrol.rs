@@ -269,8 +269,8 @@ impl Env {
     }
 
     /// The server as it starts over this env's store: h1 can be enrolled,
-    /// h2 has `[hosts.updates]` in its file, and h3 has never answered the
-    /// inventory.
+    /// h2 has `[hosts.updates]` in its file, h3 has never answered the
+    /// inventory and h4 is an appliance.
     async fn start(&self) -> App {
         let config = Config::parse(&format!(
             r#"
@@ -299,8 +299,14 @@ impl Env {
             api_url = "https://{}"
             fingerprint = "{}"
             token_id = "user1@pve!token-1"
+
+            [[hosts]]
+            name = "h4"
+            kind = "appliance"
+            api_url = "https://127.0.0.1:2"
+            fingerprint = "{}"
             "#,
-            self.pve.0, self.pve.1, self.pve.1, self.pve.0, self.pve.1
+            self.pve.0, self.pve.1, self.pve.1, self.pve.0, self.pve.1, self.pve.1
         ))
         .expect("config");
         let users = self.dir.path().join("users.toml");
@@ -323,6 +329,10 @@ impl Env {
             OciHost {
                 name: "h3".into(),
                 updates: Err("no [hosts.updates] in the configuration for this host".into()),
+            },
+            OciHost {
+                name: "h4".into(),
+                updates: Err("appliance: OCI updates are not supported in v1".into()),
             },
         ];
         let mut settings = Settings::new(self.journal_dir(), Duration::from_secs(3600));
@@ -1019,4 +1029,61 @@ async fn the_file_wins_over_a_stored_enrolment() {
         "{h}"
     );
     assert_eq!(h["reason"], "no update token secret");
+}
+
+#[tokio::test]
+async fn an_appliance_is_never_enrolled_and_a_kept_enrolment_of_it_is_not_used() {
+    let env = Env::new().await;
+    // An enrolment made while h4 was a PVE node, still in the store.
+    {
+        let store = Store::open(&env.dir.path().join("concord.db")).expect("store");
+        store
+            .put_enrolment(&concord_store::Enrolment {
+                host: "h4".into(),
+                node: "node1".into(),
+                token_id: "user2@pve!token-2".into(),
+                update_secret: UPDATE_SECRET.to_string().into(),
+                pool: "pool1".into(),
+                scratch_vmid_first: 9180,
+                scratch_vmid_last: 9183,
+                template_storage: "local".into(),
+                backup_storage: "local".into(),
+                platform: "linux/arm64".into(),
+                agent_url: format!("https://{}", env.agent.0),
+                agent_fingerprint: env.agent.1.to_string(),
+                agent_token: AGENT_TOKEN.to_string().into(),
+                key_sha256: "00".repeat(32),
+                enrolled_at: 1,
+                enrolled_by: "admin".into(),
+            })
+            .expect("put");
+    }
+    let app = env.start().await;
+    let (s, v, _) = call(
+        &app,
+        Some(&app.admin),
+        "POST",
+        "/api/v1/enrol/codes",
+        Some(json!({ "host": "h4" })),
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("appliance")),
+        "{v}"
+    );
+    let (_, v, _) = call(&app, Some(&app.admin), "GET", "/api/v1/enrol", None).await;
+    let h4 = v["hosts"]
+        .as_array()
+        .expect("hosts")
+        .iter()
+        .find(|h| h["host"] == "h4")
+        .expect("h4");
+    assert_eq!(h4["updates_enabled"], false, "{h4}");
+    assert!(
+        h4["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("appliance")),
+        "{h4}"
+    );
 }

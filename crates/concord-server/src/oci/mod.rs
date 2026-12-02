@@ -1012,6 +1012,9 @@ fn journals(dir: &Path) -> Vec<(String, u32, Option<Step>)> {
 /// One host's updater from its configuration, or why there is none. The
 /// update token is used for nothing else; the inventory keeps its own.
 pub fn updater(h: &HostConfig, secrets: &Secrets) -> Result<Updater, String> {
+    if h.kind == concord_core::HostKind::Appliance {
+        return Err("appliance: OCI updates are not supported in v1".into());
+    }
     let Some(u) = &h.updates else {
         return Err("no [hosts.updates] in the configuration for this host".into());
     };

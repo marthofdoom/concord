@@ -611,3 +611,190 @@ fn migrate_secrets_are_keyed_overridable_and_never_shown() {
     assert!(s.migrate("pve2").is_some());
     assert_eq!(migrate_env_var("pve-2"), "CONCORD_MIGRATE_TOKEN_PVE_2");
 }
+
+// ---- appliances ----
+
+const FP: &str = "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F";
+
+fn with_appliance(extra: &str) -> String {
+    format!(
+        "{EXAMPLE}\n[[hosts]]\nname = \"sg1100\"\nkind = \"appliance\"\napi_url = \"https://192.0.2.25:8017\"\nfingerprint = \"{FP}\"\n{extra}"
+    )
+}
+
+#[test]
+fn the_example_appliance_block_is_valid_when_uncommented() {
+    // The documented block, so a change to it cannot leave the example wrong.
+    let block: Vec<&str> = EXAMPLE
+        .lines()
+        .skip_while(|l| *l != "# name = \"sg1100\"")
+        .take_while(|l| l.starts_with("# "))
+        .map(|l| &l[2..])
+        .collect();
+    assert_eq!(block.len(), 4, "{block:?}");
+    let c = Config::parse(&format!("{EXAMPLE}\n[[hosts]]\n{}\n", block.join("\n"))).unwrap();
+    let h = c.hosts.last().unwrap();
+    assert_eq!(h.kind, concord_core::HostKind::Appliance);
+    assert_eq!(h.token_id, None);
+    assert!(c.hosts[..2]
+        .iter()
+        .all(|h| h.kind == concord_core::HostKind::Pve && h.token_id.is_some()));
+}
+
+#[test]
+fn an_appliance_host_parses_round_trips_and_a_pve_host_is_unchanged() {
+    let c = Config::parse(&with_appliance("")).unwrap();
+    assert_eq!(c.hosts.len(), 3);
+    let a = &c.hosts[2];
+    assert_eq!(
+        (a.kind, a.token_id.as_deref()),
+        (concord_core::HostKind::Appliance, None)
+    );
+    assert!(a.updates.is_none() && a.migrate.is_none());
+    assert_eq!(Config::parse(&toml::to_string(&c).unwrap()).unwrap(), c);
+    // `kind` is "pve" when absent or spelled, and a PVE host still needs its token id.
+    let spelled = swap("name = \"pve1\"\n", "name = \"pve1\"\nkind = \"pve\"\n");
+    assert_eq!(
+        Config::parse(&spelled).unwrap(),
+        Config::parse(EXAMPLE).unwrap()
+    );
+    assert!(err(&swap("token_id = \"user1@pve!token-1\"\n", "")).contains("hosts[0].token_id"));
+    // A PVE host's serialised form has no `kind`, so it reads as an older Concord's.
+    assert!(!toml::to_string(&Config::parse(EXAMPLE).unwrap())
+        .unwrap()
+        .contains("kind"));
+}
+
+#[test]
+fn what_an_appliance_does_not_take_is_refused_by_name() {
+    for (extra, field) in [
+        ("token_id = \"user1@pve!token-1\"\n", "hosts[2].token_id"),
+        (
+            "[hosts.updates]\ntoken_id = \"user2@pve!token-2\"\npool = \"p\"\nscratch_vmid_first = 99990\nscratch_vmid_last = 99999\ntemplate_storage = \"local\"\nbackup_storage = \"b\"\nplatform = \"linux/arm64\"\n",
+            "hosts[2].updates",
+        ),
+        ("[hosts.migrate]\ntoken_id = \"user3@pve!token-3\"\n", "hosts[2].migrate"),
+    ] {
+        let e = err(&with_appliance(extra));
+        assert!(e.starts_with(field), "{e}");
+    }
+}
+
+#[test]
+fn an_unknown_kind_is_refused_without_being_repeated() {
+    let text = swap(
+        "name = \"pve1\"\n",
+        &format!("name = \"pve1\"\nkind = \"{SECRET}\"\n"),
+    );
+    let e = err(&text);
+    assert!(e.starts_with("hosts[0].kind") && !e.contains(SECRET), "{e}");
+    assert!(err(&swap("name = \"pve1\"\n", "name = \"pve1\"\nkind = 3\n")).contains("kind"));
+}
+
+#[test]
+fn appliance_secrets_are_keyed_overridable_optional_and_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Config::parse(&with_appliance("")).unwrap();
+    let base = format!("{}sg1100 = \"{SECRET}\"\n", both());
+    // No action token: the appliance is read-only, and the rest loads.
+    c.secrets_file = Some(secrets_file(dir.path(), 0o600, &base));
+    let s = Secrets::load_with(&c, &no_env).unwrap();
+    assert!(s.get("sg1100").is_some() && s.action("sg1100").is_none());
+    // The action token is its own key; a PVE host's is not kept.
+    c.secrets_file = Some(secrets_file(
+        dir.path(),
+        0o600,
+        &format!("{base}\"sg1100/action\" = \"{OTHER}\"\n\"pve1/action\" = \"x\"\n"),
+    ));
+    let s = Secrets::load_with(&c, &no_env).unwrap();
+    assert!(s.action("sg1100").is_some() && s.action("pve1").is_none());
+    let shown = format!("{s:?}");
+    assert!(!shown.contains(SECRET) && !shown.contains(OTHER), "{shown}");
+    // The environment wins, for both.
+    let s = Secrets::load_with(&c, &|k| match k {
+        "CONCORD_TOKEN_SG1100" => Ok("inv-env".into()),
+        "CONCORD_ACTION_TOKEN_SG1100" => Ok("act-env".into()),
+        _ => Err(VarError::NotPresent),
+    })
+    .unwrap();
+    assert_eq!(
+        s.action("sg1100").map(|a| format!("{a:?}")),
+        Some("<redacted>".into())
+    );
+    assert_eq!(action_env_var("sg-1100"), "CONCORD_ACTION_TOKEN_SG_1100");
+    // An action variable that is set and empty is an error, not "no action token".
+    let e = Secrets::load_with(&c, &|k| match k {
+        "CONCORD_ACTION_TOKEN_SG1100" => Ok(String::new()),
+        _ => Err(VarError::NotPresent),
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("set but empty"), "{e}");
+}
+
+#[test]
+fn an_appliance_with_no_inventory_secret_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Config::parse(&with_appliance("")).unwrap();
+    // Only its action token: that is not a way to read it.
+    c.secrets_file = Some(secrets_file(
+        dir.path(),
+        0o600,
+        &format!("{}\"sg1100/action\" = \"{OTHER}\"\n", both()),
+    ));
+    let e = Secrets::load_with(&c, &no_env).unwrap_err();
+    assert!(
+        matches!(e, ConfigError::MissingSecret { ref host, .. } if host == "sg1100"),
+        "{e}"
+    );
+    assert!(!e.to_string().contains(OTHER));
+    // A secrets file others can read is refused as for any host.
+    c.secrets_file = Some(secrets_file(
+        dir.path(),
+        0o644,
+        &format!("{}sg1100 = \"{SECRET}\"\n", both()),
+    ));
+    let e = Secrets::load_with(&c, &no_env).unwrap_err();
+    assert!(matches!(e, ConfigError::SecretsFile { .. }), "{e}");
+    assert!(!e.to_string().contains(SECRET));
+}
+
+#[test]
+fn build_clients_makes_an_appliance_client_and_names_the_host_that_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Config::parse(&with_appliance("")).unwrap();
+    let write = |extra: &str| secrets_file(dir.path(), 0o600, &format!("{}{extra}", both()));
+    c.secrets_file = Some(write(&format!(
+        "sg1100 = \"{SECRET}\"\n\"sg1100/action\" = \"{OTHER}\"\n"
+    )));
+    let secrets = Secrets::load_with(&c, &no_env).unwrap();
+    let clients = c.build_clients(&secrets, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        clients.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["pve1", "pve2", "sg1100"]
+    );
+    // One value for both roles is refused, naming the host and not the value.
+    c.secrets_file = Some(write(&format!(
+        "sg1100 = \"{SECRET}\"\n\"sg1100/action\" = \"{SECRET}\"\n"
+    )));
+    let secrets = Secrets::load_with(&c, &no_env).unwrap();
+    let e = c
+        .build_clients(&secrets, Duration::from_secs(1))
+        .err()
+        .unwrap();
+    assert!(
+        e.to_string().contains("sg1100") && !e.to_string().contains(SECRET),
+        "{e}"
+    );
+}
+
+#[test]
+fn root_login_is_never_offered_to_an_appliance() {
+    let c = Config::parse(&with_appliance("")).unwrap();
+    let names: Vec<String> = c
+        .build_root_logins(Duration::from_secs(1))
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, ["pve1", "pve2"]);
+}

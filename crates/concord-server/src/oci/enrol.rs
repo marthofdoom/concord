@@ -28,6 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use concord_config::HostConfig;
+use concord_core::HostKind;
 use concord_harness::HarnessConfig;
 use concord_oci::update::{BindAgent, HttpAgent};
 use concord_pve::{ApiToken, Fingerprint, HttpPveClient, Permissions, PveApi, Secret};
@@ -280,6 +281,11 @@ impl Oci {
         let h = self
             .host_config(&e.host)
             .ok_or_else(|| format!("{} is not a configured host", e.host))?;
+        // An enrolment kept from when the host was a PVE node must not hand its PVE token to
+        // whatever the entry points at now.
+        if h.kind == HostKind::Appliance {
+            return Err("appliance: OCI updates are not supported in v1".into());
+        }
         let platform = e
             .platform
             .parse()
@@ -531,6 +537,15 @@ async fn make_code(
     let Some(h) = oci.host_config(&b.host) else {
         return error(StatusCode::NOT_FOUND, "no such host in the configuration");
     };
+    if h.kind == HostKind::Appliance {
+        // It has no PVE token, update pool or host agent to hand over: its tokens are set by
+        // `concord-agent init --role appliance` on the board.
+        return coded(
+            StatusCode::CONFLICT,
+            "appliance",
+            format!("{} is an appliance (kind = \"appliance\"): it does not enrol with deploy.sh; see docs/APPLIANCE.md", b.host),
+        );
+    }
     if h.updates.is_some() {
         return coded(
             StatusCode::CONFLICT,

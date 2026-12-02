@@ -3,6 +3,8 @@
 //! routes a board serves.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -220,6 +222,16 @@ pub const FAKE_ACTION_TOKEN: &str = "fake-action-token";
 /// An appliance on fakes: node `node`, the given board profile, and host files under `root`
 /// (`<root>/proc`, `<root>/sys`, `<root>/dev`, `<root>/etc`, with state in `<root>/state`).
 pub fn fake_app(node: &str, profile: BoardProfile, root: &Path) -> (ApplianceApp, Fakes) {
+    fake_app_pinned(node, profile, root, "AA:BB:CC")
+}
+
+/// As [`fake_app`], reporting `fingerprint` as the certificate it is served with.
+pub fn fake_app_pinned(
+    node: &str,
+    profile: BoardProfile,
+    root: &Path,
+    fingerprint: &str,
+) -> (ApplianceApp, Fakes) {
     let fakes = Fakes {
         guests: Arc::new(FakeGuests::default()),
         zfs: Arc::new(FakeZfs::default()),
@@ -234,7 +246,7 @@ pub fn fake_app(node: &str, profile: BoardProfile, root: &Path) -> (ApplianceApp
                 hash_token(FAKE_ACTION_TOKEN),
             )),
             node: node.to_string(),
-            fingerprint: "AA:BB:CC".into(),
+            fingerprint: fingerprint.into(),
             profile: Arc::new(profile),
             facts: Arc::new(HostFactsSource {
                 proc_dir: sys.proc.clone(),
@@ -255,4 +267,197 @@ pub fn fake_app(node: &str, profile: BoardProfile, root: &Path) -> (ApplianceApp
         Duration::ZERO,
     );
     (app, fakes)
+}
+
+/// A fake board served over TLS on a loopback port, through the daemon's own `serve` and its
+/// real router: what the controller's client and poller are tested against. The certificate
+/// is made for the test, and `fingerprint` is the pin a controller would configure for it.
+/// The server stops when this is dropped.
+pub struct FakeServer {
+    pub addr: SocketAddr,
+    /// SHA-256 of the certificate, upper-case hex pairs joined by colons, as a controller pins.
+    pub fingerprint: String,
+    /// The board's node name, as the server reports it.
+    pub node: String,
+    pub fakes: Fakes,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl FakeServer {
+    /// A board `node` whose host files are built under `root` (see [`fake_tree`]): no guests,
+    /// no pool, a normal bootctl, and [`FAKE_INVENTORY_TOKEN`] / [`FAKE_ACTION_TOKEN`] as its
+    /// tokens. Nobody is on the allow list, so only a caller on the board itself, such as a test
+    /// on the same host, is admitted, exactly as on a board.
+    pub async fn start(node: &str, root: &Path) -> std::io::Result<FakeServer> {
+        use sha2::Digest;
+        let other = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
+        fake_tree(root);
+        std::fs::write(root.join("proc/uptime"), "3600.25 100.00\n")?;
+        std::fs::write(root.join("proc/loadavg"), "0.10 0.20 0.30 1/100 4242\n")?;
+        let profile = BoardProfile::parse(FAKE_PROFILE).map_err(|e| other(&e))?;
+        let made = rcgen::generate_simple_self_signed(vec!["concord-agent".to_string()])
+            .map_err(|e| other(&e))?;
+        let der = made.cert.der().clone();
+        let fingerprint = crate::setup::colon_hex(sha2::Sha256::digest(der.as_ref()).as_slice());
+        let key = rustls::pki_types::PrivateKeyDer::try_from(made.key_pair.serialize_der())
+            .map_err(|e| other(&e))?;
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| other(&e))?
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key)
+        .map_err(|e| other(&e))?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (app, fakes) = fake_app_pinned(node, profile, root, &fingerprint);
+        let task = tokio::spawn(async move {
+            let _ = crate::http::serve(
+                listener,
+                tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+                super::http::router(app),
+                crate::http::Admit::ListedOnly(Vec::new()),
+            )
+            .await;
+        });
+        Ok(FakeServer {
+            addr,
+            fingerprint,
+            node: node.to_string(),
+            fakes,
+            task,
+        })
+    }
+
+    /// `https://127.0.0.1:PORT`, the form a controller's `api_url` takes.
+    pub fn url(&self) -> String {
+        format!("https://{}", self.addr)
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A board profile (`board.toml`) for a fake board.
+pub const FAKE_PROFILE: &str = r#"
+profile = "example-board"
+model = "Example Board 1"
+soc = "Example SoC"
+isa_level = "armv8.0-a"
+base_mac_ifname = "end0"
+bridge = "br0"
+
+[[ports]]
+label = "WAN"
+ifname = "lan1"
+kind = "switch_port"
+uplink = true
+
+[[ports]]
+label = "LAN"
+ifname = "lan0"
+kind = "switch_port"
+
+[[usb_ports]]
+label = "USB"
+bus = "usb1"
+max_mbps = 5000
+
+[bootctl]
+kind = "concord-bootctl"
+slots = ["A", "B"]
+trial_deadline_s = 600
+commands = ["install", "set-trial", "cancel-trial", "ack", "script-check"]
+"#;
+
+/// A fixture tree with one eMMC (the state partition on it) and one USB disk: the host files a
+/// [`fake_app`] reads under its `root` (and a [`FAKE_PROFILE`] board is read from).
+pub fn fake_tree(root: &Path) {
+    let w = |rel: &str, text: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    w("sys/class/net/end0/address", "02:00:00:aa:bb:01\n");
+    w("sys/class/net/lan1/address", "02:00:00:aa:bb:02\n");
+    w("sys/class/net/lan1/operstate", "up\n");
+    w("sys/class/net/lan1/speed", "1000\n");
+    w("sys/class/net/lan0/address", "02:00:00:aa:bb:03\n");
+    w("sys/class/net/lan0/operstate", "down\n");
+    w("sys/class/net/lan0/speed", "-1\n");
+    w("sys/class/net/br0/operstate", "up\n");
+    w(
+        "sys/class/watchdog/watchdog0/identity",
+        "Example Watchdog\n",
+    );
+    w("sys/class/watchdog/watchdog0/timeout", "180\n");
+    w("etc/machine-id", "0123456789abcdef0123456789abcdef\n");
+    w(
+        "proc/cpuinfo",
+        "processor\t: 0\nFeatures\t: fp asimd aes\n\nprocessor\t: 1\nFeatures\t: fp asimd aes\n",
+    );
+    w("proc/meminfo", "MemTotal:         973824 kB\nMemFree:          500000 kB\nMemAvailable:     800000 kB\nSwapTotal:        262140 kB\nSwapFree:         262140 kB\n");
+    w(
+        "proc/self/mounts",
+        "/dev/mmcblk1p4 /state ext4 rw,relatime 0 0\ntank/video /pool/mnt/video zfs rw 0 0\n",
+    );
+    // The eMMC and its partitions.
+    w(
+        "sys/devices/platform/soc/mmc0/block/mmcblk1/size",
+        "15269888\n",
+    );
+    w("sys/devices/platform/soc/mmc0/block/mmcblk1/device/x", "");
+    w(
+        "sys/devices/platform/soc/mmc0/block/mmcblk1/mmcblk1p4/partition",
+        "4\n",
+    );
+    w(
+        "sys/devices/platform/soc/mmc0/block/mmcblk1/mmcblk1p2/partition",
+        "2\n",
+    );
+    // A USB disk, one level below the USB device that carries the ids.
+    w("sys/devices/platform/soc/usb1/1-1/idVendor", "152d\n");
+    w("sys/devices/platform/soc/usb1/1-1/idProduct", "0578\n");
+    w("sys/devices/platform/soc/usb1/1-1/speed", "5000\n");
+    w(
+        "sys/devices/platform/soc/usb1/1-1/1-1:1.0/host0/block/sda/size",
+        "2000\n",
+    );
+    w(
+        "sys/devices/platform/soc/usb1/1-1/1-1:1.0/host0/block/sda/device/x",
+        "",
+    );
+    w(
+        "sys/devices/platform/soc/usb1/1-1/1-1:1.0/host0/block/sda/sda1/partition",
+        "1\n",
+    );
+    // Not physical: no device link.
+    w("sys/devices/virtual/block/zram0/size", "524288\n");
+    std::fs::create_dir_all(root.join("sys/block")).unwrap();
+    for (name, target) in [
+        ("mmcblk1", "../devices/platform/soc/mmc0/block/mmcblk1"),
+        (
+            "sda",
+            "../devices/platform/soc/usb1/1-1/1-1:1.0/host0/block/sda",
+        ),
+        ("zram0", "../devices/virtual/block/zram0"),
+    ] {
+        symlink(target, root.join("sys/block").join(name)).unwrap();
+    }
+    std::fs::create_dir_all(root.join("dev/disk/by-id")).unwrap();
+    std::fs::create_dir_all(root.join("dev/disk/by-partlabel")).unwrap();
+    for (dir, name, target) in [
+        ("by-id", "wwn-0x5000000000000001", "../../sda"),
+        ("by-id", "usb-Example_Disk_0001-0:0", "../../sda"),
+        ("by-id", "usb-Example_Disk_0001-0:0-part1", "../../sda1"),
+        ("by-id", "mmc-EXAMPLE_0x1234", "../../mmcblk1"),
+        ("by-partlabel", "state", "../../mmcblk1p4"),
+        ("by-partlabel", "slot-a", "../../mmcblk1p2"),
+    ] {
+        symlink(target, root.join("dev/disk").join(dir).join(name)).unwrap();
+    }
 }

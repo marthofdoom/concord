@@ -16,6 +16,7 @@
 )]
 
 mod api;
+mod appliance;
 mod auth;
 #[cfg(any(test, feature = "capture"))]
 mod capture;
@@ -57,6 +58,8 @@ pub use sanitize::{Leak, LeakScanner, Sanitizer, ESTATE_DIGESTS_ENV};
 pub use task::{wait_for_task, TaskOutcome, Upid, MIN_POLL_INTERVAL};
 pub use tls::{pinned_client_config, Fingerprint};
 
+#[cfg(test)]
+mod appliance_tests;
 #[cfg(test)]
 mod conn_tests;
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use concord_core::FENCE_DEADLINE;
+use concord_core::{HostKind, FENCE_DEADLINE};
 use concord_pve::{ApiToken, Fingerprint, PveError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
@@ -80,8 +80,15 @@ pub struct HostConfig {
     pub api_url: Url,
     #[serde(serialize_with = "as_string")]
     pub fingerprint: Fingerprint,
-    /// `USER@REALM!TOKENID`, without the secret.
-    pub token_id: String,
+    /// A Proxmox VE node (the default) or an island appliance, which is read through its own
+    /// API (`docs/APPLIANCE-API.md`) with bearer tokens instead of a PVE token.
+    #[serde(skip_serializing_if = "HostKind::is_pve")]
+    pub kind: HostKind,
+    /// `USER@REALM!TOKENID`, without the secret. Present for a PVE host and only then: an
+    /// appliance has no token id, its inventory token is the secret `"<host>"` and its action
+    /// token `"<host>/action"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
     /// OCI updates on this host; without it they are off here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updates: Option<HostUpdates>,
@@ -171,6 +178,8 @@ struct RawHost {
     name: Option<String>,
     api_url: Option<String>,
     fingerprint: Option<String>,
+    /// Text, so a wrong value is reported without being echoed.
+    kind: Option<String>,
     token_id: Option<String>,
     updates: Option<RawUpdates>,
     migrate: Option<RawMigrate>,
@@ -460,6 +469,46 @@ fn check_host(at: &str, raw: RawHost) -> Result<HostConfig, ConfigError> {
     let fingerprint = need(raw.fingerprint, "fingerprint")?
         .parse()
         .map_err(|e| from_pve("fingerprint", e))?;
+    let kind = match raw.kind.as_deref() {
+        None | Some("pve") => HostKind::Pve,
+        Some("appliance") => HostKind::Appliance,
+        // Not echoed: it is a free-text field and could be a pasted secret.
+        Some(_) => return Err(invalid(&field("kind"), "must be \"pve\" or \"appliance\"")),
+    };
+    if kind == HostKind::Appliance {
+        // What an appliance does not take is refused rather than ignored, so that a section
+        // that would have given it a PVE token or an update job is never silently dead.
+        for (present, key, why) in [
+            (
+                raw.token_id.is_some(),
+                "token_id",
+                "an appliance has no PVE token: its inventory token is the secret \"<host>\" and its action token \"<host>/action\"",
+            ),
+            (
+                raw.updates.is_some(),
+                "updates",
+                "OCI updates are not supported on an appliance",
+            ),
+            (
+                raw.migrate.is_some(),
+                "migrate",
+                "migration is not supported on an appliance",
+            ),
+        ] {
+            if present {
+                return Err(invalid(&field(key), why));
+            }
+        }
+        return Ok(HostConfig {
+            name,
+            api_url,
+            fingerprint,
+            kind,
+            token_id: None,
+            updates: None,
+            migrate: None,
+        });
+    }
     let token_id = need(raw.token_id, "token_id")?;
     ApiToken::parse_full_id(&token_id).map_err(|e| from_pve("token_id", e))?;
     let updates = match raw.updates {
@@ -480,7 +529,8 @@ fn check_host(at: &str, raw: RawHost) -> Result<HostConfig, ConfigError> {
         name,
         api_url,
         fingerprint,
-        token_id,
+        kind,
+        token_id: Some(token_id),
         updates,
         migrate,
     })
