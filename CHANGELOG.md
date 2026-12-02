@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 (2026-12-01)
+
+The controller's side of the appliance: its client, its place in the inventory, its node card
+and alerts, and the architecture guard for placement and migration.
+
+### Upgrading from 0.3.2
+
+Upgrade the server's container with `deploy.sh --upgrade` and the 0.3.3 template. Nothing changes
+for a PVE-only estate; the host agent is unchanged, so a 0.3.2 agent needs no upgrade.
 
 ### Added
 
