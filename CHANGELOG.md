@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (2026-12-01)
+
+The appliance's agent role and board status page, the arm64 build of the host agent, and
+placement that reads OCI containers' configurations through the host agent, so
+those guests are no longer Unknown. The pressure sampler now finds an enrolled
+host's agent too.
+
+### Upgrading from 0.3.1
+
+Upgrade the server's container with `deploy.sh --upgrade` and the 0.3.2 template,
+and re-run `concord-agent-install.sh` from this release on each host, checked
+against `SHA256SUMS`. The agent keeps its token, certificate and config. A host
+left on a 0.3.1 agent works as before, but its OCI containers stay Unknown in
+placement.
 
 ### Added
 
