@@ -577,6 +577,65 @@ held lease) and, after an update confirms, runs a post-check within 10 minutes (
 critical guests running) and raises an alert and offers `revert` when it fails. A boot-script update
 (`update-script`) is not part of v1 and is never combined with a slot trial.
 
+## The status page
+
+Besides the API, the daemon serves a board-local, read-only status page, so a board can be checked
+without the controller, or while the controller is down. It is a second listener, `status_listen` in
+`agent.toml`, **on by default for `role = "appliance"`** at `0.0.0.0:8018` (`status_listen = false`
+turns it off; the PVE role has no such page and refuses an address). It is plain HTTP, not HTTPS, and
+asks for nothing: no token, no cookie, no form, no action. The only gate is the board's nftables
+ruleset (8018 open on br0 and tailscale0, nothing else), and the agent binds the wildcard address, so a
+board must not run this listener without that ruleset. The API admits a connection from the board's own
+address as the board itself, so a relay on the board (a `tailscale serve` or an `ssh -L` in front of 8017
+or 8018) would make remote callers look local; the supported setup is `tailscaled` in kernel TUN mode
+with nothing fronting either port.
+
+- `GET /` is one static HTML page: inline style and script, nothing loaded from anywhere else, readable
+  on a phone. It fetches `/status.json` every 5 seconds and draws the whole page again; it has no input.
+- `GET /status.json` is the data below.
+- Any other method is `405` (`Allow: GET`); any other path is `404`; a GET that claims a body is `400`.
+  A query string is ignored. Every answer is `Cache-Control: no-store`, and none sets a cookie.
+- **Limits.** Each client (an address; an IPv6 address by its /64) may make 20 requests in 10 seconds,
+  and the table of clients is capped at 256, so a flood of addresses cannot grow it: while it is full of
+  live entries a new client is refused (`429`, `Retry-After`) until a window ends. A connection carries
+  one request, its head must arrive within 5 seconds, it is closed after 15 seconds whatever it is
+  doing, and at most 16 are served at once. The JSON is built at most every 2 seconds, by one request at
+  a time: a viewer who arrives during a build gets the last body if it is under a minute old, else `503`
+  with `Retry-After`, so a host tool that hangs ties up one thread, not one per viewer. It is bounded by
+  construction (at most 64 cores, 16 pools, one entry per alert kind) and is refused if it ever exceeds
+  16 KiB.
+
+`/status.json` is a fixed allow-list: a struct written for the page, never a serialization of the node
+card or of any other internal type, and a test pins its exact set of keys. Every key is always present;
+a reading the board cannot give is `null`.
+
+| Key | Meaning |
+|---|---|
+| `generated_at` | Unix seconds on the board. The page measures every age against it, so the viewer's clock does not matter. |
+| `complete` | `false` when the node card could not be read; `pools`, `alerts` and `image` are then empty. |
+| `healthy` | Whether the health gate's last evaluation passed. |
+| `uptime_s` | Seconds since boot. |
+| `image.slot`, `image.version`, `image.trial`, `image.pending_trial` | The slot this boot runs from (`A`/`B`), the Concord version of the running image (the agent's own; per-slot image versions are not recorded yet), whether this boot is an unconfirmed trial, and the slot an update is waiting to try. |
+| `temps.switch_c` | The hottest of the hwmon sensors whose `name` contains `switch`, found by name and never by `hwmonN`. |
+| `temps.cpu_c`, `temps.cpu_note` | The hottest sensor named `coretemp`, `k10temp`, `cpu_thermal`, `soc_thermal` or `armada_thermal`. A board with none (the SG-1100 has no SoC thermal) has `cpu_c: null` and `cpu_note: "not available on this board"`; the page shows that text, not a blank. |
+| `fan_rpm` | The fastest `fan*_input` of any hwmon, or `null`: the page shows a fan only if there is one. |
+| `load` | The 1, 5 and 15 minute load averages. |
+| `cpu.use_pct`, `cpu.cores_pct` | Percent busy between the two latest builds, in total and per core; `null` until two builds exist. |
+| `memory.*` | RAM total and available, swap total and used, ZFS ARC size and limit (`null` without ZFS), and `zram_size_bytes`, the size the zram devices are set to (`disksize`), not what they hold. |
+| `pressure.{cpu,memory,io}` | PSI `some` and `full` `avg10` in percent; `null` where the kernel has none (`cpu` has no `full` before Linux 5.13). |
+| `pools[]` | One entry per imported pool, **by position and without its name**: `state` (ONLINE, DEGRADED, SUSPENDED, ...) and `link_mbps`, the slowest known link among the pool's USB members (`null` if none is known). A member below 5000 reads at a glance. |
+| `alerts[]` | One entry per alert **kind** that is active, `kind`, one of `boot_script_fallback`, `script_check`, `trial_failed`, `auto_switched`, `unconfirmed_boots`, `state_invalid`, `pool_unhealthy`, `health_check` (the conditions of [Alerts](#alerts), in that order; never the pool, device or check each names), listed alphabetically by kind, and `since`, the unix time this agent first saw it. The agent looks every 30 seconds whether or not anyone has the page open, so `since` is when it began on this boot, not before a restart. That look builds the same card the API serves, through the same shared reads of the host tools. |
+| `controller_last_contact` | When a request carrying a valid token last reached the API, or `null` if none has since the agent started. The health gate's own loopback request carries no token and does not count. |
+
+Never on the page, by construction: guest names, addresses or configuration, pool and dataset names or
+paths, device ids, tokens or their hashes, the hostid, the machine id, any certificate detail, MAC
+addresses, the controller's address. The tests build a board whose guests, pools, paths and secrets are
+all distinctive and check that none of them is in the JSON or the page.
+
+The page reads through the same readers as the node card: the sensors, `/proc` and `/sys` come through
+the daemon's host-file root (the one the fixture trees of the other tests use), and the alerts are the
+ones `concord_core::appliance::alerts` derives from the card.
+
 ## Health gate
 
 The daemon creates `/run/concord/healthy` only after **all** of these pass, and the boot-confirm unit
@@ -606,8 +665,8 @@ show in `health.checks`. The daemon never marks a slot good itself; the boot-con
 
 `concord-agent` with `role = "appliance"` serves the read side of this contract: every route under
 [PVE-mirror reads](#pve-mirror-reads-inventory-token), the node card, `GET /v1/appliance/script-check`,
-and the health gate. The rest of this document is the contract for what is still to be built, and until
-it is, the daemon answers as follows.
+the health gate, and the [status page](#the-status-page). The rest of this document is the contract for
+what is still to be built, and until it is, the daemon answers as follows.
 
 - **Every write** (`POST`, `PUT`, `DELETE`) is `501 not_supported` for the action token and `403 forbidden`
   for the inventory token: no guest action, pool action, fence or OS update route exists yet.

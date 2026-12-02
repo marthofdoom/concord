@@ -47,7 +47,11 @@ pub fn nodes(node: &str, sys: &SysRoot, fingerprint: &str) -> Value {
 /// The first line of `/proc/stat` (proc_stat(5)): the busy and total jiffies of all CPUs. Idle
 /// and iowait are the time not busy.
 fn cpu_jiffies(stat: &str) -> Option<(u64, u64)> {
-    let l = stat.lines().find(|l| l.starts_with("cpu "))?;
+    line_jiffies(stat.lines().find(|l| l.starts_with("cpu "))?)
+}
+
+/// The busy and total jiffies of one `cpu`/`cpuN` line of `/proc/stat`.
+pub(super) fn line_jiffies(l: &str) -> Option<(u64, u64)> {
     let f: Vec<u64> = l
         .split_whitespace()
         .skip(1)

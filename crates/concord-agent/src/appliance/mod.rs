@@ -20,6 +20,7 @@ pub mod health;
 pub mod http;
 pub mod init;
 pub mod node;
+pub mod status;
 pub mod sys;
 pub mod zfs;
 
@@ -31,5 +32,7 @@ pub const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most output a host tool may produce.
 pub const TOOL_OUTPUT_MAX: usize = 256 * 1024;
 
+#[cfg(test)]
+mod status_tests;
 #[cfg(test)]
 mod tests;

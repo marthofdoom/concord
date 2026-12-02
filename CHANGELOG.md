@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The appliance's board-local status page (`status_listen`, on by default for `role = "appliance"`
+  at `0.0.0.0:8018`; the PVE role has none and refuses an address): plain HTTP GET, no password, no
+  cookie, no form, no action. `GET /` is one static page that polls `GET /status.json`, which carries
+  board health only (switch and CPU temperature, load and per-core use, memory, ARC, zram, pressure,
+  uptime, image slot, version and trial state, each pool's state and link speed, alerts, when the
+  controller last called) and never a guest, pool or dataset name, path, token, hostid or certificate
+  detail. The JSON is a fixed allow-list pinned by a test. It has a per-client rate limit with a bounded
+  table, request and connection timeouts, and a bounded response. The board's nftables ruleset is its
+  only gate (the listener binds the wildcard address), so a board must not run it without that ruleset. See `docs/APPLIANCE-API.md`, "The status
+  page", and `deploy/agent/agent.appliance.example.toml`.
+
 ## 0.3.1 (2026-12-01)
 
 Two fixes to the web console (its periodic refresh, and the placement panel's

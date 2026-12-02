@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 /// The path prefix of every route; a breaking change gets a new one.
 pub const API_PREFIX: &str = "/v1";
 pub const DEFAULT_PORT: u16 = 8017;
+/// The appliance's board-local status page (`docs/APPLIANCE-API.md`, "The status page").
+pub const STATUS_PORT: u16 = 8018;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {

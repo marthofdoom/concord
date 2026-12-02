@@ -119,8 +119,19 @@ certificate fingerprint recorded at enrolment.
 - The appliance does not know about dependents. The controller refuses or
   drains before it acts.
 
-The read side is built: the PVE-shaped reads, the node card and the health
-gate. Actions (guest power and lifecycle, pools, fence, OS update) are
+Each appliance also serves its own **status page** (`status_listen`, port
+8018, on by default): a read-only page of board health with no password, so a
+board can be checked from a phone without the controller. It shows temperatures
+(the switch's, and the CPU's only where the board has a sensor), load, memory,
+ARC and zram, pressure, uptime, the image slot and trial state, each pool's state
+and link speed, alerts, and when the controller last called. It never shows
+guest names or addresses, pool or dataset names, paths, tokens, the hostid or
+certificate details. It is gated by the board's firewall (br0 and tailscale0
+only), not by a password; [APPLIANCE-API.md](APPLIANCE-API.md#the-status-page)
+has the contract.
+
+The read side is built: the PVE-shaped reads, the node card, the health
+gate and the status page. Actions (guest power and lifecycle, pools, fence, OS update) are
 specified and not built; the daemon answers them `501 not_supported`.
 [APPLIANCE-API.md](APPLIANCE-API.md#what-the-daemon-serves-today) keeps the
 list.
