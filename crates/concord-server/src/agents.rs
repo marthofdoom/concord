@@ -11,14 +11,14 @@
 //! OCI updates keep their own `Updater`, which carries the same agent for the same
 //! reasons and a much longer timeout; they do not go through here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use concord_config::{Config, Secrets};
 use concord_core::agent::GuestConfigView;
-use concord_core::GuestKind;
+use concord_core::{GuestKind, HostKind};
 use concord_inventory::{ConfigFallback, Guest};
 use concord_oci::update::HttpAgent;
 use concord_pve::Fingerprint;
@@ -49,6 +49,9 @@ type Built = HashMap<(String, u128), (Target, Arc<HttpAgent>)>;
 pub struct AgentDirectory {
     /// Hosts with `[hosts.updates]`: the agent it names, or why there is none.
     configured: HashMap<String, Result<Target, String>>,
+    /// Appliances: the board is its own agent and is read through its API, so there is
+    /// no host agent to look up, configured or enrolled.
+    appliances: HashSet<String>,
     store: Arc<Store>,
     /// Built clients, by host and timeout, kept while the target they were built for
     /// is the one in force.
@@ -84,14 +87,29 @@ impl AgentDirectory {
                 Some((h.name.clone(), target))
             })
             .collect();
+        let appliances = config
+            .hosts
+            .iter()
+            .filter(|h| h.kind == HostKind::Appliance)
+            .map(|h| h.name.clone())
+            .collect();
         AgentDirectory {
             configured,
+            appliances,
             store,
             built: Mutex::new(HashMap::new()),
         }
     }
 
     fn target(&self, host: &str) -> Result<Target, String> {
+        // Before the store: an enrolment made under this name, by a host agent, is not
+        // this board's.
+        if self.appliances.contains(host) {
+            return Err(
+                "this host is an appliance: it is read through its own API, not a host agent"
+                    .into(),
+            );
+        }
         if let Some(t) = self.configured.get(host) {
             return t.clone();
         }
@@ -434,6 +452,33 @@ mod tests {
         assert!(base(&d.agent("pve1", T)).contains("192.0.2.11:9000"));
         store.remove_enrolment("pve1").expect("remove");
         assert!(d.agent("pve1", T).is_err());
+    }
+
+    #[test]
+    fn an_appliance_has_no_host_agent_even_if_something_is_enrolled_under_its_name() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let secrets = dir.path().join("secrets.toml");
+        std::fs::write(&secrets, "pve1 = \"a\"\npve2 = \"b\"\nsg1100 = \"c\"\n").expect("write");
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let text = include_str!("../../../concord.example.toml")
+            .replace(
+                "secrets_file = \"concord-secrets.toml\"",
+                &format!("secrets_file = {:?}", secrets.display().to_string()),
+            )
+            .replace(
+                "# Backup and sync traffic",
+                &format!("[[hosts]]\nname = \"sg1100\"\nkind = \"appliance\"\napi_url = \"https://192.0.2.25:8017\"\nfingerprint = \"{FP}\"\n\n# Backup and sync traffic"),
+            );
+        let config = Config::parse(&text).expect("config");
+        let secrets = Secrets::load(&config).expect("secrets");
+        let store = Arc::new(Store::in_memory().expect("store"));
+        enrol(&store, "sg1100", "https://192.0.2.25:8017");
+        enrol(&store, "pve1", "https://192.0.2.11:8017");
+        let d = AgentDirectory::new(&config, &secrets, store);
+        let why = d.agent("sg1100", T).expect_err("no host agent for a board");
+        assert!(why.contains("appliance"), "{why}");
+        // A PVE host's enrolment is unaffected.
+        assert!(base(&d.agent("pve1", T)).contains("192.0.2.11:8017"));
     }
 
     #[test]

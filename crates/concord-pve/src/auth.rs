@@ -164,3 +164,28 @@ fn uuid_shaped(s: &str) -> bool {
             _ => c.is_ascii_hexdigit(),
         })
 }
+
+/// The longest bearer token accepted. The appliance's own are 64 hex digits; this only
+/// keeps a pasted file from becoming a header.
+const MAX_BEARER: usize = 256;
+
+/// `Authorization: Bearer <token>` for an appliance, marked sensitive. The token is
+/// whatever the appliance was enrolled with, so only its shape is checked: non-empty,
+/// printable ASCII with no space, which is what keeps it one header value. Errors say
+/// what is wrong with it and never repeat it.
+pub(crate) fn bearer_header(token: &Secret) -> Result<HeaderValue, PveError> {
+    let t = token.expose();
+    if t.is_empty() || t.len() > MAX_BEARER || !t.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(PveError::InvalidRequest(format!(
+            "an appliance token must be 1 to {MAX_BEARER} printable ASCII characters with no space"
+        )));
+    }
+    let mut raw = format!("Bearer {t}");
+    let built = HeaderValue::from_str(&raw);
+    raw.zeroize();
+    let mut value = built.map_err(|_| {
+        PveError::InvalidRequest("token contains characters not allowed in an HTTP header".into())
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
+}

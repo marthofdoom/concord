@@ -17,6 +17,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use concord_config::{migrate_env_var, Config, ConfigError, Secrets};
 use concord_core::agent::{HostFacts, PathCheck};
+use concord_core::HostKind;
 use concord_inventory::{EstateSnapshot, InventoryHandle};
 use concord_migrate::{AgentFault, Endpoint, HostAgent, Request};
 use concord_oci::update::HttpAgent;
@@ -79,6 +80,10 @@ pub fn hosts(
 ) -> Result<Vec<MigHost>, ConfigError> {
     let mut out = Vec::new();
     for h in &config.hosts {
+        // An appliance is neither source nor target of a migration, so it has no clients here.
+        if h.kind == HostKind::Appliance {
+            continue;
+        }
         let client_err = |source| ConfigError::Client {
             host: h.name.clone(),
             source,
@@ -96,7 +101,10 @@ pub fn hosts(
                 host: h.name.clone(),
                 env: concord_config::token_env_var(&h.name),
             })?;
-        let api = client(&h.token_id, read)?;
+        let token_id = h.token_id.as_deref().ok_or_else(|| {
+            client_err(concord_pve::PveError::InvalidRequest("no token_id".into()))
+        })?;
+        let api = client(token_id, read)?;
         let migrate = match (&h.migrate, secrets.migrate(&h.name)) {
             (Some(m), Some(s)) => Ok(client(&m.token_id, s)?),
             (Some(_), None) => Err(format!(

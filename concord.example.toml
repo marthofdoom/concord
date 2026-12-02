@@ -15,7 +15,8 @@ poll_interval_secs = 10
 # 0600 or stricter. A relative path is relative to this file. The environment
 # variable CONCORD_SECRETS_FILE overrides it, and CONCORD_TOKEN_<NAME> (the name
 # in upper case, anything but letters and digits as `_`) overrides one host's
-# secret.
+# secret. An appliance host also has an optional action token, `"<name>/action"` (or
+# CONCORD_ACTION_TOKEN_<NAME>): without it the appliance is read and never written.
 secrets_file = "concord-secrets.toml"
 
 # Where Concord keeps its own state: its generated certificate, the state store
@@ -54,6 +55,8 @@ secrets_file = "concord-secrets.toml"
 
 [[hosts]]
 name = "pve1"
+# What the host is: "pve" (the default) or "appliance".
+# kind = "pve"
 api_url = "https://192.0.2.11:8006"
 # SHA-256, as `pvenode cert info` prints it.
 fingerprint = "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F"
@@ -77,6 +80,15 @@ name = "pve2"
 api_url = "https://192.0.2.12:8006"
 fingerprint = "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F"
 token_id = "user1@pve!token-1"
+
+# An island appliance (docs/APPLIANCE.md) is one more host entry, of kind "appliance". It has
+# no token_id, [hosts.updates] or [hosts.migrate]: its tokens are bearer tokens, the
+# read-only inventory token in the secrets file as "sg1100" and the action token as
+# "sg1100/action". `fingerprint` is the certificate the board made when it was enrolled.
+# name = "sg1100"
+# kind = "appliance"
+# api_url = "https://192.0.2.25:8017"
+# fingerprint = "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F"
 
 # Backup and sync traffic. The network gets a hard cap, derived from the speed
 # of the narrowest link on the path (Mbit/s) unless network_mb_per_sec sets it

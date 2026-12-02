@@ -131,7 +131,8 @@ only), not by a password; [APPLIANCE-API.md](APPLIANCE-API.md#the-status-page)
 has the contract.
 
 The read side is built: the PVE-shaped reads, the node card, the health
-gate and the status page. Actions (guest power and lifecycle, pools, fence, OS update) are
+gate and the status page, and the controller's client for them
+([Telling the controller about a board](#telling-the-controller-about-a-board)). Actions (guest power and lifecycle, pools, fence, OS update) are
 specified and not built; the daemon answers them `501 not_supported`.
 [APPLIANCE-API.md](APPLIANCE-API.md#what-the-daemon-serves-today) keeps the
 list.
@@ -242,6 +243,39 @@ admits no caller but itself. The machine id is not persisted: PID 1 reads it bef
 `/state` is mounted, and nothing identifies a board by it.
 `deploy/agent/agent.appliance.example.toml` lists every setting, and
 `deploy/agent/board.example.toml` the board profile the image ships.
+
+### Telling the controller about a board
+
+The controller reaches an appliance with the same client it uses for a PVE host, given a
+bearer token instead of a PVE token and the `/v1` base instead of `/api2/json`. A board is one
+more `[[hosts]]` entry, of `kind = "appliance"` (the default kind is `pve`):
+
+```toml
+[[hosts]]
+name = "sg1100"
+kind = "appliance"
+api_url = "https://192.0.2.25:8017"     # a locator: the pin below is the identity
+fingerprint = "AA:BB:..."                  # printed by `init` on the board
+```
+
+- **No `token_id`.** An appliance has no PVE token, so `token_id`, `[hosts.updates]` and
+  `[hosts.migrate]` are refused for it by name rather than ignored. OCI updates and migration
+  are not supported on an appliance.
+- **Two secrets, in the same secrets file or environment as every host's.** The **inventory**
+  token is the host's own secret, `sg1100 = "<64 hex>"` (override: `CONCORD_TOKEN_SG1100`). The
+  **action** token is `"sg1100/action" = "<64 hex>"` (override: `CONCORD_ACTION_TOKEN_SG1100`).
+  Make each with `openssl rand -hex 32` and give the board `printf %s "$TOKEN" | sha256sum`
+  (the hash only) as `--inventory-hash` / `--action-hash`. The two must differ.
+- **Closed when a secret is missing.** Without the inventory secret Concord does not start (as for
+  any host), and a secrets file that others can read is refused. Without the action token the board
+  is read and never written: a write is refused inside the controller and not sent. A variable
+  that is set and empty is an error, not a missing token. The client sends the inventory token on
+  every read and the action token on every write, never the other way round, and sends only the
+  routes the controller uses (a path outside `docs/APPLIANCE-API.md` is refused before the
+  network); the certificate must match the pin or no request is made, so no token goes to
+  another machine. A response over 4 MiB is refused.
+- **Not enrolled with `deploy.sh`.** The server's host-enrolment codes are refused for an
+  appliance, and the root-password sign-in (`pve_root_login`) is never offered to one.
 
 ## Backups
 

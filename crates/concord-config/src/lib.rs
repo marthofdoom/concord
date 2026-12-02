@@ -20,14 +20,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_core::HostKind;
 use concord_pve::{ApiToken, HttpPveClient, PveApi, PveError, RootLogin};
 
 pub use budget::Budget;
 pub use config::{Config, HostConfig, HostMigrate, HostUpdates};
 pub use private::{lock_beside, read_private, unsafe_for_root, write_private, DirLock};
 pub use secrets::{
-    agent_env_var, migrate_env_var, token_env_var, update_env_var, AgentToken, Secrets,
-    SECRETS_FILE_ENV,
+    action_env_var, agent_env_var, migrate_env_var, token_env_var, update_env_var, AgentToken,
+    Secrets, SECRETS_FILE_ENV,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +69,8 @@ impl Config {
         self.hosts
             .iter()
             .filter(|_| self.pve_root_login)
+            // An appliance has no PAM: a root password is never offered to it.
+            .filter(|h| h.kind == HostKind::Pve)
             .map(|h| {
                 RootLogin::new(&h.api_url, h.fingerprint, timeout)
                     .map(|r| (h.name.clone(), r))
@@ -95,11 +98,30 @@ impl Config {
                 let secret = secrets
                     .get(&h.name)
                     .ok_or_else(|| secrets::missing(&h.name))?;
-                let (user, id) = ApiToken::parse_full_id(&h.token_id).map_err(client_err)?;
-                let token = ApiToken::new(user, id, secret.clone());
-                let client = HttpPveClient::new(h.api_url.clone(), token, h.fingerprint, timeout)
-                    .map_err(client_err)?;
-                Ok((h.name.clone(), Arc::new(client) as Arc<dyn PveApi>))
+                let client: Arc<dyn PveApi> = match h.kind {
+                    HostKind::Pve => {
+                        let token_id = h.token_id.as_deref().ok_or_else(|| {
+                            client_err(PveError::InvalidRequest("no token_id".into()))
+                        })?;
+                        let (user, id) = ApiToken::parse_full_id(token_id).map_err(client_err)?;
+                        let token = ApiToken::new(user, id, secret.clone());
+                        Arc::new(
+                            HttpPveClient::new(h.api_url.clone(), token, h.fingerprint, timeout)
+                                .map_err(client_err)?,
+                        )
+                    }
+                    HostKind::Appliance => Arc::new(
+                        HttpPveClient::appliance(
+                            h.api_url.clone(),
+                            secret.clone(),
+                            secrets.action(&h.name).cloned(),
+                            h.fingerprint,
+                            timeout,
+                        )
+                        .map_err(client_err)?,
+                    ),
+                };
+                Ok((h.name.clone(), client))
             })
             .collect()
     }

@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The controller's client for an appliance (`HttpPveClient::appliance`) and host `kind`: a
+  `[[hosts]]` entry may say `kind = "appliance"` (default `pve`). The appliance is read with its
+  own API (`/v1`, bearer tokens) through the same `PveApi` the poller, sampler and task waiting
+  already use. Its **inventory token** is the host's secret (`<host>`, or `CONCORD_TOKEN_<HOST>`)
+  and its **action token** `"<host>/action"` (`CONCORD_ACTION_TOKEN_<HOST>`), optional: without
+  it the board is read-only and a write is refused before it is sent. Reads carry only the
+  inventory token and writes only the action token, the two must differ, the certificate pin is
+  checked before any token is sent, only routes in `docs/APPLIANCE-API.md` are sent
+  (`PveError::NotSupported` otherwise, which a `501 not_supported` from the board also becomes),
+  and a response is capped at 4 MiB. An appliance entry takes no `token_id`, `[hosts.updates]` or
+  `[hosts.migrate]` (refused by name); it is not enrolled with `deploy.sh`, is never offered a root
+  password, and gets no migration clients. `concord_agent::appliance::fake::FakeServer` serves the
+  daemon's real router, on fakes, over TLS for tests. See `docs/APPLIANCE.md`, "Telling the
+  controller about a board".
+
 ## 0.3.2 (2026-12-01)
 
 The appliance's agent role and board status page, the arm64 build of the host agent, and

@@ -51,6 +51,37 @@ pub enum GuestKind {
     Lxc,
 }
 
+/// What a configured host is: a Proxmox VE node, or an island appliance
+/// (`docs/APPLIANCE.md`). Decides which API the controller speaks to it and
+/// which secrets it needs. `pve` unless the configuration says otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostKind {
+    #[default]
+    Pve,
+    Appliance,
+}
+
+impl HostKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostKind::Pve => "pve",
+            HostKind::Appliance => "appliance",
+        }
+    }
+
+    /// Whether this is the default, so a serialised PVE host need not carry it.
+    pub fn is_pve(&self) -> bool {
+        matches!(self, HostKind::Pve)
+    }
+}
+
+impl fmt::Display for HostKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Anything Concord refuses to do, and why.
 ///
 /// Every variant is something an operator can act on. A migration that cannot
@@ -190,6 +221,19 @@ mod tests {
     fn guest_kind_serializes_as_pve_spells_it() {
         assert_eq!(serde_json::to_string(&GuestKind::Qemu).unwrap(), "\"qemu\"");
         assert_eq!(serde_json::to_string(&GuestKind::Lxc).unwrap(), "\"lxc\"");
+    }
+
+    #[test]
+    fn host_kind_spells_as_the_configuration_does_and_defaults_to_pve() {
+        assert_eq!(HostKind::default(), HostKind::Pve);
+        assert_eq!(serde_json::to_string(&HostKind::Pve).unwrap(), "\"pve\"");
+        assert_eq!(
+            serde_json::from_str::<HostKind>("\"appliance\"").unwrap(),
+            HostKind::Appliance
+        );
+        assert!(serde_json::from_str::<HostKind>("\"esxi\"").is_err());
+        assert_eq!(HostKind::Appliance.to_string(), "appliance");
+        assert!(HostKind::Pve.is_pve() && !HostKind::Appliance.is_pve());
     }
 
     #[test]
