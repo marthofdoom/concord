@@ -1,0 +1,9 @@
+# The arm64 appliance boards (SG-1100: 2x Cortex-A53, UDM: 4x Cortex-A57) run Debian
+# trixie, glibc 2.41. Both have aes, sha2 and crc32, so one build serves both; an A57
+# runs A53-tuned code. Applies to this target only, never to x86_64.
+#
+# This is the target's rustflags, which an exported RUSTFLAGS replaces: the arm64 CI and
+# release steps run cargo under `env -u RUSTFLAGS` so these stay in force.
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+rustflags = ["-C", "target-cpu=cortex-a53", "-C", "target-feature=+aes,+sha2,+crc"]

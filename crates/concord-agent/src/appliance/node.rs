@@ -19,12 +19,14 @@ pub fn pveversion() -> String {
     format!("concord-appliance/{}", concord_core::VERSION)
 }
 
+/// The commit this binary was built from (build.rs), or empty when the build had no git checkout.
+const REPOID: &str = env!("CONCORD_REPOID");
+
 pub fn version() -> Value {
     json!({
         "version": concord_core::VERSION,
         "release": "appliance",
-        // No build stamps a commit id into the binary yet.
-        "repoid": "",
+        "repoid": REPOID,
         "api": API_VERSION,
         "role": "appliance",
     })
@@ -95,11 +97,13 @@ pub fn uname() -> (String, String, String, String) {
     if unsafe { libc::uname(&mut u) } != 0 {
         return Default::default();
     }
+    // c_char is i8 on x86_64 and u8 on aarch64: `to_ne_bytes` reads the byte on both, where a
+    // plain `as u8` is a no-op cast clippy refuses on arm64.
     let s = |f: &[libc::c_char]| {
         let b: Vec<u8> = f
             .iter()
             .take_while(|c| **c != 0)
-            .map(|c| *c as u8)
+            .map(|c| c.to_ne_bytes()[0])
             .collect();
         String::from_utf8_lossy(&b).into_owned()
     };
@@ -117,7 +121,7 @@ pub fn hostname() -> String {
         .nodename
         .iter()
         .take_while(|c| **c != 0)
-        .map(|c| *c as u8)
+        .map(|c| c.to_ne_bytes()[0])
         .collect();
     String::from_utf8_lossy(&b).into_owned()
 }
@@ -267,6 +271,18 @@ mod tests {
             (concord_core::VERSION, "appliance")
         );
         assert_eq!(version()["api"], json!(1));
+        // The stamp is the build's commit; empty only where git could not name one.
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        match head {
+            Some(h) => assert_eq!(v.repoid, h[..12], "repoid is the build's commit"),
+            None => assert!(v.repoid.is_empty() || v.repoid.len() == 12, "{}", v.repoid),
+        }
         let ns: Vec<concord_pve::NodeInfo> =
             serde_json::from_value(nodes("board1", &sys, "AA:BB")).unwrap();
         assert_eq!(ns.len(), 1);

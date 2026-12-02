@@ -43,7 +43,12 @@ head -c 4096 /dev/urandom >"$T/ct/concord-0.1.0-amd64.tar.xz"
 echo "$(sha256sum <"$T/ct/concord-0.1.0-amd64.tar.xz" | cut -d' ' -f1)  x" >"$T/ct/concord-0.1.0-amd64.tar.xz.sha256"
 echo ctl >"$T/ctl"
 echo agent >"$T/agent"
-"$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/agent" --out "$T/rel" >/dev/null || { echo "assemble failed" >&2; exit 1; }
+# The first 20 bytes of an ELF header: magic, 64-bit little-endian, e_machine 0xb7 (arm64) or 0x3e (x86_64).
+elf() { printf "\\x7fELF\\x02\\x01\\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\\x03\\0\\x$1\\0rest" >"$2"; }
+elf b7 "$T/agent-arm64"
+elf 3e "$T/agent-x86"
+A64=(--agent-arm64 "$T/agent-arm64")
+"$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/agent" "${A64[@]}" --out "$T/rel" >/dev/null || { echo "assemble failed" >&2; exit 1; }
 
 # Stub gh: state is files under $T/gh. FAIL_UPLOAD_AT=N dies at the Nth file,
 # CORRUPT=1 stores a damaged copy of the first file.
@@ -74,14 +79,22 @@ export PATH=$T/bin:$PATH
 reset() { rm -rf "$T/gh"; mkdir -p "$T/gh"; }
 state() { cat "$T/gh/state" 2>/dev/null; }
 
-expect "assemble without --agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --out "$T/rel2"
+expect "assemble without --agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" "${A64[@]}" --out "$T/rel2"
 : >"$T/empty"
-expect "assemble with an empty agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/empty" --out "$T/rel3"
-for f in concord-agent concord-agent-install.sh; do
+expect "assemble with an empty agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/empty" "${A64[@]}" --out "$T/rel3"
+expect "assemble without --agent-arm64" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/agent" --out "$T/rel2"
+expect "assemble with an empty arm64 agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/agent" --agent-arm64 "$T/empty" --out "$T/rel8"
+expect "assemble refuses an x86_64 binary as the arm64 agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/agent" --agent-arm64 "$T/agent-x86" --out "$T/rel9"
+expect "assemble refuses a non-ELF arm64 agent" fail "$S" assemble --version 0.1.0 --template-dir "$T/ct" --concordctl "$T/ctl" --agent "$T/agent" --agent-arm64 "$T/agent" --out "$T/rel10"
+for f in concord-agent concord-agent-arm64 concord-agent-install.sh; do
 	grep -q "  $f\$" "$T/rel/SHA256SUMS" && ok "SHA256SUMS lists $f" || bad "SHA256SUMS lists $f"
 done
 cp -r "$T/rel" "$T/rel4" && rm "$T/rel4/concord-agent"
 expect "verify refuses a missing agent" fail "$S" verify "$T/rel4" 0.1.0
+cp -r "$T/rel" "$T/rel6" && rm "$T/rel6/concord-agent-arm64"
+expect "verify refuses a missing arm64 agent" fail "$S" verify "$T/rel6" 0.1.0
+cp -r "$T/rel" "$T/rel7" && echo x >>"$T/rel7/concord-agent-arm64"
+expect "verify refuses an altered arm64 agent" fail "$S" verify "$T/rel7" 0.1.0
 cp -r "$T/rel" "$T/rel5" && echo x >>"$T/rel5/concord-agent-install.sh"
 expect "verify refuses an altered installer" fail "$S" verify "$T/rel5" 0.1.0
 expect "verify ok" 0 "$S" verify "$T/rel" 0.1.0

@@ -82,7 +82,9 @@ appliance does not implement answers 501 with the reason, for example `GET /v1/a
 All answer `{"data": ...}`, with PVE's field names. `{node}` is the appliance's hostname.
 
 - `GET /v1/version`: `{"version","release":"appliance","repoid","api":1,"role":"appliance"}`. `repoid` is
-  an empty string while no build stamps a commit id into the binary.
+  the first 12 hex digits of the git commit the binary was built from (`build.rs`), or an empty string
+  when the build had no git checkout or no `git`, for example from a source tarball. It is a build
+  label, not a PVE repository id.
 - `GET /v1/nodes`: `[{"node","status":"online","uptime","ssl_fingerprint":"AA:..."}]`.
 - `GET /v1/nodes/{node}/status`: the PVE node-status shape. `cpu` (0..1), `cpuinfo{cores,cpus,model,sockets}`,
   `current-kernel{machine,release,sysname,version}`, `loadavg` (strings), `memory{total,used,free,available}`,

@@ -58,6 +58,50 @@ jobs:
       - name: Leak scan
         run: cargo run -p concord-pve --locked --features capture --example leakscan
 
+  # The appliance boards are arm64 (Debian trixie, glibc 2.41). Cross-built, linked with the cross gcc
+  # because ring needs C; the CPU baseline is in .cargo/config.toml.
+  arm64:
+    name: arm64 cross-build
+    # Pinned: the binary links against this image's glibc (2.39), and scripts/check-glibc.sh refuses
+    # one newer than the boards'. `ubuntu-latest` would move to a newer one without a change here.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            binutils-aarch64-linux-gnu qemu-user
+          rustup component add clippy
+          rustup target add aarch64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # `env -u RUSTFLAGS`: an exported RUSTFLAGS replaces the CPU baseline that .cargo/config.toml sets
+      # for this target. -D warnings is passed to clippy instead.
+      - name: clippy (arm64)
+        run: env -u RUSTFLAGS cargo clippy --locked --target aarch64-unknown-linux-gnu -p concord-agent --all-targets --all-features -- -D warnings
+
+      - name: Build the agent (arm64)
+        run: env -u RUSTFLAGS cargo build --release --locked --target aarch64-unknown-linux-gnu -p concord-agent
+
+      - name: glibc ceiling script tests
+        run: scripts/tests/glibc.sh
+
+      - name: Check the binary
+        run: |
+          bin=target/aarch64-unknown-linux-gnu/release/concord-agent
+          file "$bin" | grep -q 'ELF 64-bit LSB.*ARM aarch64'
+          scripts/check-glibc.sh "$bin"
+          # build.rs stamped the commit this was built from.
+          grep -aqF "$(git rev-parse HEAD | cut -c1-12)" "$bin"
+          # It starts on the baseline CPU. Not a test run: only the start-up path executes.
+          qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu "$bin" --version
+
   template:
     name: Container template
     runs-on: ubuntu-latest

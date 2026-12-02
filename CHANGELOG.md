@@ -14,6 +14,20 @@
   table, request and connection timeouts, and a bounded response. The board's nftables ruleset is its
   only gate (the listener binds the wildcard address), so a board must not run it without that ruleset. See `docs/APPLIANCE-API.md`, "The status
   page", and `deploy/agent/agent.appliance.example.toml`.
+- arm64 build for the appliance boards: `concord-agent` cross-built for `aarch64-unknown-linux-gnu`
+  (glibc 2.41, Debian trixie), compiled for the Cortex-A53 with `aes`, `sha2` and `crc`, which both
+  boards' CPUs have. The flags apply to that target only. CI cross-builds and lints it on every pull
+  request, checks the binary's glibc ceiling (`scripts/check-glibc.sh`) and starts it under qemu.
+- Releases attach `concord-agent-arm64`, listed in `SHA256SUMS`. `release.sh assemble` takes
+  `--agent-arm64 FILE` and refuses a file that is not an arm64 ELF.
+- The appliance's `GET /v1/version` now carries `repoid`: the first 12 hex digits of the git commit
+  the binary was built from, empty when the build had no git checkout. It applies to every build of
+  `concord-agent`, x86_64 included.
+
+### Fixed
+
+- `concord-agent` no longer fails to lint on arm64, where `c_char` is unsigned: the `uname` and hostname
+  reads now convert the bytes in a way that is correct on both signednesses.
 
 ## 0.3.1 (2026-12-01)
 
