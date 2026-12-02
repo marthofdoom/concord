@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use concord_config::{Config, Secrets};
 use concord_core::agent::GuestConfigView;
-use concord_inventory::ConfigFallback;
+use concord_core::GuestKind;
+use concord_inventory::{ConfigFallback, Guest};
 use concord_oci::update::HttpAgent;
 use concord_pve::Fingerprint;
 use concord_store::Store;
@@ -161,6 +162,34 @@ impl Default for Lifetimes {
     }
 }
 
+/// What the inventory last listed of a guest. PVE's guest list has no creation time
+/// or other id that outlives a vmid (`PVE::LXC::vmstatus`, LXC.pm:261-415; for VMs
+/// `PVE::QemuServer::vmstatus`, QemuServer.pm:2534), so these are what tell another
+/// guest under the same vmid apart:
+/// its kind, its name, and an uptime that went down (a guest that was stopped or
+/// restarted, and a new one, start again from 0).
+struct Seen {
+    kind: GuestKind,
+    name: Option<String>,
+    uptime: Option<u64>,
+}
+
+impl Seen {
+    fn of(g: &Guest) -> Self {
+        Seen {
+            kind: g.kind,
+            name: g.name.clone(),
+            uptime: g.uptime,
+        }
+    }
+
+    fn same_guest_as(&self, before: &Seen) -> bool {
+        self.kind == before.kind
+            && self.name == before.name
+            && !matches!((self.uptime, before.uptime), (Some(now), Some(then)) if now < then)
+    }
+}
+
 #[derive(Default)]
 struct Held {
     good: HashMap<(String, u32), (Instant, GuestConfigView)>,
@@ -169,6 +198,8 @@ struct Held {
     guest_failed: HashMap<(String, u32), (Instant, String)>,
     /// A host whose agent could not be reached or refused us: every guest of it.
     host_failed: HashMap<String, (Instant, String)>,
+    /// Each host's guests as its last read listed them; as large as that list.
+    seen: HashMap<String, HashMap<u32, Seen>>,
 }
 
 /// The configs of containers PVE refuses to the read-only token, read through the
@@ -256,6 +287,24 @@ impl AgentConfigs {
 
 #[async_trait]
 impl ConfigFallback for AgentConfigs {
+    fn listed(&self, host: &str, guests: &[Guest]) {
+        let now: HashMap<u32, Seen> = guests.iter().map(|g| (g.vmid, Seen::of(g))).collect();
+        let mut h = lock(&self.held);
+        let before = h.seen.remove(host).unwrap_or_default();
+        // A guest gone from the list, or not the one listed under its vmid before,
+        // has no config here: what was read for the old one must not stand in for
+        // the new one when the agent fails, nor be served as fresh. A guest listed
+        // for the first time has nothing held from before this list.
+        let keep = |vmid: &u32| match (now.get(vmid), before.get(vmid)) {
+            (Some(n), Some(b)) => n.same_guest_as(b),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        h.good.retain(|(hh, v), _| hh != host || keep(v));
+        h.guest_failed.retain(|(hh, v), _| hh != host || keep(v));
+        h.seen.insert(host.to_string(), now);
+    }
+
     async fn restricted_config(&self, host: &str, vmid: u32) -> Result<GuestConfigView, String> {
         let key = (host.to_string(), vmid);
         if let Some(v) = self.held_within(&key, self.life.fresh) {
@@ -442,5 +491,64 @@ mod tests {
             .agent("pve1", T)
             .expect_err("refused")
             .contains("fingerprint"));
+    }
+
+    fn guest(vmid: u32, kind: &str, name: &str, uptime: u64) -> Guest {
+        serde_json::from_value(serde_json::json!({
+            "vmid": vmid, "kind": kind, "node": "node1", "name": name, "status": "running",
+            "cpus": null, "maxmem": null, "mem": null, "uptime": uptime,
+            "template": false, "tags": [], "stale": false
+        }))
+        .expect("guest")
+    }
+
+    #[test]
+    fn what_is_held_for_a_vmid_goes_when_the_guest_under_it_changes() {
+        let (d, _store, _t) = directory(false, false, false);
+        let c = AgentConfigs::new(Arc::new(d));
+        let held = |vmid: u32| c.held_within(&("pve1".to_string(), vmid), Duration::MAX);
+        let fill = |list: &[Guest]| {
+            c.listed("pve1", list);
+            for vmid in [301, 302, 303, 304] {
+                c.remember_good(("pve1".into(), vmid), &GuestConfigView::default());
+                c.remember_failure(("pve1".into(), vmid + 100), false, "no such guest");
+            }
+            c.remember_good(("pve2".into(), 301), &GuestConfigView::default());
+        };
+        let first = [
+            guest(301, "lxc", "a", 50),
+            guest(302, "lxc", "b", 50),
+            guest(303, "lxc", "c", 50),
+            guest(304, "lxc", "d", 50),
+            guest(401, "lxc", "e", 50),
+        ];
+        fill(&first);
+        // The same guests, a cycle on.
+        let later: Vec<Guest> = first
+            .iter()
+            .map(|g| guest(g.vmid, "lxc", g.name.as_deref().unwrap(), 60))
+            .collect();
+        c.listed("pve1", &later);
+        assert!([301, 302, 303, 304].iter().all(|v| held(*v).is_some()));
+        assert!(c.recent_failure(&("pve1".into(), 401)).is_some());
+
+        // 301 destroyed; 302 another guest's name; 303 restarted or recreated
+        // (uptime went down); 304 now a VM; 401 gone, so its 404 is forgotten.
+        c.listed(
+            "pve1",
+            &[
+                guest(302, "lxc", "other", 70),
+                guest(303, "lxc", "c", 5),
+                guest(304, "qemu", "d", 70),
+            ],
+        );
+        for v in [301, 302, 303, 304] {
+            assert!(held(v).is_none(), "{v} still held");
+        }
+        assert!(c.recent_failure(&("pve1".into(), 401)).is_none());
+        // Another host's are its own.
+        assert!(c
+            .held_within(&("pve2".to_string(), 301), Duration::MAX)
+            .is_some());
     }
 }

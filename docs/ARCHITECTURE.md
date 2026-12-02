@@ -329,8 +329,20 @@ is not read in time stays unknown until the next cycle; a host that answered is 
 reported dead for it).
 The agent reads `/etc/pve/lxc/{vmid}.conf` on the host (`PVE::AbstractConfig::config_file`,
 `AbstractConfig.pm:43-47`, with `LXC/Config.pm:64`), as PVE parses it (`parse_pct_config`,
-`LXC/Config.pm:1128-1224`: the current section only, and `lxc.environment.runtime`
-lines are what the API calls `env`, `:1184-1189`), and answers with exactly what the
+`LXC/Config.pm:1128-1224`; `lxc.environment.runtime` lines are what the API calls
+`env`, `:1184-1189`) and merges it as PVE's own `GET .../config` does for every other
+container (`load_current_config` without `current`, `AbstractConfig.pm:230-253`,
+from `API2/LXC/Config.pm:94`): each value of the `[pve:pending]` section replaces the
+main one, then each key of its `delete:` line (`,` `;` or blanks between keys, a
+leading `!` dropped, `AbstractConfig.pm:75-92`) is removed unless its value reads as
+false, and snapshot sections are left out. A change waiting on a running container, a
+bind mount or a device among them (`LXC/Config.pm:1748-1758`), therefore counts before the restart that applies
+it, as it does for every other container. Two points depart from the GET, both toward
+more ties: pending raw `lxc.*` settings, which the GET leaves out but the next start
+installs (`LXC/Config.pm:1885`), are named; and a pending section PVE's parser would
+not take line by line (a line it skips, a delete entry that is not a key, a second
+pending header) makes the guest Unknown, with `(unrecognised)`. It then answers
+with exactly what the
 inventory already shows every API user for any container: the keys on the allowlist
 (`concord_core::guest_config`, shared with the inventory), the names of the keys it
 withheld, and the names of the raw `lxc.*` settings. **`env`, `lxc.environment*`
@@ -344,7 +356,12 @@ agent"). With no agent for the host, an agent that does not answer within three
 seconds, or one that predates the route, the guest stays Unknown, as it was.
 
 A failed read (no answer, a 5xx) does not drop what the last good one said, for up to
-five minutes; an answer that the host has no such guest does. A failure keeps the agent from being asked again for a minute (the whole host's
+five minutes; an answer that the host has no such guest does, and so does a host's
+guest list on which the vmid is gone or names another guest: another kind, another
+name, or an uptime lower than before (PVE's list has no creation time, `PVE::LXC::vmstatus`,
+`LXC.pm:261-415`, so a stopped or restarted guest is treated as new too; a guest
+destroyed and recreated stopped under the same name between two polls is not told
+apart). A failure keeps the agent from being asked again for a minute (the whole host's
 agent for an error that is not about the guest, the one guest otherwise), so a dark
 agent costs one timeout a minute and a hiccup does not flap a guest's ties. At most
 512 configs are held.

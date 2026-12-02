@@ -59,6 +59,11 @@ pub trait ConfigFallback: Send + Sync {
     /// The config of `vmid` on `host` (the operator's name for it). An `Err` leaves
     /// the guest as PVE left it: restricted, its ties unknown.
     async fn restricted_config(&self, host: &str, vmid: u32) -> Result<GuestConfigView, String>;
+
+    /// Every guest `host`'s read just listed, before any of them is asked about, so
+    /// what is held for a guest that has gone, or whose id another guest now has,
+    /// can be dropped. Called only for a host that answered.
+    fn listed(&self, host: &str, guests: &[Guest]);
 }
 
 /// Read side of the inventory. Cheap to clone.
@@ -155,6 +160,7 @@ impl Poller {
                         // deadline: the fallback can make a config known, never make a
                         // host that answered look dead.
                         if let (Some(f), HostStatus::Ok) = (&fallback, host.status) {
+                            f.listed(&host.name, &host.guests);
                             let left = deadline.saturating_sub(started.elapsed());
                             read_restricted(
                                 f.as_ref(),

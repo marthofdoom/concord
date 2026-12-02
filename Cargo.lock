@@ -273,6 +273,7 @@ dependencies = [
  "clap",
  "concord-core",
  "concord-inventory",
+ "concord-placement",
  "concord-pve",
  "getrandom 0.2.17",
  "hyper",

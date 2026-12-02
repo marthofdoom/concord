@@ -669,6 +669,9 @@ use concord_core::agent::GuestConfigView;
 struct FakeAgent {
     answers: std::collections::HashMap<u32, Result<GuestConfigView, String>>,
     asked: std::sync::Mutex<Vec<(String, u32)>>,
+    /// Each `listed` call: the host, its guests' ids, and how many reads had been
+    /// asked for by then.
+    listed: std::sync::Mutex<Vec<(String, Vec<u32>, usize)>>,
     /// Never answers.
     hangs: bool,
 }
@@ -678,6 +681,7 @@ impl FakeAgent {
         Arc::new(FakeAgent {
             answers: answers.into_iter().collect(),
             asked: Default::default(),
+            listed: Default::default(),
             hangs: false,
         })
     }
@@ -685,6 +689,15 @@ impl FakeAgent {
 
 #[async_trait]
 impl ConfigFallback for FakeAgent {
+    fn listed(&self, host: &str, guests: &[Guest]) {
+        let asked = self.asked.lock().unwrap().len();
+        self.listed.lock().unwrap().push((
+            host.into(),
+            guests.iter().map(|g| g.vmid).collect(),
+            asked,
+        ));
+    }
+
     async fn restricted_config(&self, host: &str, vmid: u32) -> Result<GuestConfigView, String> {
         self.asked.lock().unwrap().push((host.into(), vmid));
         if self.hangs {
@@ -814,6 +827,7 @@ async fn an_agent_that_never_answers_does_not_hold_the_poll() {
     let fb = Arc::new(FakeAgent {
         answers: Default::default(),
         asked: Default::default(),
+        listed: Default::default(),
         hangs: true,
     });
     let long = InventoryConfig {
@@ -849,4 +863,17 @@ async fn without_a_fallback_a_refused_config_is_unknown_as_before() {
     assert!(g.config_restricted && !g.config_from_agent && g.config.is_none());
     let v = serde_json::to_value(g).unwrap();
     assert!(v.get("config_from_agent").is_none());
+}
+
+#[tokio::test]
+async fn the_fallback_hears_every_listed_guest_before_it_is_asked() {
+    let fb = FakeAgent::new(vec![]);
+    poll_with(fb.clone()).await;
+    // All of the host's guests, VMs too: an id that is a VM now is not the
+    // container it was.
+    assert_eq!(
+        *fb.listed.lock().unwrap(),
+        [("a".to_string(), vec![7, 8, 9], 0)]
+    );
+    assert_eq!(*fb.asked.lock().unwrap(), [("a".to_string(), 7)]);
 }

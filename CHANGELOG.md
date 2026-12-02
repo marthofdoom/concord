@@ -27,7 +27,10 @@
   token (those that set environment variables, so every OCI container) from the
   host's own agent, which reads it on the host: new agent route
   `GET /v1/config/{vmid}`. Such a guest is no longer Unknown for that reason alone:
-  Floating, or tied by what its config shows. The route serves only the keys the
+  Floating, or tied by what its config shows. The agent merges pending changes in as
+  PVE's own `GET .../config` does for every other container (a bind mount or device
+  changed on a running container counts before the restart), and a pending section it
+  cannot read exactly leaves the guest Unknown. The route serves only the keys the
   inventory already shows every API user; **`env`, `lxc.environment*` values,
   `hookscript`, `entrypoint`, the description and every unlisted key are never sent**,
   and the server filters the answer again. A guest read this way has
