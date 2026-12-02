@@ -44,6 +44,21 @@ const PVE_ONLY_KEYS: [&str; 7] = [
     "required_modules",
 ];
 
+/// `status_listen`: where the appliance's read-only status page listens. An address turns it on
+/// there, `true` on the default address, `false` off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StatusListen {
+    Flag(bool),
+    Addr(SocketAddr),
+}
+
+/// The status page's default address: the wildcard, because the board's nftables ruleset (br0 and
+/// tailscale0 only) is the gate, not the bind (design §29.9).
+pub fn default_status_addr() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], concord_core::agent::STATUS_PORT))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -52,6 +67,10 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Role::is_pve")]
     pub role: Role,
     pub listen: SocketAddr,
+    /// The appliance's read-only status page. Absent means on at `0.0.0.0:8018` for the appliance
+    /// role; the PVE role has no such page and refuses an address (`false` is accepted there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_listen: Option<StatusListen>,
     /// The only addresses a connection is accepted from. For the PVE role an empty list accepts
     /// any; for the appliance role it accepts none but the board itself.
     /// The agent runs as root and its token is the only other lock, so an
@@ -241,6 +260,7 @@ impl Config {
         Config {
             role: Role::Pve,
             listen: SocketAddr::from(([0, 0, 0, 0], concord_core::agent::DEFAULT_PORT)),
+            status_listen: None,
             allow: Vec::new(),
             cert: dir.join("tls.pem"),
             key: dir.join("tls.key"),
@@ -259,6 +279,8 @@ impl Config {
     pub fn appliance_defaults(dir: &Path) -> Self {
         Config {
             role: Role::Appliance,
+            // Written out, so an operator reading the file sees the page and its address.
+            status_listen: Some(StatusListen::Addr(default_status_addr())),
             token_hash: None,
             store: None,
             appliance: Some(ApplianceConfig::defaults(dir)),
@@ -275,6 +297,16 @@ impl Config {
             }
         }
         Ok(toml::to_string(&t)?)
+    }
+
+    /// Where the status page listens, or `None` when it is off. On by default for the appliance
+    /// role, never on for the PVE role.
+    pub fn status_addr(&self) -> Option<SocketAddr> {
+        match (self.role, self.status_listen) {
+            (Role::Pve, _) | (_, Some(StatusListen::Flag(false))) => None,
+            (Role::Appliance, None | Some(StatusListen::Flag(true))) => Some(default_status_addr()),
+            (Role::Appliance, Some(StatusListen::Addr(a))) => Some(a),
+        }
     }
 
     /// The PVE role's hash file; `load` has checked it is there for that role.
@@ -313,6 +345,16 @@ impl Config {
                 if c.appliance.is_some() {
                     anyhow::bail!("{}: [appliance] needs role = \"appliance\"", path.display());
                 }
+                // A key that is silently ignored would look like a setting.
+                if matches!(
+                    c.status_listen,
+                    Some(StatusListen::Addr(_) | StatusListen::Flag(true))
+                ) {
+                    anyhow::bail!(
+                        "{}: status_listen is a key of the appliance role; the pve role has no status page",
+                        path.display()
+                    );
+                }
                 for (what, p) in [("token_hash", &c.token_hash), ("store", &c.store)] {
                     match p {
                         Some(p) => paths.push((what, p)),
@@ -332,6 +374,13 @@ impl Config {
                 if let Some(k) = PVE_ONLY_KEYS.iter().find(|k| raw.contains_key(**k)) {
                     anyhow::bail!(
                         "{}: {k} is a key of the pve role; the appliance role does not read it",
+                        path.display()
+                    );
+                }
+                if matches!(c.status_addr(), Some(s) if s.port() != 0 && s.port() == c.listen.port())
+                {
+                    anyhow::bail!(
+                        "{}: status_listen and listen must use different ports",
                         path.display()
                     );
                 }
@@ -495,5 +544,76 @@ mod tests {
             std::fs::write(&p, &bad).unwrap();
             assert!(Config::load(&p).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_status_page_is_on_for_an_appliance_and_never_for_a_pve_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.toml");
+        let load = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            Config::load(&p)
+        };
+        let app = Config::appliance_defaults(Path::new("/state/concord/agent"))
+            .to_toml()
+            .unwrap();
+        let key = "status_listen = \"0.0.0.0:8018\"\n";
+        assert!(app.contains(key), "{app}");
+        let bare = app.replace(key, "");
+        let want = Some(SocketAddr::from(([0, 0, 0, 0], 8018)));
+        // Absent, written, `true` and an address that is not the default.
+        assert_eq!(load(&bare).unwrap().status_addr(), want);
+        assert_eq!(load(&app).unwrap().status_addr(), want);
+        assert_eq!(
+            load(&format!("status_listen = true\n{bare}"))
+                .unwrap()
+                .status_addr(),
+            want
+        );
+        assert_eq!(
+            load(&format!("status_listen = \"192.0.2.9:9000\"\n{bare}"))
+                .unwrap()
+                .status_addr(),
+            Some("192.0.2.9:9000".parse().unwrap())
+        );
+        // Off is a choice that has to be made.
+        assert_eq!(
+            load(&format!("status_listen = false\n{bare}"))
+                .unwrap()
+                .status_addr(),
+            None
+        );
+        // The API's port, and anything that is not an address.
+        for bad in [
+            "status_listen = \"0.0.0.0:8017\"\n",
+            "status_listen = \"not-an-address\"\n",
+            "status_listen = 8018\n",
+        ] {
+            assert!(load(&format!("{bad}{bare}")).is_err(), "{bad}");
+        }
+
+        // A PVE host has no page: absent or off, never an address, and `status_addr` says so.
+        let pve = Config::defaults(Path::new("/etc/concord-agent"));
+        assert_eq!(pve.status_addr(), None);
+        let text = pve.to_toml().unwrap();
+        assert!(!text.contains("status_listen"));
+        assert_eq!(load(&text).unwrap().status_addr(), None);
+        assert_eq!(
+            load(&format!("status_listen = false\n{text}"))
+                .unwrap()
+                .status_addr(),
+            None
+        );
+        for bad in [
+            "status_listen = true\n",
+            "status_listen = \"0.0.0.0:8018\"\n",
+        ] {
+            let e = load(&format!("{bad}{text}")).unwrap_err().to_string();
+            assert!(e.contains("status_listen"), "{e}");
+        }
+        // Even a config that got past `load` with an address never opens a page on a PVE role.
+        let mut c = pve;
+        c.status_listen = Some(StatusListen::Addr(default_status_addr()));
+        assert_eq!(c.status_addr(), None);
     }
 }

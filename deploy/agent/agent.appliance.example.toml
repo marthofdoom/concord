@@ -12,6 +12,13 @@ role = "appliance"
 # The address and port the API listens on.
 listen = "0.0.0.0:8017"
 
+# The read-only status page (docs/APPLIANCE-API.md, "The status page"): plain HTTP, GET only, no
+# password, board health only. On by default for this role, and on the wildcard address because the
+# board's nftables ruleset (8018 open on br0 and tailscale0 only) is its gate, not the bind. An
+# address moves it, `true` is this default, `false` turns the page off. It must not use the API's
+# port.
+status_listen = "0.0.0.0:8018"
+
 # The only addresses a connection is accepted from: the Concord addresses of the full hosts. An
 # empty or absent list admits no caller but the board itself (the PVE role's empty list admits
 # any; the appliance's does not).

@@ -47,7 +47,7 @@ fn agent_rss(sys: &SysRoot) -> u64 {
 }
 
 /// The sum of `disksize` over the zram devices (ABI: sysfs-block-zram, bytes).
-fn zram_bytes(sys: &SysRoot) -> u64 {
+pub(super) fn zram_bytes(sys: &SysRoot) -> u64 {
     let Ok(rd) = std::fs::read_dir(sys.sys.join("block")) else {
         return 0;
     };

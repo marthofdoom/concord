@@ -19,6 +19,8 @@ struct Daemon {
     child: Child,
     dir: tempfile::TempDir,
     addr: SocketAddr,
+    /// Where the status page was asked to listen (whether or not it is on).
+    status: SocketAddr,
 }
 
 impl Drop for Daemon {
@@ -61,6 +63,12 @@ fn free_port() -> u16 {
 /// Enrols (unless `tokens` is false) and starts an appliance whose every path is in a temporary
 /// directory and whose tools are stand-ins, so the health gate can pass on any machine.
 fn start(allow: &[&str], tokens: bool) -> Daemon {
+    start_with(allow, tokens, true)
+}
+
+/// As [`start`], with the status page on (a free port, so tests do not meet on 8018) or turned
+/// off by `status_listen = false`.
+fn start_with(allow: &[&str], tokens: bool, status_on: bool) -> Daemon {
     // One at a time: a script written here while another test forks a process could still be
     // open for writing in that fork when it is run ("text file busy").
     static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -96,12 +104,18 @@ fn start(allow: &[&str], tokens: bool) -> Daemon {
         0o755,
     );
     let port = free_port();
+    let status_port = free_port();
+    let status_line = if status_on {
+        format!("status_listen = \"127.0.0.1:{status_port}\"\n")
+    } else {
+        "status_listen = false\n".to_string()
+    };
     let allow: Vec<String> = allow.iter().map(|a| format!("\"{a}\"")).collect();
     let p = |rel: &str| d.join(rel).display().to_string();
     let cfg = w(
         "agent/agent.toml",
         &format!(
-            "role = \"appliance\"\nlisten = \"127.0.0.1:{port}\"\nallow = [{}]\n\
+            "role = \"appliance\"\nlisten = \"127.0.0.1:{port}\"\n{status_line}allow = [{}]\n\
              cert = \"{}\"\nkey = \"{}\"\n[appliance]\n\
              inventory_hash = \"{}\"\naction_hash = \"{}\"\nstate_dir = \"{}\"\n\
              state_mount = \"/\"\nhealthy_file = \"{}\"\nboard_profile = \"{}\"\n\
@@ -166,7 +180,12 @@ fn start(allow: &[&str], tokens: bool) -> Daemon {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    Daemon { child, dir, addr }
+    Daemon {
+        child,
+        dir,
+        addr,
+        status: format!("127.0.0.1:{status_port}").parse().unwrap(),
+    }
 }
 
 /// Whether a connection from `source` is kept after accept. A refused one is closed before the
@@ -278,4 +297,47 @@ async fn a_board_without_token_hashes_serves_health_only_and_never_reports_healt
         d.log()
     );
     assert!(d.log().contains("check=config"), "{}", d.log());
+}
+
+/// One plain-HTTP exchange with the status page: what it sends before closing the connection.
+fn http(addr: SocketAddr, request: &str) -> String {
+    use std::io::Write;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(request.as_bytes()).unwrap();
+    let mut out = String::new();
+    // A reset after the answer is still an answer.
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_page_is_served_beside_the_api_and_only_by_get() {
+    let d = start(&[], true);
+    let t = Instant::now();
+    while TcpStream::connect(d.status).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(20), "{}", d.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let json = http(d.status, "GET /status.json HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(json.starts_with("HTTP/1.1 200"), "{json}");
+    assert!(json.contains("\"generated_at\""), "{json}");
+    assert!(http(d.status, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").contains("<!doctype html>"));
+    assert!(http(
+        d.status,
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+    )
+    .starts_with("HTTP/1.1 405"));
+    // The API is untouched by it: still TLS, still gated.
+    assert_eq!(loopback_health(d.addr, d.pin()).await, Ok(()));
+    // The page needs no allow-list entry (the board's firewall is its gate), the API still does.
+    assert!(!admitted(d.addr, "127.0.0.2"));
+    assert!(http(d.status, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_told_status_listen_false_opens_no_status_port() {
+    let d = start_with(&[], true, false);
+    assert_eq!(loopback_health(d.addr, d.pin()).await, Ok(()));
+    assert!(TcpStream::connect(d.status).is_err());
 }

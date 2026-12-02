@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Concord appliance status</title>
+<style>
+:root{--bg:#f6f7f9;--fg:#1c2128;--mut:#5b6571;--card:#fff;--line:#d7dce2;--ok:#1a7f37;--warn:#9a6700;--bad:#cf222e}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1318;--fg:#e6eaef;--mut:#9aa5b1;--card:#171c23;--line:#2b333d;--ok:#3fb950;--warn:#d29922;--bad:#f85149}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif}
+main{max-width:46rem;margin:0 auto}
+h1{font-size:1.25rem;margin:0 0 .25rem}
+h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:0 0 .5rem}
+.sub{color:var(--mut);font-size:.85rem;margin:0 0 1rem}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:0 0 12px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:3px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.row span:first-child{color:var(--mut)}
+.row span:last-child{text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.banner{border-radius:8px;padding:10px 14px;margin:0 0 12px;border:1px solid var(--line);background:var(--card);font-weight:600}
+</style>
+</head>
+<body>
+<main>
+<h1>Concord appliance status</h1>
+<p class="sub">Read-only board health. Refreshes every 5 seconds.</p>
+<noscript><p class="banner bad">This page needs JavaScript to show the readings.</p></noscript>
+<div id="out"></div>
+</main>
+<script>
+"use strict";
+var out = document.getElementById("out");
+var lastGood = 0;
+function el(tag, cls, text) {
+  var e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null) e.textContent = text;
+  return e;
+}
+function row(parent, k, v, cls) {
+  var r = el("div", "row");
+  r.appendChild(el("span", "", k));
+  r.appendChild(el("span", cls || "", v));
+  parent.appendChild(r);
+}
+function sect(title) {
+  var s = el("section");
+  s.appendChild(el("h2", "", title));
+  out.appendChild(s);
+  return s;
+}
+function num(v, digits, unit) {
+  return v === null || v === undefined ? "not available" : v.toFixed(digits) + (unit || "");
+}
+function bytes(n) {
+  if (n === null || n === undefined) return "not available";
+  var u = ["B", "KiB", "MiB", "GiB", "TiB"], i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i === 0 ? 0 : 1) + " " + u[i];
+}
+function dur(s) {
+  if (s === null || s === undefined) return "not available";
+  var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (d ? d + "d " : "") + (d || h ? h + "h " : "") + m + "m";
+}
+function ago(now, t) {
+  if (t === null || t === undefined) return "never since this agent started";
+  return dur(Math.max(0, now - t)) + " ago";
+}
+function render(d) {
+  out.textContent = "";
+  var b = el("div", "banner " + (d.healthy ? "ok" : "bad"), d.healthy ? "Healthy" : "Not healthy");
+  out.appendChild(b);
+  if (!d.complete) out.appendChild(el("div", "banner warn", "Some readings are unavailable."));
+
+  var s = sect("Alerts");
+  if (d.alerts.length === 0) row(s, "None", "", "ok");
+  d.alerts.forEach(function (a) { row(s, a.kind.replace(/_/g, " "), "since " + ago(d.generated_at, a.since), "bad"); });
+
+  s = sect("Board");
+  row(s, "Uptime", dur(d.uptime_s));
+  row(s, "Switch temperature", num(d.temps.switch_c, 1, " °C"));
+  row(s, "CPU temperature", d.temps.cpu_c === null ? (d.temps.cpu_note || "not available") : num(d.temps.cpu_c, 1, " °C"));
+  if (d.fan_rpm !== null) row(s, "Fan", d.fan_rpm + " rpm");
+  row(s, "Controller last seen", ago(d.generated_at, d.controller_last_contact));
+
+  s = sect("Image");
+  row(s, "Slot", d.image.slot === null ? "not available" : d.image.slot);
+  row(s, "Version", d.image.version);
+  row(s, "Trial boot", d.image.trial ? "yes" : "no", d.image.trial ? "warn" : "");
+  if (d.image.pending_trial !== null) row(s, "Trial pending in slot", d.image.pending_trial, "warn");
+
+  s = sect("CPU and load");
+  row(s, "Load (1, 5, 15 min)", d.load === null ? "not available" : d.load.join("  "));
+  row(s, "CPU use", num(d.cpu.use_pct, 0, " %"));
+  d.cpu.cores_pct.forEach(function (c, i) { row(s, "Core " + i, num(c, 0, " %")); });
+  ["cpu", "memory", "io"].forEach(function (k) {
+    var p = d.pressure[k];
+    row(s, "Pressure " + k + " (some / full, 10 s)", num(p.some_avg10, 2, " %") + (p.full_avg10 === null ? "" : " / " + num(p.full_avg10, 2, " %")));
+  });
+
+  s = sect("Memory");
+  var m = d.memory;
+  row(s, "RAM in use", bytes(m.total_bytes === null || m.available_bytes === null ? null : m.total_bytes - m.available_bytes) + " of " + bytes(m.total_bytes));
+  row(s, "Swap in use", bytes(m.swap_used_bytes) + " of " + bytes(m.swap_total_bytes));
+  row(s, "ZFS ARC", m.arc_bytes === null ? "not available" : bytes(m.arc_bytes) + " (limit " + bytes(m.arc_max_bytes) + ")");
+  row(s, "zram size", bytes(m.zram_size_bytes));
+
+  s = sect("Pools");
+  if (d.pools.length === 0) row(s, "No pool imported", "");
+  d.pools.forEach(function (p, i) {
+    var cls = p.state === "ONLINE" ? "ok" : "bad";
+    row(s, "Pool " + (i + 1), p.state + (p.link_mbps === null ? "" : ", link " + p.link_mbps + " Mbit/s"), cls);
+  });
+}
+function failed(msg) {
+  var banner = document.getElementById("stale");
+  if (!banner) { banner = el("div", "banner bad"); banner.id = "stale"; out.insertBefore(banner, out.firstChild); }
+  banner.textContent = msg + (lastGood ? " Last good reading " + Math.round((Date.now() - lastGood) / 1000) + " s ago." : "");
+}
+function poll() {
+  fetch("/status.json", { cache: "no-store", credentials: "omit" })
+    .then(function (r) {
+      if (!r.ok) throw new Error(r.status === 429 ? "Too many requests; slowing down." : "The board answered " + r.status + ".");
+      return r.json();
+    })
+    .then(function (d) { lastGood = Date.now(); render(d); })
+    .catch(function (e) { failed(e && e.message ? e.message : "The board did not answer."); })
+    .then(function () { setTimeout(poll, 5000); });
+}
+poll();
+</script>
+</body>
+</html>

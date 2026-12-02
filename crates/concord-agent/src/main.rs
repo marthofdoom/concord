@@ -19,6 +19,9 @@ use concord_agent::appliance::health::{
 use concord_agent::appliance::http::{router as appliance_router, ApplianceApp, Parts};
 use concord_agent::appliance::init::{init as appliance_init, ApplianceInit, TokenKind};
 use concord_agent::appliance::node::hostname;
+use concord_agent::appliance::status::{
+    router as status_router, serve as serve_status, Limits, StatusPage,
+};
 use concord_agent::appliance::sys::SysRoot;
 use concord_agent::appliance::zfs::ZfsCli;
 use concord_agent::auth::{hash_token, new_token, parse_hashes, Auth, RoleAuth, MAX_TOKENS};
@@ -292,10 +295,23 @@ async fn run_appliance(path: &Path, c: Config) -> anyhow::Result<()> {
         }),
         health: health.clone(),
     });
+    // The status page reads through the same backends as the API; it is on by default for this
+    // role and off only when the config says so.
+    let status_page = c.status_addr().map(|_| StatusPage::new(app.clone()));
     let listener = tokio::net::TcpListener::bind(c.listen).await?;
     // The port the kernel gave, when the config asked for any.
     let listen = listener.local_addr()?;
-    tracing::info!(version = concord_core::VERSION, role = "appliance", %listen, allow = ?c.allow, "concord-agent serving");
+    // A page that was asked for and cannot be bound stops the daemon, as the API's own bind
+    // does: a trial of an image whose page is not up is not confirmed.
+    let status_listener = match c.status_addr() {
+        Some(a) => Some(
+            tokio::net::TcpListener::bind(a)
+                .await
+                .with_context(|| format!("status_listen: cannot bind {a}"))?,
+        ),
+        None => None,
+    };
+    tracing::info!(version = concord_core::VERSION, role = "appliance", %listen, status = ?status_listener.as_ref().and_then(|l| l.local_addr().ok()), allow = ?c.allow, "concord-agent serving");
     let probe = Arc::new(HostProbe {
         config_path: path.to_path_buf(),
         cfg: a,
@@ -303,6 +319,7 @@ async fn run_appliance(path: &Path, c: Config) -> anyhow::Result<()> {
         runner,
         auth,
     });
+    let alert_page = status_page.clone();
     let gate = async move {
         loop {
             let loopback = loopback_health(listen, cert_sha256).await;
@@ -310,6 +327,10 @@ async fn run_appliance(path: &Path, c: Config) -> anyhow::Result<()> {
             match tokio::task::spawn_blocking(move || evaluate(p.as_ref(), loopback)).await {
                 Ok(checks) => health.record(checks),
                 Err(e) => tracing::error!(error = %e, "the health checks did not run"),
+            }
+            // Gives the status page's alerts their start time even when nobody is looking at it.
+            if let Some(page) = alert_page.clone() {
+                let _ = tokio::task::spawn_blocking(move || page.body()).await;
             }
             tokio::time::sleep(RECHECK).await;
         }
@@ -320,9 +341,16 @@ async fn run_appliance(path: &Path, c: Config) -> anyhow::Result<()> {
         appliance_router(app),
         Admit::ListedOnly(c.allow.clone()),
     );
+    let status_serving = async {
+        match (status_listener, status_page) {
+            (Some(l), Some(page)) => serve_status(l, status_router(page), Limits::default()).await,
+            _ => std::future::pending().await,
+        }
+    };
     until_stopped(async {
         tokio::select! {
             r = serving => r,
+            r = status_serving => r,
             () = gate => Ok(()),
         }
     })

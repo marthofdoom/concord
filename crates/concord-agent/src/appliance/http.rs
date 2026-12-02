@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -136,6 +137,9 @@ struct Caches {
     script: Mutex<Option<(Instant, ScriptCheck)>>,
     cpu: CpuUse,
     rates: CpuRates,
+    /// Unix seconds of the last request that carried a valid token; 0 for none since start. The
+    /// status page shows it as the controller's last contact.
+    last_contact: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -161,12 +165,20 @@ impl ApplianceApp {
                 script: Mutex::new(None),
                 cpu: CpuUse::default(),
                 rates: CpuRates::default(),
+                last_contact: AtomicU64::new(0),
             }),
         }
     }
 
     pub fn parts(&self) -> &Parts {
         &self.parts
+    }
+
+    /// When a caller with a valid token last reached the API. A connection relayed from the board
+    /// itself counts too (the API cannot tell it from a controller's), so this is "a token holder",
+    /// which is the controller in the supported setup.
+    pub fn last_contact(&self) -> Option<u64> {
+        Some(self.caches.last_contact.load(Ordering::Relaxed)).filter(|t| *t != 0)
     }
 
     pub fn zfs_snapshot(&self) -> Result<ZfsSnapshot, ZfsError> {
@@ -248,6 +260,7 @@ async fn gate(State(app): State<ApplianceApp>, req: Request, next: Next) -> Resp
         .and_then(|h| h.to_str().ok());
     match app.parts.auth.check(ip, header) {
         RoleVerdict::Allowed(role) => {
+            app.caches.last_contact.store(now_unix(), Ordering::Relaxed);
             if needs(req.method()) == TokenRole::Action && role != TokenRole::Action {
                 tracing::warn!(%ip, method = %req.method(), path = %req.uri().path(), "refused: the inventory token cannot write");
                 return ApiErr::forbidden(
