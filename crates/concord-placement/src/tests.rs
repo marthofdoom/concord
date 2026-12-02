@@ -830,3 +830,47 @@ fn rules_serialise_for_the_api() {
         json!({"verdict": "prefer", "rank": 1})
     );
 }
+
+#[test]
+fn an_architecture_that_differs_is_refused_with_both_named() {
+    let fit = |guest, host, appliance| ArchFit {
+        guest,
+        host,
+        appliance,
+    };
+    let why = arch_refusal("sg1100", fit(Some("amd64"), Some("arm64"), true)).unwrap();
+    assert!(
+        why.contains("amd64") && why.contains("arm64") && why.contains("sg1100"),
+        "{why}"
+    );
+    // On a PVE host too: an arm guest does not go to an x86 host.
+    assert!(arch_refusal("h2", fit(Some("arm64"), Some("amd64"), false)).is_some());
+    // The same architecture is no reason.
+    assert_eq!(
+        arch_refusal("h2", fit(Some("amd64"), Some("amd64"), false)),
+        None
+    );
+    assert_eq!(
+        arch_refusal("sg1100", fit(Some("arm64"), Some("arm64"), true)),
+        None
+    );
+}
+
+#[test]
+fn what_is_not_known_is_never_a_yes_for_an_appliance_and_never_a_no_elsewhere() {
+    let fit = |guest, host, appliance| ArchFit {
+        guest,
+        host,
+        appliance,
+    };
+    // An appliance is offered only a guest known to match.
+    assert!(arch_refusal("sg1100", fit(None, Some("arm64"), true))
+        .unwrap()
+        .contains("not known"));
+    assert!(arch_refusal("sg1100", fit(Some("arm64"), None, true))
+        .unwrap()
+        .contains("not been read"));
+    // A PVE host with an unread architecture is not refused on that account (as before).
+    assert_eq!(arch_refusal("h2", fit(None, Some("amd64"), false)), None);
+    assert_eq!(arch_refusal("h2", fit(Some("amd64"), None, false)), None);
+}

@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "card_stale",
+    "error": "sg1100's card was not read in the last poll, so what it shows is not current"
+  },
+  "status": 409
+}

@@ -1,0 +1,9 @@
+{
+  "body": {
+    "acknowledged": true,
+    "alert": "trial_failed:A",
+    "host": "sg1100",
+    "note": "the board clears every acknowledgeable alert together; the card shows it at the next poll"
+  },
+  "status": 200
+}

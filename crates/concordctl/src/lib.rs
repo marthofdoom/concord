@@ -21,12 +21,14 @@ use serde_json::Value;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
+mod appliance;
 mod lease;
 mod migrate;
 mod pin;
 mod pressure;
 mod server;
 
+pub use appliance::ApplianceCommand;
 pub use lease::LeaseCommand;
 pub use pressure::PressureCommand;
 
@@ -117,6 +119,9 @@ pub enum Command {
     /// Which guests are held by a job, and until when.
     #[command(subcommand)]
     Lease(LeaseCommand),
+    /// An appliance host: its node card, pools and alerts, and acknowledging an alert.
+    #[command(subcommand)]
+    Appliance(ApplianceCommand),
 }
 
 #[derive(Subcommand, Debug)]
@@ -852,6 +857,10 @@ pub async fn run(cli: &Cli, out: &mut dyn Write) -> Result<(), CtlError> {
         }
         Command::Lease(cmd) => {
             let text = lease::run(cli, cmd).await?;
+            return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
+        }
+        Command::Appliance(cmd) => {
+            let text = appliance::run(cli, cmd).await?;
             return writeln!(out, "{text}").map_err(|e| CtlError::Output(e.to_string()));
         }
         Command::Oci(cmd) => {
@@ -1788,15 +1797,17 @@ fn guest_rows(rows: &[(String, &Guest)]) -> String {
 fn host_table(hosts: &[HostSummary]) -> String {
     table(
         &[
-            "HOST", "NODE", "STATUS", "VERSION", "GUESTS", "STALE", "ERROR",
+            "HOST", "KIND", "NODE", "STATUS", "ARCH", "VERSION", "GUESTS", "STALE", "ERROR",
         ],
         hosts
             .iter()
             .map(|h| {
                 vec![
                     sanitize(&h.name),
+                    h.kind.to_string(),
                     opt(&h.node),
                     format!("{:?}", h.status).to_lowercase(),
+                    opt(&h.arch),
                     opt(&h.pve_version),
                     h.guest_count.to_string(),
                     h.stale_guests.to_string(),
@@ -1847,7 +1858,8 @@ fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
         | Command::Pressure(_)
         | Command::Migrate(_)
         | Command::Enrol(_)
-        | Command::Lease(_) => return Err(CtlError::Decode("no response".into())),
+        | Command::Lease(_)
+        | Command::Appliance(_) => return Err(CtlError::Decode("no response".into())),
         Command::Version => body
             .get("version")
             .and_then(Value::as_str)

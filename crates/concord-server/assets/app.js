@@ -11,6 +11,7 @@ import { createLeasePanel, leaseText } from "/ui/leases.js";
 import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 import { DEFAULT_WINDOW, pressureCard, pressureOutcome } from "/ui/pressure.js";
 import { createMovePanel } from "/ui/migrate.js";
+import { APPLIANCES_PATH, appliancesResult, createApplianceCard } from "/ui/appliance.js";
 import { assign, listen, mount, onSettled, patch, paused, rendered } from "/ui/dom.js";
 
 const REFRESH_MS = 5000;
@@ -32,6 +33,7 @@ const S = {
   plan: null,          // {key, ok, refusals, steps, opts}: the last plan, valid for planKey only; opts is the body it was made with
   adopt: null,         // {key, ...adopt answer}: what the last adopt recorded, shown on that guest's page
   pressure: null,      // {host, window, data, error}: the host page's pressure section
+  appliances: null,    // {data, error}: /api/v1/appliances, the node cards; data is the last good list
   pressureWindow: DEFAULT_WINDOW,
 };
 const sessions = epochs();
@@ -91,7 +93,7 @@ function signedOut() {
   // The next login may be another user or a restarted controller: the old
   // picture must not be repainted as if it were current.
   S.estate = null; S.guest = null; S.fetchedAt = null;
-  S.oci = null; S.ociGuest = null; S.job = null; S.plan = null; S.adopt = null; again = false;
+  S.oci = null; S.ociGuest = null; S.job = null; S.plan = null; S.adopt = null; S.appliances = null; again = false;
   S.waiting = false; S.fetchOk = true; S.error = null;
   renderShell();
 }
@@ -122,6 +124,7 @@ async function refresh(force) {
     await refreshGuest(current);
     await refreshOci(current);
     await refreshPressure(current);
+    await refreshAppliances(current);
   } catch (e) {
     if (e instanceof Unauthorized || !current()) return;
     S.waiting = false;
@@ -177,6 +180,25 @@ async function refreshPressure(current) {
   if (!current()) return;
   const same = S.pressure && S.pressure.host === host && S.pressure.window === window_;
   S.pressure = { host, window: window_, data: o.kind === "ok" ? o.data : (same ? S.pressure.data : null), error: o.kind === "ok" ? null : o.error };
+}
+
+// The node cards of the appliance hosts have their own endpoint, asked for on the hosts pages
+// only; a failure there is shown in the cards and never makes the estate look unreachable. The
+// last good answer is kept while a refresh fails, with the error beside it, so it never looks
+// current.
+async function refreshAppliances(current) {
+  const { path } = parseHash(location.hash);
+  if (path[0] !== "hosts") { S.appliances = null; return; }
+  let o;
+  try {
+    const r = await api(APPLIANCES_PATH);
+    o = appliancesResult(r.status, await json(r));
+  } catch (e) {
+    if (e instanceof Unauthorized) throw e;
+    o = { data: null, error: "no answer from the controller" };
+  }
+  if (!current()) return;
+  S.appliances = { data: o.data || (S.appliances && S.appliances.data) || null, error: o.error };
 }
 
 // The updates pages have their own endpoints; a failure there is shown on
@@ -381,7 +403,7 @@ function route(first) {
   if (!first) { window.scrollTo(0, 0); els.main.focus({ preventScroll: true }); }
   paint();
   if ((a === "guests" || a === "updates") && b && c) refresh();
-  else if (a === "hosts" && b) refresh();
+  else if (a === "hosts") refresh();
   else if (a === "updates") refresh();
 }
 
@@ -430,24 +452,50 @@ function overviewView() {
 }
 
 // ---- hosts ----
+// One node card per appliance host, kept between repaints (a card keeps its own nodes, so a
+// button being pressed is not rebuilt under the cursor). `name` is the host's name.
+const applianceCards = new Map();
+function applianceCard(name) {
+  let c = applianceCards.get(name);
+  if (!c) {
+    c = createApplianceCard({
+      h, replace, api, json, user: () => S.user, now, confirm: (t) => window.confirm(t),
+      refresh: (force) => refresh(force),
+    }, name);
+    applianceCards.set(name, c);
+  }
+  return c;
+}
+// Gives the card its host's entry of the last answer, and why that answer is old if it is.
+function paintApplianceCard(name) {
+  const a = S.appliances;
+  const entry = a && a.data ? a.data.find((x) => x.host === name) : null;
+  applianceCard(name).update(entry, a ? a.error : null);
+  return applianceCard(name);
+}
+
 function hostsView() {
-  const box = h("div");
-  return { title: "Hosts", el: h("div", {}, h("h1", { text: "Hosts" }), box), update() {
+  const box = h("div"), cards = h("div");
+  return { title: "Hosts", el: h("div", {}, h("h1", { text: "Hosts" }), box, cards), update() {
     const e = S.estate;
-    if (!e) { replace(box, waitingView("hosts")); return; }
+    if (!e) { replace(box, waitingView("hosts")); replace(cards); return; }
     const t = now();
     replace(box, h("div", { class: "tablewrap" }, h("table", { class: "dense" },
-      h("thead", {}, h("tr", {}, ["Host", "Status", "PVE", "Guests", "Last good poll", "Detail"].map((x) => h("th", { scope: "col", text: x })))),
+      h("thead", {}, h("tr", {}, ["Host", "Kind", "Status", "Arch", "PVE", "Guests", "Last good poll", "Detail"].map((x) => h("th", { scope: "col", text: x })))),
       h("tbody", {}, e.hosts.map((x) => {
         const stale = x.guests.filter((g) => g.stale).length;
         const b = hostBadge({ ...x, stale_guests: stale });
         return h("tr", { "data-key": x.name },
           h("th", { scope: "row" }, link("#/hosts/" + encodeURIComponent(x.name), x.name)),
-          h("td", {}, badge(b)), h("td", { text: x.pve_version || "n/a" }),
+          h("td", { text: x.kind || "pve" }), h("td", {}, badge(b)), h("td", { text: x.arch || "n/a" }),
+          h("td", { text: x.pve_version || "n/a" }),
           h("td", { text: x.guests.length + (stale ? " (" + stale + " stale)" : "") }),
           h("td", { text: fmtAgo(x.last_success ?? undefined, t) }),
           h("td", { class: x.error ? "err" : "muted", text: x.error || "" }));
       })))));
+    // The appliances' node cards, under the table they are listed in.
+    const apps = e.hosts.filter((x) => x.kind === "appliance");
+    replace(cards, apps.length ? h("h2", { text: "Appliances" }) : null, apps.map((x) => paintApplianceCard(x.name).el));
   } };
 }
 
@@ -456,20 +504,23 @@ function kv(pairs) {
 }
 
 function hostView(name) {
-  const box = h("div");
+  const box = h("div"), node = h("div");
   const enrol = enrolCard(name);
-  return { title: "Host " + name, el: h("div", {}, h("p", { class: "crumb" }, link("#/hosts", "Hosts"), " / ", name), h("h1", { text: name }), box, enrol.el), update() {
+  return { title: "Host " + name, el: h("div", {}, h("p", { class: "crumb" }, link("#/hosts", "Hosts"), " / ", name), h("h1", { text: name }), box, node, enrol.el), update() {
     enrol.update();
     const e = S.estate;
-    if (!e) { replace(box, waitingView("the host")); return; }
+    if (!e) { replace(box, waitingView("the host")); replace(node); return; }
     const x = e.hosts.find((y) => y.name === name);
-    if (!x) { replace(box, h("p", { class: "empty", text: "No host named “" + name + "” in the inventory." })); return; }
+    if (!x) { replace(box, h("p", { class: "empty", text: "No host named “" + name + "” in the inventory." })); replace(node); return; }
+    // An appliance's node card; a PVE host has none.
+    replace(node, x.kind === "appliance" ? paintApplianceCard(name).el : null);
     const t = now();
     const stale = x.guests.filter((g) => g.stale).length;
     replace(box,
       h("section", { class: "card" }, kv([
         ["Status", badge(hostBadge({ ...x, stale_guests: stale }))],
         ["Why", x.error ? h("span", { class: "err", text: x.error }) : "No fault reported"],
+        ["Kind", x.kind || "pve"], ["Architecture", x.arch || "n/a"],
         ["PVE node", x.node || "n/a"], ["PVE version", x.pve_version || "n/a"],
         ["Last good poll", fmtAgo(x.last_success ?? undefined, t)],
         ["Guests", x.guests.length + (stale ? ", " + stale + " with stale data" : "")]])),

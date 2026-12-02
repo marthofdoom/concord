@@ -34,6 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use concord_config::Config;
 use concord_core::pressure::{event, GuestSample, HostEvent, HostSample};
+use concord_core::HostKind;
 use concord_inventory::InventoryHandle;
 use concord_oci::update::HttpAgent;
 use concord_pve::PveApi;
@@ -81,6 +82,26 @@ impl ReportSource for HttpReport {
     }
 }
 
+/// An appliance's host facts, through the client it is inventoried with: the board serves them
+/// under `/v1/host/report` inside the `{"data": ...}` envelope its client unwraps (design 29.6),
+/// the same facts the host agent of a PVE host serves bare. So the board gets its PSI sampled
+/// like any host, with the inventory token and the pinned certificate, and no host agent.
+struct BoardReport(Arc<dyn PveApi>);
+
+#[async_trait::async_trait]
+impl ReportSource for BoardReport {
+    async fn report(&self) -> Result<concord_core::agent::HostFacts, String> {
+        let read = self
+            .0
+            .request(concord_pve::Method::Get, "/host/report", &[]);
+        let v = tokio::time::timeout(AGENT_TIMEOUT, read)
+            .await
+            .map_err(|_| format!("no answer within {}s", AGENT_TIMEOUT.as_secs()))?
+            .map_err(|e| e.to_string())?;
+        serde_json::from_value(v).map_err(|e| format!("host report: {e}"))
+    }
+}
+
 /// The sampler's view of every configured host. `clients` is what the
 /// inventory polls with, in config order. Agents are the directory's, so an
 /// enrolled host has one as a configured one does.
@@ -94,6 +115,14 @@ pub fn hosts(
         .iter()
         .filter_map(|h| {
             let (_, pve) = clients.iter().find(|(n, _)| *n == h.name)?;
+            if h.kind == HostKind::Appliance {
+                let board = Arc::new(BoardReport(pve.clone())) as Arc<dyn ReportSource>;
+                return Some(SamplerHost {
+                    name: h.name.clone(),
+                    pve: pve.clone(),
+                    agent: fixed_agent(Ok(board)),
+                });
+            }
             let (name, agents) = (h.name.clone(), agents.clone());
             Some(SamplerHost {
                 name: h.name.clone(),

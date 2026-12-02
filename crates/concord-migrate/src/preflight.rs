@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use concord_core::GuestKind;
 use concord_inventory::{filter_config, Guest};
-use concord_placement::{Occupancy, Rule};
+use concord_placement::{arch_refusal, ArchFit, Occupancy, Rule};
 use concord_pve::{Permissions, PveApi};
 use serde_json::{Map, Value};
 
@@ -28,6 +28,10 @@ pub struct Request<'a> {
     /// Why the target is flagged unreliable, when it is (no such flag exists
     /// yet; the server passes `None`).
     pub target_flag: Option<&'a str>,
+    /// The guest's and the target's architecture, as the inventory holds them. A target the
+    /// guest cannot run on is refused here whatever the node status says, and an appliance is
+    /// only offered a guest known to match.
+    pub arch: ArchFit<'a>,
 }
 
 /// Runs every check. Only reads; never fails as a whole: what could not be
@@ -58,6 +62,13 @@ pub async fn preflight(r: &Request<'_>) -> Report {
                 .with_fix("choose another host"),
         );
         return done(checks, plan);
+    }
+
+    // The architecture is a fact, not a rule: no pin makes a guest run on another one.
+    if let Some(why) = arch_refusal(&to.host, r.arch) {
+        checks.push(
+            Check::fail("architecture", why).with_fix("choose a target with the same architecture"),
+        );
     }
 
     // Pins first: it may read the config again, and the rest uses that read.

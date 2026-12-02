@@ -266,6 +266,7 @@ contract:
 | `state` is `invalid` | critical | |
 | a pool is in any state other than ONLINE (DEGRADED, FAULTED, UNAVAIL, SUSPENDED, REMOVED, OFFLINE) | alert | names the disks that are not online; on this hardware the likeliest cause is the USB link |
 | a health check is failing | alert | names the check |
+| a disk of an imported pool is linked slower than the board's fastest USB port (`board.usb_ports[].max_mbps`; a disk whose speed is not reported, or a board with no USB port listed, raises nothing) | warning | names the pool and both speeds: a cable in the wrong port. The speed is `board.storage[].usb.speed_mbps` of the disks whose `pool` is the pool |
 
 Alerts are listed most severe first. A fenced board is shown by `fenced` on the card, not as an alert.
 
@@ -626,7 +627,7 @@ a reading the board cannot give is `null`.
 | `memory.*` | RAM total and available, swap total and used, ZFS ARC size and limit (`null` without ZFS), and `zram_size_bytes`, the size the zram devices are set to (`disksize`), not what they hold. |
 | `pressure.{cpu,memory,io}` | PSI `some` and `full` `avg10` in percent; `null` where the kernel has none (`cpu` has no `full` before Linux 5.13). |
 | `pools[]` | One entry per imported pool, **by position and without its name**: `state` (ONLINE, DEGRADED, SUSPENDED, ...) and `link_mbps`, the slowest known link among the pool's USB members (`null` if none is known). A member below 5000 reads at a glance. |
-| `alerts[]` | One entry per alert **kind** that is active, `kind`, one of `boot_script_fallback`, `script_check`, `trial_failed`, `auto_switched`, `unconfirmed_boots`, `state_invalid`, `pool_unhealthy`, `health_check` (the conditions of [Alerts](#alerts), in that order; never the pool, device or check each names), listed alphabetically by kind, and `since`, the unix time this agent first saw it. The agent looks every 30 seconds whether or not anyone has the page open, so `since` is when it began on this boot, not before a restart. That look builds the same card the API serves, through the same shared reads of the host tools. |
+| `alerts[]` | One entry per alert **kind** that is active, `kind`, one of `boot_script_fallback`, `script_check`, `trial_failed`, `auto_switched`, `unconfirmed_boots`, `state_invalid`, `pool_unhealthy`, `health_check`, `pool_slow_link` (the conditions of [Alerts](#alerts), in that order; never the pool, device or check each names), listed alphabetically by kind, and `since`, the unix time this agent first saw it. The agent looks every 30 seconds whether or not anyone has the page open, so `since` is when it began on this boot, not before a restart. That look builds the same card the API serves, through the same shared reads of the host tools. |
 | `controller_last_contact` | When a request carrying a valid token last reached the API, or `null` if none has since the agent started. The health gate's own loopback request carries no token and does not count. |
 
 Never on the page, by construction: guest names, addresses or configuration, pool and dataset names or

@@ -601,6 +601,16 @@ impl Oci {
         self.slot(name).is_some()
     }
 
+    /// The configuration says `name` is an appliance, which OCI updates do not support: it has
+    /// no PVE token to update with and no host agent (design 3.4).
+    fn is_appliance(&self, name: &str) -> bool {
+        self.settings
+            .enrol
+            .hosts
+            .iter()
+            .any(|h| h.name == name && h.kind == concord_core::HostKind::Appliance)
+    }
+
     /// The host's updater as it is now, or why there is none; `None` for a
     /// host that is not configured.
     fn updates(&self, name: &str) -> Option<Result<Arc<Updater>, String>> {

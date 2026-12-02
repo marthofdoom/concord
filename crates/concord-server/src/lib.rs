@@ -8,6 +8,7 @@
 )]
 
 pub mod agents;
+pub mod appliance;
 pub mod auth;
 pub mod cli;
 mod host_guard;
@@ -152,6 +153,16 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
 /// With a word for programs to tell one 503 from another by.
 fn coded(status: StatusCode, code: &'static str, msg: &'static str) -> Response {
     (status, Json(json!({ "error": msg, "code": code }))).into_response()
+}
+
+/// 501 with the word `not_supported`: Concord, or the board it asked, cannot do this, and the
+/// message says why. The one answer for `concord_core::Error::NotSupported` on every route.
+pub(crate) fn not_supported(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({ "error": msg.into(), "code": "not_supported" })),
+    )
+        .into_response()
 }
 
 /// 503 until the first cycle finishes: an empty estate would be a claim, not

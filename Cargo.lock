@@ -486,6 +486,7 @@ dependencies = [
  "async-trait",
  "axum",
  "clap",
+ "concord-agent",
  "concord-config",
  "concord-core",
  "concord-harness",

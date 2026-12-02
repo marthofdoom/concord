@@ -1485,6 +1485,31 @@ pub enum AlertKind {
     },
     /// A health check is failing.
     HealthCheck { name: String },
+    /// A member of an imported pool is linked slower than the board's fastest USB port, which on
+    /// this hardware is a disk in the wrong port (design 24); `link_mbps` is the slowest member.
+    PoolSlowLink {
+        pool: String,
+        link_mbps: u32,
+        fastest_mbps: u32,
+    },
+}
+
+impl AlertKind {
+    /// The word every surface names the kind by (the API, the console and `concordctl`). An
+    /// exhaustive match: a kind added above does not compile until it has a word.
+    pub fn word(&self) -> &'static str {
+        match self {
+            AlertKind::BootScriptFallback { .. } => "boot_script_fallback",
+            AlertKind::ScriptCheck { .. } => "script_check",
+            AlertKind::TrialFailed { .. } => "trial_failed",
+            AlertKind::AutoSwitched => "auto_switched",
+            AlertKind::UnconfirmedBoots { .. } => "unconfirmed_boots",
+            AlertKind::StateInvalid => "state_invalid",
+            AlertKind::PoolUnhealthy { .. } => "pool_unhealthy",
+            AlertKind::HealthCheck { .. } => "health_check",
+            AlertKind::PoolSlowLink { .. } => "pool_slow_link",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1637,9 +1662,44 @@ pub fn alerts(view: &ApplianceView) -> Vec<Alert> {
         });
     }
 
+    // The fastest the board's USB ports go: a disk below it is in the wrong port or behind a slow
+    // hub. A board that lists no USB port has nothing to compare against, so says nothing.
+    if let Some(fastest) = view.board.usb_ports.iter().map(|p| p.max_mbps).max() {
+        for p in &view.pools {
+            if let Some(link) = pool_link_mbps(view, &p.name).filter(|l| *l < fastest) {
+                out.push(Alert {
+                    level: AlertLevel::Warning,
+                    kind: AlertKind::PoolSlowLink {
+                        pool: p.name.clone(),
+                        link_mbps: link,
+                        fastest_mbps: fastest,
+                    },
+                    message: format!(
+                        "pool {} has a disk linked at {link} Mbit/s, below the board's fastest USB port ({fastest} Mbit/s): move it to the faster port",
+                        p.name
+                    ),
+                    ackable: false,
+                });
+            }
+        }
+    }
+
     out.sort_by_key(|a| std::cmp::Reverse(a.level));
     out
 }
+
+/// The slowest known link among the USB disks that belong to the pool `name` (`None` when none is
+/// a member or no member's speed is known), as the card gives each disk its pool.
+pub fn pool_link_mbps(view: &ApplianceView, name: &str) -> Option<u32> {
+    view.board
+        .storage
+        .iter()
+        .filter(|d| d.pool.as_deref() == Some(name))
+        .filter_map(|d| d.usb.as_ref()?.speed_mbps)
+        .min()
+}
+
+pub mod node_card;
 
 #[cfg(test)]
 mod ownership_proof;

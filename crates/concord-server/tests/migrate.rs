@@ -35,8 +35,18 @@ fn qemu_cfg() -> Value {
     })
 }
 
-fn inventory_host(node: &str, guests: bool) -> MockPve {
+fn inventory_host(node: &str, guests: bool, machine: &str) -> MockPve {
     let mut m = MockPve::new()
+        .on(
+            Method::Get,
+            &format!("/nodes/{node}/status"),
+            json!({
+                "cpu": 0.1,
+                "memory": {"total": 1000, "used": 400, "free": 600, "available": 600},
+                "pveversion": "pve-manager/9.2.28/x",
+                "current-kernel": {"machine": machine, "release": "6.12", "sysname": "Linux", "version": "#1"},
+            }),
+        )
         .on(
             Method::Get,
             "/version",
@@ -56,7 +66,15 @@ fn inventory_host(node: &str, guests: bool) -> MockPve {
                 json!([])
             },
         )
-        .on(Method::Get, &format!("/nodes/{node}/lxc"), json!([]));
+        .on(
+            Method::Get,
+            &format!("/nodes/{node}/lxc"),
+            if guests {
+                json!([{"vmid": 102, "status": "running"}])
+            } else {
+                json!([])
+            },
+        );
     if guests {
         m = m
             .on(
@@ -67,6 +85,17 @@ fn inventory_host(node: &str, guests: bool) -> MockPve {
             .on(
                 Method::Get,
                 &format!("/nodes/{node}/qemu/101/status/current"),
+                json!({"status": "running"}),
+            )
+            // A container whose config has no `arch` line: amd64, PVE's default.
+            .on(
+                Method::Get,
+                &format!("/nodes/{node}/lxc/102/config"),
+                json!({"hostname": "ct102", "memory": 512}),
+            )
+            .on(
+                Method::Get,
+                &format!("/nodes/{node}/lxc/102/status/current"),
                 json!({"status": "running"}),
             );
     }
@@ -124,10 +153,20 @@ async fn app(token_on_target: bool) -> App {
     let reader = Users::add_token(&users, "reader1", Role::ReadOnly).expect("token");
     let auth = Auth::new(AuthConfig::new(users, false)).expect("auth");
     let inv: Vec<(String, Arc<dyn PveApi>)> = vec![
-        ("h1".into(), Arc::new(inventory_host("node1", true))),
-        ("h2".into(), Arc::new(inventory_host("node1", false))),
+        (
+            "h1".into(),
+            Arc::new(inventory_host("node1", true, "x86_64")),
+        ),
+        // Another architecture than h1: a container of h1 is amd64.
+        (
+            "h2".into(),
+            Arc::new(inventory_host("node1", false, "aarch64")),
+        ),
         // An appliance: it has a guest 101 as h1 does, and no MigHost.
-        ("h3".into(), Arc::new(inventory_host("board", true))),
+        (
+            "h3".into(),
+            Arc::new(inventory_host("board", true, "aarch64")),
+        ),
     ];
     let (poller, inventory) = Poller::new(inv, InventoryConfig::default());
     let mut poller = poller.with_kinds([("h3".to_string(), concord_core::HostKind::Appliance)]);
@@ -299,6 +338,7 @@ async fn an_appliance_is_refused_as_source_or_target_with_the_reason() {
     ] {
         let (s, v) = call(&a, "GET", uri, Some(&a.reader)).await;
         assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{uri}: {v}");
+        assert_eq!(v["code"], "not_supported", "{v}");
         let why = v["error"].as_str().expect("error");
         assert!(why.contains("h3") && why.contains("appliance"), "{why}");
     }
@@ -306,5 +346,42 @@ async fn an_appliance_is_refused_as_source_or_target_with_the_reason() {
     assert_eq!(
         call(&a, "GET", URI, Some(&a.reader)).await.0,
         StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_guest_is_refused_a_host_of_another_architecture_with_both_named() {
+    let a = app(true).await;
+    // h1 is amd64 and h2 arm64; the container's config has no `arch`, which is amd64.
+    let (s, v) = call(
+        &a,
+        "GET",
+        "/api/v1/guests/h1/102/migrate/preflight?target=h2",
+        Some(&a.reader),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], false, "{v}");
+    let c = v["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["name"] == "architecture")
+        .unwrap_or_else(|| panic!("no architecture check in {v}"));
+    assert_eq!(c["status"], "fail");
+    let why = c["reason"].as_str().expect("reason");
+    assert!(
+        why.contains("amd64") && why.contains("arm64") && why.contains("h2"),
+        "{why}"
+    );
+    // The VM's architecture is not read, so nothing is claimed about it on a PVE target.
+    let (_, v) = call(&a, "GET", URI, Some(&a.reader)).await;
+    assert!(
+        v["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .all(|c| c["name"] != "architecture"),
+        "{v}"
     );
 }

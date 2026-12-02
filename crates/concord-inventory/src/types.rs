@@ -86,6 +86,20 @@ pub struct HostSummary {
 }
 
 impl Host {
+    /// The architecture a guest of this host runs as, in PVE's names, or `None` when it cannot be
+    /// said. Never guessed: the guest's own (its config's `arch`, or for a guest on an appliance
+    /// the board's own entry for it), else `amd64` for a container on a PVE host whose config was
+    /// read and has no `arch` line, which is PVE's default for the key (`PVE::LXC::Config`,
+    /// `arch`). A container whose config was not read, a VM, and anything on an appliance the
+    /// board did not name are unknown.
+    pub fn guest_arch<'a>(&self, g: &'a Guest) -> Option<&'a str> {
+        if let Some(a) = &g.arch {
+            return Some(a);
+        }
+        (self.kind == HostKind::Pve && g.kind == GuestKind::Lxc && g.config.is_some())
+            .then_some("amd64")
+    }
+
     pub fn summary(&self) -> HostSummary {
         HostSummary {
             name: self.name.clone(),

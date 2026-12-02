@@ -28,6 +28,24 @@
   until it has answered once, for its `arch`; a token that may not read it does not make that
   fatal, and the read is repeated each poll. A migration preflight that names an appliance answers `501` with the reason.
 
+- The appliance node card and its alerts, on every surface. `GET /api/v1/hosts/{host}/appliance`
+  and `GET /api/v1/appliances` serve the board, image slots, health, memory, pools (with their disk
+  link speed) and alerts, each alert with an `id` (`trial_failed:A`, `pool_unhealthy:<guid>`);
+  `POST /api/v1/hosts/{host}/appliance/ack` (admin) asks the board to clear its acknowledgeable
+  alerts, and answers `501 not_supported` with the board's reason from a daemon without that route.
+  The console draws the card on the Hosts page and a host's page (Kind and Arch columns too), and
+  `concordctl appliance status|pools|ack|probe` print the same facts in the same words. A new alert,
+  `pool_slow_link`, warns when a disk of a pool is linked slower than the board's fastest USB port.
+  Temperatures are not on the card the API serves; the surfaces say so. See `docs/APPLIANCE.md`.
+- A guest is never offered a host of another architecture: the placement view denies it and a
+  migration preflight fails an `architecture` check with both named, and an appliance is only
+  offered a guest known to match. A guest's architecture on an appliance comes from the board's
+  last card read, never a default; `amd64` is assumed only for a PVE container whose config was
+  read and has no `arch` line. OCI routes that name an appliance answer `501 not_supported` with
+  the reason (as does a migration preflight, now with the code). The pressure sampler reads an
+  appliance's host report through its own client. The node-status read for a host's architecture
+  has its own 3-second limit.
+
 ## 0.3.2 (2026-12-01)
 
 The appliance's agent role and board status page, the arm64 build of the host agent, and
