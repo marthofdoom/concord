@@ -975,6 +975,7 @@ fn guest(kind: GuestKind, vmid: u32, cfg: Value) -> Guest {
         kind,
         node: "node1".into(),
         name: None,
+        arch: None,
         status: "running".into(),
         cpus: None,
         maxmem: None,

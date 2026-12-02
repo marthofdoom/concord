@@ -166,6 +166,14 @@ fn endpoint(
             format!("no such host: {name}"),
         ))
     })?;
+    // Before anything else about the host: it has no migration clients (`hosts`), and the
+    // reason is the answer, not "no such host".
+    if h.kind == HostKind::Appliance {
+        return Err(Box::new(error(
+            StatusCode::NOT_IMPLEMENTED,
+            format!("{name} is an appliance: migration is not supported on it"),
+        )));
+    }
     let node = h.node.clone().ok_or_else(|| {
         Box::new(error(
             StatusCode::SERVICE_UNAVAILABLE,

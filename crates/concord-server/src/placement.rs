@@ -524,6 +524,7 @@ mod tests {
             kind: GuestKind::Lxc,
             node: "n1".into(),
             name: None,
+            arch: None,
             status: "running".into(),
             cpus: None,
             maxmem: None,
@@ -548,9 +549,13 @@ mod tests {
             name: name.into(),
             node: Some("n1".into()),
             status: HostStatus::Ok,
+            kind: Default::default(),
             error: None,
             pve_version: None,
+            arch: None,
             last_success: Some(1),
+            appliance: None,
+            appliance_error: None,
             guests,
         };
         EstateSnapshot {

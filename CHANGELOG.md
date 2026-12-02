@@ -18,6 +18,15 @@
   password, and gets no migration clients. `concord_agent::appliance::fake::FakeServer` serves the
   daemon's real router, on fakes, over TLS for tests. See `docs/APPLIANCE.md`, "Telling the
   controller about a board".
+- An appliance in the inventory. A host has a `kind` (`appliance`; omitted for a PVE host), an
+  `arch` (`amd64`, `arm64`: PVE's own names, from the kernel's `machine`, or the board's card), and
+  for an appliance its node card as `appliance` (all of `GET /api/v1/estate`; `kind`, `arch` and
+  `appliance_error` also in `GET /api/v1/hosts`). A container has `arch` (its config's, or the
+  board's own entry for it). The card is read beside the PVE-shaped reads with its own 8 s limit
+  inside the host's deadline; when it cannot be read the host stays `ok`, the last card is kept and
+  `appliance_error` says why. A PVE host is polled as before, plus a `GET /nodes/{node}/status`
+  until it has answered once, for its `arch`; a token that may not read it does not make that
+  fatal, and the read is repeated each poll. A migration preflight that names an appliance answers `501` with the reason.
 
 ## 0.3.2 (2026-12-01)
 
