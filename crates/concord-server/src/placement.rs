@@ -22,8 +22,9 @@ use axum::{Json, Router};
 use concord_core::GuestKind;
 use concord_inventory::{EstateSnapshot, Guest, HostStatus, InventoryHandle};
 use concord_placement::{
-    allowed_with, auto_rules, profile, recovery, validate_user_rules, GuestFacts, Occupancy,
-    Profile, Recovery, Rule, RuleInput, Source, Verdict,
+    allowed_here, allowed_with, auto_rules, config_unknown_reason, profile, recovery,
+    validate_user_rules, GuestFacts, Occupancy, Profile, Recovery, Rule, RuleInput, Source,
+    Verdict,
 };
 use concord_store::{Event, Store, StoreError};
 use serde::{Deserialize, Serialize};
@@ -74,9 +75,21 @@ fn facts(g: &Guest) -> GuestFacts<'_> {
 pub fn derive(host: &str, g: &Guest) -> (Profile, Vec<Rule>) {
     let f = facts(g);
     let p = profile(&f);
-    let rules = auto_rules(host, &p, &f);
+    let mut rules = auto_rules(host, &p, &f);
+    if g.config_from_agent {
+        // Said where the evidence was read, so an operator looking at a tie knows it
+        // came from the file on the host and not from PVE's API. The rules of HA and
+        // replication are not read from the config.
+        for r in rules.iter_mut().filter(|r| !r.migration_only()) {
+            r.reason = format!("{} ({})", r.reason, CONFIG_FROM_AGENT);
+        }
+    }
     (p, rules)
 }
+
+/// How the config of a container PVE refuses to the read-only token is described
+/// when the host agent supplied it.
+const CONFIG_FROM_AGENT: &str = "config read by the host agent";
 
 /// When PVE says the guest was created (QEMU's `meta: ctime=`; containers
 /// have no such key). With it a vanished guest that returns, or a different
@@ -197,6 +210,10 @@ fn find<'a>(snap: &'a EstateSnapshot, host: &str, vmid: u32) -> Option<&'a Guest
 #[derive(Serialize)]
 struct HostVerdict {
     host: String,
+    /// The guest runs here now. Whether it may run elsewhere is a question of
+    /// moving it; this host's verdict is whether it may stay.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    current: bool,
     #[serde(flatten)]
     verdict: Verdict,
     /// The guest prefers some hosts and this is not one of them: allowed,
@@ -217,6 +234,15 @@ struct View {
     /// Why it is false: PVE refuses a container's config to a read-only
     /// token when the container sets `env`.
     config_restricted: bool,
+    /// Where the config the profile was judged from was read, when not from PVE's
+    /// API: `host_agent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_source: Option<&'static str>,
+    /// Why the config's ties could not be looked for, when they could not and the
+    /// profile does not already say so (a guest certainly tied by something else
+    /// shows only its ties). The one wording of every surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_note: Option<&'static str>,
     rules: Vec<Rule>,
     /// What a `PUT` must quote; 409 if the rules changed since.
     rules_version: u64,
@@ -262,15 +288,25 @@ fn view(store: &Store, snap: &EstateSnapshot, host: &str, g: &Guest) -> Result<V
         .hosts
         .iter()
         .map(|h| {
-            let verdict = allowed_with(&rules, &p, &h.name, &occ);
+            let current = h.name == host;
+            let verdict = if current {
+                allowed_here(&rules, &p, &h.name, &occ)
+            } else {
+                allowed_with(&rules, &p, &h.name, &occ)
+            };
             HostVerdict {
                 host: h.name.clone(),
+                current,
                 not_preferred: prefers && verdict == Verdict::Allow,
                 verdict,
             }
         })
         .collect();
     let recovery = recovery(&p, &rules, host);
+    let said =
+        matches!(&p, Profile::Unknown { reasons } if reasons.iter().any(|t| t.key == "config"));
+    let config_note =
+        (g.config.is_none() && !said).then(|| config_unknown_reason(g.config_restricted));
     Ok(View {
         host: host.to_string(),
         vmid: g.vmid,
@@ -278,6 +314,8 @@ fn view(store: &Store, snap: &EstateSnapshot, host: &str, g: &Guest) -> Result<V
         profile: p,
         config_known: g.config.is_some(),
         config_restricted: g.config_restricted,
+        config_source: g.config_from_agent.then_some("host_agent"),
+        config_note,
         rules,
         rules_version,
         verdicts,
@@ -467,5 +505,100 @@ async fn discard(
         }
         Ok(false) => error(StatusCode::NOT_FOUND, "no such orphaned rule set"),
         Err(e) => internal(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concord_inventory::{EstateSnapshot, Host};
+    use serde_json::Map;
+
+    fn guest(
+        config: Option<Map<String, serde_json::Value>>,
+        keys: &[&str],
+        restricted: bool,
+    ) -> Guest {
+        Guest {
+            vmid: 7,
+            kind: GuestKind::Lxc,
+            node: "n1".into(),
+            name: None,
+            status: "running".into(),
+            cpus: None,
+            maxmem: None,
+            mem: None,
+            uptime: None,
+            template: false,
+            tags: vec![],
+            stale: false,
+            config,
+            config_omitted: vec![],
+            config_restricted: restricted,
+            config_from_agent: false,
+            lxc_keys: keys.iter().map(|s| s.to_string()).collect(),
+            ha: false,
+            replicated: false,
+            detail_error: None,
+        }
+    }
+
+    fn snap(g: &Guest) -> EstateSnapshot {
+        let host = |name: &str, guests: Vec<Guest>| Host {
+            name: name.into(),
+            node: Some("n1".into()),
+            status: HostStatus::Ok,
+            error: None,
+            pve_version: None,
+            last_success: Some(1),
+            guests,
+        };
+        EstateSnapshot {
+            cycle: 1,
+            taken_at: 1,
+            hosts: vec![host("h1", vec![g.clone()]), host("h2", vec![])],
+            conflicts: vec![],
+        }
+    }
+
+    fn viewed(g: &Guest) -> serde_json::Value {
+        let store = Store::in_memory().expect("store");
+        serde_json::to_value(view(&store, &snap(g), "h1", g).expect("view")).expect("json")
+    }
+
+    #[test]
+    fn a_missing_config_is_worded_once_in_the_profile_or_in_the_note_never_both() {
+        // Unknown: the profile's own reason says it, and there is no second note.
+        let v = viewed(&guest(None, &[], true));
+        assert_eq!(v["profile"]["kind"], "unknown");
+        assert!(v["profile"]["reasons"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("host agent did not supply it"));
+        assert!(v.get("config_note").is_none(), "{v}");
+        // Tied by what is known without it: the ties are shown, and the note says what
+        // could not be looked for, in the same words.
+        let v = viewed(&guest(None, &["lxc.mount.entry"], true));
+        assert_eq!(v["profile"]["kind"], "hardware_tied");
+        assert_eq!(v["config_note"], config_unknown_reason(true));
+        let v = viewed(&guest(None, &["lxc.mount.entry"], false));
+        assert_eq!(v["config_note"], config_unknown_reason(false));
+        // A known config needs none.
+        let v = viewed(&guest(Some(Map::new()), &[], false));
+        assert!(v.get("config_note").is_none());
+    }
+
+    #[test]
+    fn the_current_host_is_not_refused_for_what_is_unknown() {
+        let v = viewed(&guest(None, &[], true));
+        let verdicts = v["verdicts"].as_array().unwrap();
+        let (here, there) = (&verdicts[0], &verdicts[1]);
+        assert_eq!(
+            (here["host"].as_str(), here["current"].as_bool()),
+            (Some("h1"), Some(true))
+        );
+        assert_eq!(here["verdict"], "allow");
+        assert_eq!(there["verdict"], "deny");
+        assert!(there.get("current").is_none());
     }
 }

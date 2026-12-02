@@ -1121,7 +1121,11 @@ valid), the certificate and so the fingerprint callers pin, `agent.toml`
 Given to an installed agent, `--listen` and `--allow` (`none`: any address)
 change its address and allow list in place, and restart it. Upgrade the agent
 together with `concordctl`: a newer
-`concordctl` may need the newer agent.
+`concordctl` may need the newer agent. The server too: placement reads the
+configuration of containers PVE refuses to the read-only token (every OCI
+container) through the agent's `GET /v1/config/{vmid}`, which agents of 0.3.1 and
+earlier do not have, so until a host's agent is upgraded those guests stay Unknown
+there. Nothing else changes, and nothing needs configuring.
 
 ### Using the agent
 

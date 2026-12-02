@@ -12,6 +12,7 @@
 pub mod appliance;
 pub mod auth;
 pub mod config;
+pub mod config_view;
 pub mod fsops;
 pub mod guest;
 pub mod hostfacts;

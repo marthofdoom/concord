@@ -1942,3 +1942,107 @@ async fn the_new_routes_are_gated_and_strict() {
         assert_eq!(r.status(), want, "{uri}");
     }
 }
+
+/// A container that sets `env` (as `lxc.environment.runtime` lines, which is how PVE
+/// writes it: Config.pm:1271-1276) and carries the other things that can hold a secret.
+const ENV_CT: &str = "#note: the claim is hunter2\n\
+    arch: amd64\n\
+    dev0: /dev/dri/card0,gid=44\n\
+    entrypoint: /init --token=hunter2\n\
+    hookscript: local:snippets/hook.pl\n\
+    hostname: media\n\
+    lxc.environment.runtime: APP_CLAIM=claim-hunter2\n\
+    lxc.mount.entry: /dev/dri dev/dri none bind,create=dir 0 0\n\
+    memory: 2048\n\
+    mp0: /srv/media,mp=/media\n\
+    rootfs: local-zfs:subvol-190-disk-0,size=8G\n";
+
+fn config_app(base: &Path, host: &FakeHost) -> axum::Router {
+    router(App {
+        store: Arc::new(store_with(host, &base.join("store"))),
+        auth: Arc::new(Auth::new(hash_token("tok"))),
+        facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+    })
+}
+
+async fn config_call(app: &axum::Router, uri: &str, auth: Option<&str>) -> (StatusCode, String) {
+    let mut r = Request::get(uri);
+    if let Some(a) = auth {
+        r = r.header("authorization", a);
+    }
+    let mut r = r.body(Body::empty()).unwrap();
+    test_peer(&mut r, "192.0.2.9");
+    let resp = app.clone().oneshot(r).await.unwrap();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn the_config_route_serves_the_allowlisted_keys_and_never_env() {
+    let t = tempfile::tempdir().unwrap();
+    let host = FakeHost::default();
+    host.set(190, ENV_CT, "running");
+    let app = config_app(t.path(), &host);
+    let (status, body) = config_call(&app, "/v1/config/190", Some("Bearer tok")).await;
+    assert_eq!(status, StatusCode::OK);
+    // Nothing of any secret, in any key, anywhere in the answer.
+    for secret in ["hunter2", "claim-", "APP_CLAIM", "hook.pl", "the claim"] {
+        assert!(!body.contains(secret), "{secret} is in {body}");
+    }
+    let v: concord_core::agent::GuestConfigView = serde_json::from_str(&body).unwrap();
+    let keys: Vec<&str> = v.config.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["arch", "dev0", "hostname", "memory", "mp0", "rootfs"]
+    );
+    assert!(!v.config.contains_key("env"));
+    assert_eq!(
+        v.omitted,
+        ["description", "entrypoint", "env", "hookscript", "lxc"]
+    );
+    assert_eq!(v.lxc_keys, ["lxc.mount.entry"]);
+}
+
+#[tokio::test]
+async fn the_config_route_is_gated_and_takes_only_a_guest_id() {
+    let t = tempfile::tempdir().unwrap();
+    let host = FakeHost::default();
+    host.set(190, ENV_CT, "running");
+    let app = config_app(t.path(), &host);
+    for auth in [None, Some("Bearer nope"), Some("tok")] {
+        let (status, body) = config_call(&app, "/v1/config/190", auth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{auth:?}");
+        assert!(!body.contains("hunter2"));
+    }
+    for (uri, want) in [
+        ("/v1/config/190", StatusCode::OK),
+        // Not this host's guest.
+        ("/v1/config/191", StatusCode::NOT_FOUND),
+        // PVE's id range is 100 to 999999999; nothing else is a guest id.
+        ("/v1/config/99", StatusCode::BAD_REQUEST),
+        ("/v1/config/0", StatusCode::BAD_REQUEST),
+        ("/v1/config/1000000000", StatusCode::BAD_REQUEST),
+        // The route takes a number; no path, name or sign gets through.
+        ("/v1/config/-1", StatusCode::BAD_REQUEST),
+        ("/v1/config/abc", StatusCode::BAD_REQUEST),
+        ("/v1/config/%2Fetc%2Fshadow", StatusCode::BAD_REQUEST),
+        ("/v1/config/190%2F..%2F100", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, body) = config_call(&app, uri, Some("Bearer tok")).await;
+        assert_eq!(status, want, "{uri}");
+        assert!(!body.contains("hunter2"), "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn the_config_route_reports_a_failed_read_without_the_config() {
+    let t = tempfile::tempdir().unwrap();
+    let host = FakeHost::default();
+    let app = config_app(t.path(), &host);
+    let (status, body) = config_call(&app, "/v1/config/500", Some("Bearer tok")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("error"));
+}

@@ -100,9 +100,15 @@ pub struct Guest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_omitted: Vec<String>,
     /// Proxmox refused the config to this read-only token (a container that
-    /// sets `env`); `config` is absent for that reason, not by accident.
+    /// sets `env`). `config` is then absent for that reason, not by accident,
+    /// unless the host agent supplied it (`config_from_agent`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_restricted: bool,
+    /// `config`, `config_omitted` and `lxc_keys` were read by the host's agent
+    /// from the config file on the host, because Proxmox refused them to the
+    /// read-only token. Only keys the allowlist shows are in it, as in PVE's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_from_agent: bool,
     /// Names of the container's raw `lxc.*` settings; their values stay out
     /// of the inventory. The placement detectors judge by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -139,6 +139,7 @@ async fn app(token_on_target: bool) -> App {
             api: s.clone(),
             migrate: Ok(s),
             agent: None,
+            agents: None,
             api_ip: None,
         },
         MigHost {
@@ -150,6 +151,7 @@ async fn app(token_on_target: bool) -> App {
                 Err("no migration token is configured for host h2: add a [hosts.migrate] section (docs/DEPLOY.md)".into())
             },
             agent: None,
+            agents: None,
             api_ip: None,
         },
     ];

@@ -25,6 +25,7 @@ use concord_pve::{ApiToken, HttpPveClient, PveApi};
 use concord_store::Store;
 use serde::Deserialize;
 
+use crate::agents::AgentDirectory;
 use crate::{error, placement};
 
 /// Per PVE read. Longer than the inventory's: a permission or content listing
@@ -40,12 +41,16 @@ pub struct MigHost {
     pub api: Arc<dyn PveApi>,
     /// The migration token, or why there is none.
     pub migrate: Result<Arc<dyn PveApi>, String>,
+    /// An agent fixed in advance (tests); `None` asks `agents` at each request.
     pub agent: Option<Arc<dyn HostAgent>>,
+    /// Where the host's agent is, configured or enrolled, looked up per request so
+    /// an enrolment made while the server runs is used.
+    pub agents: Option<Arc<AgentDirectory>>,
     pub api_ip: Option<IpAddr>,
 }
 
 /// The agent as a preflight asks it: only the two read-only routes.
-struct HttpHostAgent(HttpAgent);
+struct HttpHostAgent(Arc<HttpAgent>);
 
 #[async_trait]
 impl HostAgent for HttpHostAgent {
@@ -67,7 +72,11 @@ impl HostAgent for HttpHostAgent {
 
 /// Every configured host's clients. A host with no migration token (or no
 /// secret for it) still takes part: its privilege check fails with the reason.
-pub fn hosts(config: &Config, secrets: &Secrets) -> Result<Vec<MigHost>, ConfigError> {
+pub fn hosts(
+    config: &Config,
+    secrets: &Secrets,
+    agents: &Arc<AgentDirectory>,
+) -> Result<Vec<MigHost>, ConfigError> {
     let mut out = Vec::new();
     for h in &config.hosts {
         let client_err = |source| ConfigError::Client {
@@ -100,18 +109,6 @@ pub fn hosts(config: &Config, secrets: &Secrets) -> Result<Vec<MigHost>, ConfigE
                 h.name
             )),
         };
-        // The agent is the one OCI updates use; a host without updates has none.
-        let agent = match &h.updates {
-            Some(u) => match (&u.agent_url, &u.agent_fingerprint, secrets.agent(&h.name)) {
-                (Some(url), Some(fp), Some(t)) => {
-                    HttpAgent::new(url.as_str(), *fp, t.expose().to_string(), AGENT_TIMEOUT)
-                        .ok()
-                        .map(|a| Arc::new(HttpHostAgent(a)) as Arc<dyn HostAgent>)
-                }
-                _ => None,
-            },
-            None => None,
-        };
         let api_ip = match h.api_url.host() {
             Some(url::Host::Ipv4(a)) => Some(IpAddr::V4(a)),
             Some(url::Host::Ipv6(a)) => Some(IpAddr::V6(a)),
@@ -121,7 +118,8 @@ pub fn hosts(config: &Config, secrets: &Secrets) -> Result<Vec<MigHost>, ConfigE
             name: h.name.clone(),
             api,
             migrate,
-            agent,
+            agent: None,
+            agents: Some(agents.clone()),
             api_ip,
         });
     }
@@ -172,12 +170,18 @@ fn endpoint(
             format!("no such host: {name}"),
         ))
     })?;
+    // The agent is the one OCI updates use, configured or enrolled; a host without
+    // one is checked without it.
+    let agent = m.agent.clone().or_else(|| {
+        let a = m.agents.as_ref()?.agent(name, AGENT_TIMEOUT).ok()?;
+        Some(Arc::new(HttpHostAgent(a)) as Arc<dyn HostAgent>)
+    });
     Ok(Endpoint {
         host: name.to_string(),
         node,
         api: m.api.clone(),
         migrate: m.migrate.clone(),
-        agent: m.agent.clone(),
+        agent,
         api_ip: m.api_ip,
     })
 }

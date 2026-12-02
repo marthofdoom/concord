@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use concord_config::{Config, Secrets};
+use concord_config::Config;
 use concord_core::pressure::{event, GuestSample, HostEvent, HostSample};
 use concord_inventory::InventoryHandle;
 use concord_oci::update::HttpAgent;
@@ -46,6 +46,8 @@ pub use collect::{Collected, ReportSource};
 
 use collect::{build, HostState};
 
+use crate::agents::AgentDirectory;
+
 /// Per agent call; a dark host must not hold the tick.
 const AGENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Everything one host's tick may take.
@@ -53,15 +55,24 @@ const HOST_DEADLINE: Duration = Duration::from_secs(10);
 /// How often retention and the size budget are applied (on their own task).
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
 
+/// The host's agent, looked up at each tick: an agent enrolled while the server
+/// runs is used from the next one.
+pub type AgentLookup = Arc<dyn Fn() -> Result<Arc<dyn ReportSource>, String> + Send + Sync>;
+
+/// A lookup that always gives `agent`.
+pub fn fixed_agent(agent: Result<Arc<dyn ReportSource>, String>) -> AgentLookup {
+    Arc::new(move || agent.clone())
+}
+
 /// One host the sampler reads.
 pub struct SamplerHost {
     pub name: String,
     pub pve: Arc<dyn PveApi>,
     /// Why there is no agent to ask, when there is none.
-    pub agent: Result<Arc<dyn ReportSource>, String>,
+    pub agent: AgentLookup,
 }
 
-struct HttpReport(HttpAgent);
+struct HttpReport(Arc<HttpAgent>);
 
 #[async_trait::async_trait]
 impl ReportSource for HttpReport {
@@ -70,37 +81,12 @@ impl ReportSource for HttpReport {
     }
 }
 
-/// The agent of a host with one configured, as OCI updates already reach it.
-fn agent_of(
-    cfg: &concord_config::HostConfig,
-    secrets: &Secrets,
-) -> Result<Arc<dyn ReportSource>, String> {
-    let Some((url, fp)) = cfg
-        .updates
-        .as_ref()
-        .and_then(|u| u.agent_url.as_ref().zip(u.agent_fingerprint.as_ref()))
-    else {
-        return Err(
-            "no host agent is configured for this host (agent_url in [hosts.updates])".into(),
-        );
-    };
-    let Some(t) = secrets.agent(&cfg.name) else {
-        return Err(format!(
-            "no host agent token: add \"{}/agent\" to the secrets file or set {}",
-            cfg.name,
-            concord_config::agent_env_var(&cfg.name)
-        ));
-    };
-    HttpAgent::new(url.as_str(), *fp, t.expose().to_string(), AGENT_TIMEOUT)
-        .map(|a| Arc::new(HttpReport(a)) as Arc<dyn ReportSource>)
-        .map_err(|e| e.to_string())
-}
-
 /// The sampler's view of every configured host. `clients` is what the
-/// inventory polls with, in config order.
+/// inventory polls with, in config order. Agents are the directory's, so an
+/// enrolled host has one as a configured one does.
 pub fn hosts(
     config: &Config,
-    secrets: &Secrets,
+    agents: &Arc<AgentDirectory>,
     clients: &[(String, Arc<dyn PveApi>)],
 ) -> Vec<SamplerHost> {
     config
@@ -108,10 +94,15 @@ pub fn hosts(
         .iter()
         .filter_map(|h| {
             let (_, pve) = clients.iter().find(|(n, _)| *n == h.name)?;
+            let (name, agents) = (h.name.clone(), agents.clone());
             Some(SamplerHost {
                 name: h.name.clone(),
                 pve: pve.clone(),
-                agent: agent_of(h, secrets),
+                agent: Arc::new(move || {
+                    agents
+                        .agent(&name, AGENT_TIMEOUT)
+                        .map(|a| Arc::new(HttpReport(a)) as Arc<dyn ReportSource>)
+                }),
             })
         })
         .collect()
@@ -285,7 +276,7 @@ impl Sampler {
             async move {
                 let got = tokio::time::timeout(deadline, collect::collect(h, node))
                     .await
-                    .unwrap_or_else(|_| Collected::timed_out(deadline, &h.agent));
+                    .unwrap_or_else(|_| Collected::timed_out(deadline, &(h.agent)()));
                 (h.name.clone(), got)
             }
         });

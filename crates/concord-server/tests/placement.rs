@@ -504,13 +504,15 @@ async fn guests_pve_hides_things_about_are_unknown_never_free_to_move() {
         let (s, v) = get(&a, uri).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["profile"]["kind"], "unknown", "{uri}");
-        for h in ["h1", "h2"] {
-            assert_eq!(verdict(&v, h)["verdict"], "deny", "{uri} {h}");
-            assert!(verdict(&v, h)["reason"]
-                .as_str()
-                .unwrap()
-                .contains("unknown"));
-        }
+        // Moving it elsewhere is for an operator's preflight; where it runs, it may stay.
+        assert_eq!(verdict(&v, "h1")["current"], true, "{uri}");
+        assert_eq!(verdict(&v, "h1")["verdict"], "allow", "{uri}");
+        assert!(verdict(&v, "h2").get("current").is_none());
+        assert_eq!(verdict(&v, "h2")["verdict"], "deny", "{uri}");
+        assert!(verdict(&v, "h2")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unknown"));
         assert_eq!(v["recovery"]["action"], "decide_from_backup", "{uri}");
         assert_eq!(v["recovery"]["host"], "h1");
     }
@@ -519,6 +521,8 @@ async fn guests_pve_hides_things_about_are_unknown_never_free_to_move() {
     let (_, v) = get(&a, P106).await;
     assert_eq!(v["config_known"], false);
     assert_eq!(v["profile"]["reasons"][0]["key"], "config");
+    // The reason is in the profile, so there is no second note beside it.
+    assert!(v.get("config_note").is_none(), "{v}");
 }
 
 #[tokio::test]

@@ -1,0 +1,28 @@
+{
+  "config_known": true,
+  "config_restricted": true,
+  "config_source": "host_agent",
+  "host": "pve1",
+  "kind": "lxc",
+  "profile": {
+    "kind": "floating"
+  },
+  "recovery": {
+    "action": "restart_elsewhere",
+    "prefer_first": []
+  },
+  "rules": [],
+  "rules_version": 0,
+  "verdicts": [
+    {
+      "current": true,
+      "host": "pve1",
+      "verdict": "allow"
+    },
+    {
+      "host": "pve2",
+      "verdict": "allow"
+    }
+  ],
+  "vmid": 301
+}

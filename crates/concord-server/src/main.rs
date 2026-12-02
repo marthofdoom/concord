@@ -10,6 +10,7 @@ use anyhow::Context;
 use clap::Parser;
 use concord_config::{Config, Secrets};
 use concord_inventory::{InventoryConfig, Poller};
+use concord_server::agents::{AgentConfigs, AgentDirectory};
 use concord_server::cli::{self, Cli};
 use concord_server::leases;
 use concord_server::migrate::{self, MigrateState};
@@ -59,8 +60,16 @@ async fn main() -> anyhow::Result<()> {
     for (host, why) in oci::updates_off(&config, &oci_hosts) {
         tracing::warn!(%host, reason = %why, "OCI updates are off on this host");
     }
-    let sampler_hosts = pressure::hosts(&config, &secrets, &hosts);
-    let migrate_hosts = std::sync::Arc::new(migrate::hosts(&config, &secrets)?);
+    oci::create_private_dir(&config.state_dir)?;
+    let store = std::sync::Arc::new(
+        concord_store::Store::open(&config.state_dir.join("concord.db"))
+            .context("opening the state store")?,
+    );
+    // One lookup of every host's agent, configured or enrolled, for the sampler, the
+    // migration preflight and the configs PVE refuses to the read-only token.
+    let agents = std::sync::Arc::new(AgentDirectory::new(&config, &secrets, store.clone()));
+    let sampler_hosts = pressure::hosts(&config, &agents, &hosts);
+    let migrate_hosts = std::sync::Arc::new(migrate::hosts(&config, &secrets, &agents)?);
     drop(secrets);
 
     let addr = config.listen;
@@ -84,13 +93,12 @@ async fn main() -> anyhow::Result<()> {
             ..InventoryConfig::default()
         },
     );
-    let poller = tokio::spawn(poller.run());
-
-    oci::create_private_dir(&config.state_dir)?;
-    let store = std::sync::Arc::new(
-        concord_store::Store::open(&config.state_dir.join("concord.db"))
-            .context("opening the state store")?,
+    let poller = tokio::spawn(
+        poller
+            .with_config_fallback(std::sync::Arc::new(AgentConfigs::new(agents.clone())))
+            .run(),
     );
+
     let fetch = concord_oci::ReqwestFetch::new().context("registry client")?;
     let resolver = std::sync::Arc::new(concord_oci::RegistryClient::new(Box::new(fetch)));
     let mut settings = Settings::new(

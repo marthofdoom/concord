@@ -136,7 +136,7 @@ try {
   await until(`(() => { const p = ${panel}; return !!p && /Floating/.test(p.innerText); })()`, "the placement panel");
   t = await run(`${panel}.innerText`);
   check(/prefer\s+h2 > h1\s+fast disks/.test(t) && /anti\s+group web\s+spread/.test(t) && /h2 first/.test(t) && !/undefined|null|NaN/.test(t), "placement readouts: rules, verdicts and recovery render from the server's answer");
-  for (const [name, want] of [["tied", /Hardware-tied[\s\S]*hostpci0[\s\S]*Waits for h1 to return/], ["restricted", /refuses this container's configuration to Concord's read-only token/], ["unreadable", /Concord has no configuration/], ["pinned", /Held by its pin \(licence\)/]]) {
+  for (const [name, want] of [["tied", /Hardware-tied[\s\S]*hostpci0[\s\S]*Waits for h1 to return/], ["restricted", /refuses this container's configuration to the read-only token/], ["unreadable", /Concord has no configuration/], ["pinned", /Held by its pin \(licence\)/]]) {
     placement = plfx(name);
     await until(`/${want.source.replace(/\//g, "\\/")}/.test(${panel}.innerText)`, "the " + name + " answer");
     check(!/undefined|null|NaN/.test(await run(`${panel}.innerText`)), "placement " + name + ": shown, nothing blank");

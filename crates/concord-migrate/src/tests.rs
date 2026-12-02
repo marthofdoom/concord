@@ -986,6 +986,7 @@ fn guest(kind: GuestKind, vmid: u32, cfg: Value) -> Guest {
         config: Some(obj(cfg)),
         config_omitted: vec![],
         config_restricted: false,
+        config_from_agent: false,
         lxc_keys: vec![],
         ha: false,
         replicated: false,

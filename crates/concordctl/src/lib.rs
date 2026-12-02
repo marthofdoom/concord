@@ -1872,7 +1872,11 @@ fn render(cmd: &Command, body: Value) -> Result<String, CtlError> {
             if let Some(e) = &r.guest.detail_error {
                 let _ = write!(s, "\ndetail error: {}", sanitize(e));
             }
-            if r.guest.config_restricted {
+            if r.guest.config_from_agent {
+                s.push_str(
+                    "\nconfiguration read by the host agent: Proxmox refuses it to read-only tokens when the container sets environment variables.",
+                );
+            } else if r.guest.config_restricted {
                 s.push_str(
                     "\nconfiguration hidden: Proxmox refuses it to read-only tokens when the container sets environment variables.",
                 );

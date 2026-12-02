@@ -64,6 +64,16 @@ pub fn allowed_preflight(
     judge(rules, profile, host, others, Mode::Preflight)
 }
 
+/// May the guest stay on the host it runs on?
+///
+/// [`allowed_with`] refuses an `Unknown` profile everywhere because automatic
+/// placement must not *move* a guest whose ties it cannot see; that is no reason
+/// to say the guest may not run where it already runs. Everything else (a pin
+/// that names other hosts, an anti-affinity member next to it) still counts.
+pub fn allowed_here(rules: &[Rule], profile: &Profile, host: &str, others: &Occupancy) -> Verdict {
+    judge(rules, profile, host, others, Mode::Preflight)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Automatic,

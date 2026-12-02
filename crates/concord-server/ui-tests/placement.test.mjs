@@ -60,6 +60,27 @@ test("each host's verdict says yes, preferred, not preferred or why not", () => 
   assert.deepEqual([d.cls, d.text, d.detail], ["bad", "no", "pinned to h1: nas"]);
 });
 
+test("the host it runs on is running here, not an answer to whether it may run there", () => {
+  const here = (o) => P.verdictView({ host: "h", current: true, ...o });
+  assert.deepEqual([here({ verdict: "allow" }).cls, here({ verdict: "allow" }).text], ["ok", "running here"]);
+  assert.equal(here({ verdict: "prefer", rank: 1 }).text, "running here, preferred #2");
+  assert.equal(here({ verdict: "allow", not_preferred: true }).text, "running here, not preferred");
+  // Refused for a reason that is not the unknown ties (a pin that names other hosts): said so.
+  const d = here({ verdict: "deny", reason: "pinned to h2: nas" });
+  assert.deepEqual([d.cls, d.text, d.detail], ["bad", "running here, not allowed", "pinned to h2: nas"]);
+  // Another host is still asked "may it run there".
+  assert.equal(P.verdictView({ host: "g", verdict: "deny", reason: "ties unknown (config): only an operator's preflight may move it" }).text, "no");
+});
+
+test("the missing-config note is the server's one wording, shown when there is one", () => {
+  assert.equal(P.configNote({ config_note: "why" }), "why");
+  assert.equal(P.configNote({}), null);
+  assert.equal(P.configNote({ config_note: "" }), null);
+  assert.equal(P.configNote({ config_known: false, config_restricted: true }), null);
+  assert.match(P.configSource({ config_source: "host_agent" }), /read by the host agent/);
+  assert.equal(P.configSource({}), null);
+});
+
 test("rules show who made them and why", () => {
   const a = P.ruleView(tied().rules[0]);
   assert.deepEqual([a.source, a.kind, a.what, a.removable], ["detected", "hard", "h1", false]);

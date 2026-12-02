@@ -8,7 +8,7 @@
     "reasons": [
       {
         "key": "config",
-        "reason": "PVE refuses this container's configuration to the read-only token because it sets environment variables, so what ties it to its host is not known"
+        "reason": "PVE refuses this container's configuration to the read-only token because it sets environment variables, and the host agent did not supply it, so what ties it to its host is not known"
       }
     ]
   },
@@ -23,9 +23,9 @@
   "rules_version": 0,
   "verdicts": [
     {
+      "current": true,
       "host": "h1",
-      "reason": "ties unknown (config): only an operator's preflight may move it",
-      "verdict": "deny"
+      "verdict": "allow"
     },
     {
       "host": "h2",

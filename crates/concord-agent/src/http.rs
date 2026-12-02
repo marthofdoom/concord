@@ -177,6 +177,14 @@ async fn path_check(State(app): State<App>, Path((vmid, mp)): Path<(u32, String)
     }
 }
 
+async fn guest_config(State(app): State<App>, Path(vmid): Path<u32>) -> Response {
+    let s = app.store.clone();
+    match blocking(move || s.config_view(vmid)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 async fn health() -> Json<serde_json::Value> {
     let h = Health {
         ok: true,
@@ -202,6 +210,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/binds/{vmid}/snapshot/{id}", delete(remove))
         .route("/v1/host/report", get(host_report))
         .route("/v1/paths/{vmid}/{mp}", get(path_check))
+        .route("/v1/config/{vmid}", get(guest_config))
         .route("/v1/appliance", axum::routing::any(not_this_role))
         .route("/v1/appliance/{*rest}", axum::routing::any(not_this_role))
         .route_layer(middleware::from_fn_with_state(app.clone(), gate));

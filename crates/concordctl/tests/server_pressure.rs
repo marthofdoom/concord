@@ -51,7 +51,7 @@ async fn pressure_commands_show_what_the_sampler_recorded() {
         vec![SamplerHost {
             name: "h1".into(),
             pve: client,
-            agent: Err("no host agent is configured for this host".into()),
+            agent: pressure::fixed_agent(Err("no host agent is configured for this host".into())),
         }],
         inventory.clone(),
         store.clone(),

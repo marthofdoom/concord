@@ -315,12 +315,14 @@ fn render(cli: &Cli, v: &Value) -> Result<String, CtlError> {
     } else {
         out.push("profile   floating: nothing ties it to a host".into());
     }
-    if v["config_known"] == false {
-        out.push(if v["config_restricted"] == true {
-            "note      PVE refuses this container's config to the read-only token (it sets environment variables), so ties in it are not known".into()
-        } else {
-            "note      Concord has no config for this guest, so ties in it are not known".into()
-        });
+    if let Some(note) = v["config_note"].as_str() {
+        out.push(format!("note      {}", sanitize(note)));
+    }
+    if v["config_source"] == "host_agent" {
+        out.push(
+            "note      its config was read by the host agent, because PVE refuses it to the read-only token"
+                .into(),
+        );
     }
     let r = &v["recovery"];
     out.push(format!(
@@ -376,7 +378,14 @@ fn render(cli: &Cli, v: &Value) -> Result<String, CtlError> {
         .flatten()
         .map(|h| {
             let mut verdict = str_of(h, "verdict");
-            if verdict == "prefer" {
+            if h["current"] == true {
+                // The host it runs on: whether it may stay, not whether it may move.
+                verdict = if verdict == "deny" {
+                    "running here (not allowed)".into()
+                } else {
+                    "running here".into()
+                };
+            } else if verdict == "prefer" {
                 verdict = format!("prefer #{}", h["rank"].as_u64().map_or(0, |r| r + 1));
             } else if h["not_preferred"] == true {
                 verdict = "allow (not preferred)".into();
@@ -396,6 +405,85 @@ fn render(cli: &Cli, v: &Value) -> Result<String, CtlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `pin show` prints for one of the console's fixtures, which are the
+    /// server's own answers (`concord-server/ui-tests/fixtures/placement`).
+    fn shown(fixture: &str) -> String {
+        use clap::Parser;
+        let cli = crate::Cli::parse_from([
+            "concordctl",
+            "--server",
+            "http://x",
+            "pin",
+            "show",
+            "h",
+            "1",
+        ]);
+        let v: Value = serde_json::from_str(fixture).expect("fixture");
+        render(&cli, &v).expect("render")
+    }
+
+    const RESTRICTED: &str =
+        include_str!("../../concord-server/ui-tests/fixtures/placement/restricted.json");
+    const UNKNOWN_KEYS: &str =
+        include_str!("../../concord-server/ui-tests/fixtures/placement/unknown_keys.json");
+    const AGENT_FLOATING: &str =
+        include_str!("../../concord-server/ui-tests/fixtures/placement/agent_floating.json");
+
+    #[test]
+    fn a_refused_config_is_worded_once_and_the_host_it_runs_on_is_not_refused() {
+        let out = shown(RESTRICTED);
+        // The profile's reason is the one wording; there is no note beside it.
+        assert_eq!(out.matches("environment variables").count(), 1, "{out}");
+        assert!(!out.contains("note      "), "{out}");
+        let rows: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("h1 ") || l.starts_with("h2 "))
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|l| l.starts_with("h1 ") && l.contains("running here") && !l.contains("deny")),
+            "{out}"
+        );
+        assert!(
+            rows.iter().any(|l| l.starts_with("h2 ")
+                && l.contains("deny")
+                && l.contains("only an operator's preflight")),
+            "{out}"
+        );
+        assert!(shown(UNKNOWN_KEYS).contains("running here"));
+    }
+
+    #[test]
+    fn a_config_read_by_the_host_agent_says_so() {
+        let out = shown(AGENT_FLOATING);
+        assert!(
+            out.contains("floating") && out.contains("read by the host agent"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("not known") && !out.contains("unknown"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_servers_note_is_printed_as_it_is_sent() {
+        let mut v: Value = serde_json::from_str(RESTRICTED).expect("fixture");
+        v["config_note"] = json!("what the server says");
+        use clap::Parser;
+        let cli = crate::Cli::parse_from([
+            "concordctl",
+            "--server",
+            "http://x",
+            "pin",
+            "show",
+            "h",
+            "1",
+        ]);
+        let out = render(&cli, &v).expect("render");
+        assert!(out.contains("note      what the server says"), "{out}");
+    }
 
     fn rules() -> Vec<Value> {
         vec![

@@ -1,0 +1,51 @@
+{
+  "config_known": true,
+  "config_restricted": true,
+  "config_source": "host_agent",
+  "host": "pve1",
+  "kind": "lxc",
+  "profile": {
+    "kind": "hardware_tied",
+    "reasons": [
+      {
+        "key": "dev0",
+        "reason": "passes a host device through"
+      }
+    ]
+  },
+  "recovery": {
+    "action": "wait_for_host",
+    "host": "pve1",
+    "reasons": [
+      "dev0"
+    ]
+  },
+  "rules": [
+    {
+      "created_at": 0,
+      "created_by": "",
+      "evidence": "dev0",
+      "hosts": [
+        "pve1"
+      ],
+      "kind": "hard",
+      "reason": "passes a host device through (config read by the host agent)",
+      "recovery_override": false,
+      "source": "auto"
+    }
+  ],
+  "rules_version": 0,
+  "verdicts": [
+    {
+      "current": true,
+      "host": "pve1",
+      "verdict": "allow"
+    },
+    {
+      "host": "pve2",
+      "reason": "tied to pve1: passes a host device through (config read by the host agent)",
+      "verdict": "deny"
+    }
+  ],
+  "vmid": 302
+}

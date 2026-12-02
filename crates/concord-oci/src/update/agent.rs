@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_core::agent::{
-    ApiError, GuestBinds, HostFacts, PathCheck, SnapshotInfo, SnapshotRequest,
+    ApiError, GuestBinds, GuestConfigView, HostFacts, PathCheck, SnapshotInfo, SnapshotRequest,
 };
 use concord_pve::{pinned_client_config, Fingerprint};
 use serde::de::DeserializeOwned;
@@ -133,6 +133,15 @@ impl HttpAgent {
     /// `GET /v1/host/report`.
     pub async fn host_report(&self) -> Result<HostFacts, AgentCallError> {
         self.need(reqwest::Method::GET, "/v1/host/report", None)
+            .await
+    }
+
+    /// `GET /v1/config/{vmid}`: the container's config as the agent reads it on
+    /// the host, allowlisted keys only (never `env`). A guest this host does not
+    /// have is an error with status 404; an agent older than this route answers
+    /// 404 as well.
+    pub async fn guest_config(&self, vmid: u32) -> Result<GuestConfigView, AgentCallError> {
+        self.need(reqwest::Method::GET, &format!("/v1/config/{vmid}"), None)
             .await
     }
 
