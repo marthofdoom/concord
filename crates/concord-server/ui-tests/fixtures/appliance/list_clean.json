@@ -57,7 +57,7 @@
           },
           "node": "board1",
           "pools": [],
-          "version": "0.3.3"
+          "version": "0.3.4"
         },
         "host": "sg1100",
         "last_success": 1,

@@ -266,7 +266,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "concord-agent"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "concord-config"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "concord-core",
  "concord-pve",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "concord-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "concord-harness"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "concord-oci",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "concord-inventory"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "concord-core",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "concord-migrate"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "concord-core",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "concord-oci"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "concord-core",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "concord-placement"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "concord-core",
  "serde",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "concord-pve"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "concord-server"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "concord-store"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "concord-core",
  "concord-oci",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "concordctl"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "nestview"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "async-trait",

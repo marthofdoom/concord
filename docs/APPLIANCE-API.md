@@ -677,7 +677,15 @@ what is still to be built, and until it is, the daemon answers as follows.
   verified on a board, and it is not approximated.
 - **Tasks.** No route starts one, so `tasks/{upid}/status` and `.../log` are `404 not_found` for every
   UPID and `tasks_running` is empty.
-- **On the node card:** `slots` is empty (the update flow records which image is in which slot),
+- **On the node card:** `slots` is read from `/state/concord/slots/<SLOT>.json`, one file per slot the
+  board profile's `bootctl.slots` lists (no other file is read), each the JSON of
+  `{version, image_sha256, installed_at}`, every field optional. The board's install tooling writes these
+  records; the daemon only reads them. A slot is left out of `slots` when its record is missing, is not a
+  regular file, is over 256 KiB, is not UTF-8 JSON of that shape, or has a `version` that is not 1 to 64
+  of `[A-Za-z0-9._+-]` or an `image_sha256` that is not 64 lower-case hex digits; a record with one bad
+  field is dropped whole, so the card never pairs a version with a hash the record did not vouch for.
+  A record that is there and refused is logged by the daemon when its fault appears, changes or goes,
+  not for each read, and the reason logged holds no text from the record.
   `update` is `null`, `import_reports` is empty (the daemon imports no pool), `guests[].critical_hint` is
   false, `board.storage[].smart` and `pools[].scan` are absent, and `pools[].upgrade_available` is false.
   `fenced` is read from `/state/concord/fenced`, the JSON of `{since, reason, by}`; a record that exists

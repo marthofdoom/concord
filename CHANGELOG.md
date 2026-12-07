@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.4 (2026-12-07)
+
+The appliance's node card says which image is in each boot slot.
+
+### Upgrading from 0.3.3
+
+Only the agent on an appliance board changes: install the 0.3.4 `concord-agent-arm64` there. The
+server and a PVE host's agent do the same as in 0.3.3, apart from the version they report.
+
+### Added
+
+- The appliance's node card fills `slots`: which image is in each boot slot, read from
+  `/state/concord/slots/<SLOT>.json` (`{version, image_sha256, installed_at}`) for the slots the
+  board profile's `bootctl.slots` lists. The board's install tooling writes the records and the
+  agent only reads them; a missing, oversized or malformed record, or one with an invalid field,
+  leaves that slot off the card. A refused record is logged once, when its fault appears, changes
+  or goes, with a reason that holds no text from the record. See `docs/APPLIANCE-API.md`.
+
 ## 0.3.3 (2026-12-01)
 
 The controller's side of the appliance: its client, its place in the inventory, its node card
