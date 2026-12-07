@@ -10,13 +10,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use concord_core::appliance::{
-    ApplianceView, BootctlStatus, Fenced, HealthCheck, Resources, API_VERSION,
+    ApplianceView, BootctlStatus, Fenced, HealthCheck, Resources, SlotInfo, API_VERSION,
 };
 
-use super::board::{board, identity, pve_arch, BoardInputs};
+use super::board::{board, identity, pve_arch, BoardInputs, BoardProfile};
 use super::guests::{guest_entry, maxmem_bytes};
 use super::http::ApplianceApp;
-use super::sys::{parse_mounts, read_capped, SysRoot};
+use super::sys::{parse_mounts, read_capped, safe_name, SysRoot};
 use crate::hostfacts::{meminfo_bytes, parse_arc};
 
 /// The fence record, `<state_dir>/fenced`: the JSON of [`Fenced`]. A record that exists but
@@ -37,6 +37,66 @@ pub fn fenced(state_dir: &Path) -> Option<Fenced> {
             by: "unknown".into(),
         }
     }))
+}
+
+/// The most slots read from a profile; a boot control has two.
+const MAX_SLOTS: usize = 16;
+
+/// Which image is in each slot, from `<state_dir>/slots/<SLOT>.json` (the JSON of
+/// [`SlotInfo`]), written by the board's install tooling. Only the slots the profile's bootctl
+/// lists are read. A slot whose record is missing, is not a regular file, cannot be read, or
+/// fails [`slot_ok`] is left out: the card then claims nothing about it, which is also what a
+/// slot that was never installed looks like.
+pub fn slots(state_dir: &Path, profile: &BoardProfile) -> BTreeMap<String, SlotInfo> {
+    let Some(b) = &profile.bootctl else {
+        return BTreeMap::new();
+    };
+    let dir = state_dir.join("slots");
+    b.slots
+        .iter()
+        .take(MAX_SLOTS)
+        // The slot name becomes a path component.
+        .filter(|s| safe_name(s))
+        .filter_map(|s| {
+            let p = dir.join(format!("{s}.json"));
+            // Not a FIFO or a device: opening one could block the card or read without end.
+            if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+                return None;
+            }
+            let rec = read_capped(&p)
+                .map_err(|e| e.to_string())
+                .and_then(|t| serde_json::from_str::<SlotInfo>(&t).map_err(|e| e.to_string()))
+                .and_then(|r| slot_ok(&r).map(|()| r));
+            match rec {
+                Ok(r) => Some((s.clone(), r)),
+                Err(e) => {
+                    tracing::warn!(file = %p.display(), error = %e, "the slot record is left off the node card");
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// A record with one bad field is dropped whole rather than served without that field: a
+/// version without its image hash, or the other way round, would be a claim about the slot
+/// that whoever wrote the record did not make.
+fn slot_ok(r: &SlotInfo) -> Result<(), String> {
+    if let Some(v) = &r.version {
+        if !(1..=64).contains(&v.len())
+            || !v
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        {
+            return Err("version is not 1 to 64 of [A-Za-z0-9._+-]".into());
+        }
+    }
+    if let Some(h) = &r.image_sha256 {
+        if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err("image_sha256 is not 64 lower-case hex digits".into());
+        }
+    }
+    Ok(())
 }
 
 /// `VmRSS` of `/proc/self/status`, in bytes.
@@ -171,9 +231,7 @@ pub fn build(app: &ApplianceApp) -> Result<ApplianceView, String> {
         ),
         bootctl_status: boot.unwrap_or_else(|_| BootctlStatus::default()),
         script_check: script.ok().flatten(),
-        // Which image is in which slot is recorded by the update flow, which this version does
-        // not have: nothing is claimed about the slots.
-        slots: BTreeMap::new(),
+        slots: slots(&p.state_dir, &p.profile),
         health,
         resources: resources(&p.sys, maxmem_sum, guests_mem),
         pools: zfs_ok.map(|z| z.pools.clone()).unwrap_or_default(),
@@ -214,6 +272,85 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         std::fs::create_dir(&p).unwrap();
         assert!(fenced(d.path()).is_some());
+    }
+
+    #[test]
+    fn slot_records_are_read_only_for_the_profiles_slots_and_only_when_sound() {
+        let d = tempfile::tempdir().unwrap();
+        let profile = BoardProfile::parse(super::super::fake::FAKE_PROFILE).unwrap();
+        // No directory at all: nothing is claimed.
+        assert!(slots(d.path(), &profile).is_empty());
+        let dir = d.path().join("slots");
+        std::fs::create_dir(&dir).unwrap();
+        let sha = "0123456789abcdef".repeat(4);
+        let w = |slot: &str, text: &str| {
+            std::fs::write(dir.join(format!("{slot}.json")), text).unwrap()
+        };
+        w(
+            "A",
+            &format!(r#"{{"version":"r11","image_sha256":"{sha}","installed_at":1765141234}}"#),
+        );
+        // Not a slot of the profile: never read.
+        w("C", r#"{"version":"r9"}"#);
+        let s = slots(d.path(), &profile);
+        assert_eq!(s.keys().collect::<Vec<_>>(), ["A"]);
+        assert_eq!(
+            s["A"],
+            SlotInfo {
+                version: Some("r11".into()),
+                image_sha256: Some(sha.clone()),
+                installed_at: Some(1765141234),
+            }
+        );
+        // Fields are optional; unknown ones are ignored.
+        w("B", r#"{"installed_at":7,"later":true}"#);
+        assert_eq!(slots(d.path(), &profile)["B"].installed_at, Some(7));
+
+        let long = "v".repeat(65);
+        let upper = sha.to_uppercase();
+        let short = &sha[1..];
+        for bad in [
+            String::new(),
+            "{".into(),
+            "null".into(),
+            r#"{"installed_at":"x"}"#.into(),
+            r#"{"version":""}"#.into(),
+            format!(r#"{{"version":"{long}"}}"#),
+            r#"{"version":"r11 beta"}"#.into(),
+            r#"{"version":"../r11"}"#.into(),
+            format!(r#"{{"version":"r11","image_sha256":"{upper}"}}"#),
+            format!(r#"{{"version":"r11","image_sha256":"{short}"}}"#),
+            r#"{"version":"r11","image_sha256":"zz"}"#.into(),
+        ] {
+            w("B", &bad);
+            let s = slots(d.path(), &profile);
+            assert!(!s.contains_key("B") && s.contains_key("A"), "{bad:?}");
+        }
+        let max = "v".repeat(64);
+        w("B", &format!(r#"{{"version":"{max}"}}"#));
+        assert!(slots(d.path(), &profile).contains_key("B"));
+        // Not UTF-8, and larger than any host file is read.
+        std::fs::write(dir.join("B.json"), [b'{', 0xff, b'}']).unwrap();
+        assert!(!slots(d.path(), &profile).contains_key("B"));
+        let mut big = br#"{"version":"r11","pad":""#.to_vec();
+        big.resize(super::super::sys::FILE_MAX as usize + 1, b' ');
+        std::fs::write(dir.join("B.json"), big).unwrap();
+        assert!(!slots(d.path(), &profile).contains_key("B"));
+        // A directory or a link where the record should be is not read.
+        std::fs::remove_file(dir.join("B.json")).unwrap();
+        std::fs::create_dir(dir.join("B.json")).unwrap();
+        assert!(!slots(d.path(), &profile).contains_key("B"));
+        std::fs::remove_dir(dir.join("B.json")).unwrap();
+        std::os::unix::fs::symlink(dir.join("A.json"), dir.join("B.json")).unwrap();
+        assert!(!slots(d.path(), &profile).contains_key("B"));
+
+        // A profile with no boot control, or a slot name that is not a path component.
+        let mut none = profile.clone();
+        none.bootctl = None;
+        assert!(slots(d.path(), &none).is_empty());
+        let mut odd = profile.clone();
+        odd.bootctl.as_mut().unwrap().slots = vec!["../slots/A".into(), "..".into()];
+        assert!(slots(d.path(), &odd).is_empty());
     }
 
     #[test]

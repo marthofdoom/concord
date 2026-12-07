@@ -570,7 +570,7 @@ async fn the_node_card_carries_the_board_and_raises_no_alert_when_all_is_well() 
     assert_eq!(mp0.devices, ["usb-Example_Disk_0001-0:0"]);
     assert_eq!(c.resources.mem_total, 973824 * 1024);
     assert_eq!(c.resources.guests_maxmem_sum, (384 + 128) << 20);
-    // What this version has no source for is empty, not invented.
+    // What this version has no source for is empty, not invented; no slot record was written.
     assert!(c.slots.is_empty() && c.tasks_running.is_empty() && c.import_reports.is_empty());
     assert_eq!((&c.update, &c.fenced), (&None, &None));
     assert_eq!(alerts(&c), Vec::new());
@@ -584,6 +584,20 @@ async fn the_node_card_carries_the_board_and_raises_no_alert_when_all_is_well() 
     )
     .unwrap();
     assert_eq!(card(&b).await.fenced.unwrap().reason, "fallback");
+
+    // A slot record written by the install tooling shows on the card.
+    std::fs::create_dir_all(state.join("slots")).unwrap();
+    std::fs::write(
+        state.join("slots/A.json"),
+        r#"{"version": "r11", "installed_at": 1765141234}"#,
+    )
+    .unwrap();
+    let s = card(&b).await.slots;
+    assert_eq!(s.keys().collect::<Vec<_>>(), ["A"]);
+    assert_eq!(
+        (s["A"].version.as_deref(), s["A"].installed_at),
+        (Some("r11"), Some(1765141234))
+    );
 }
 
 #[tokio::test]

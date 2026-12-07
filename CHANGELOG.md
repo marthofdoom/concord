@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The appliance's node card fills `slots`: which image is in each boot slot, read from
+  `/state/concord/slots/<SLOT>.json` (`{version, image_sha256, installed_at}`) for the slots the
+  board profile's `bootctl.slots` lists. The board's install tooling writes the records and the
+  agent only reads them; a missing, oversized or malformed record, or one with an invalid field,
+  leaves that slot off the card. See `docs/APPLIANCE-API.md`.
+
 ## 0.3.3 (2026-12-01)
 
 The controller's side of the appliance: its client, its place in the inventory, its node card
