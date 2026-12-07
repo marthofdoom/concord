@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use concord_core::appliance::{
     ApplianceView, BootctlStatus, Fenced, HealthCheck, Resources, SlotInfo, API_VERSION,
@@ -42,40 +43,115 @@ pub fn fenced(state_dir: &Path) -> Option<Fenced> {
 /// The most slots read from a profile; a boot control has two.
 const MAX_SLOTS: usize = 16;
 
+/// What there is to log about slot records: a slot with its fault where that appeared or
+/// changed, a slot with `None` where it went.
+type SlotNews = Vec<(String, Option<String>)>;
+
+/// What was last logged about each slot's record: the fault of every slot whose record is there
+/// and refused. The card is built for every poll of the controller and of the status page, so a
+/// fault is logged when it appears, changes or goes, not for each build. One entry at most for
+/// each slot read, so no more than [`MAX_SLOTS`].
+#[derive(Default)]
+pub struct SlotFaults(Mutex<BTreeMap<String, String>>);
+
+impl SlotFaults {
+    /// Takes the faults of one read and returns what is new since the last.
+    fn replace(&self, now: BTreeMap<String, String>) -> SlotNews {
+        let mut last = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let news = now
+            .iter()
+            .filter(|(s, f)| last.get(*s) != Some(*f))
+            .map(|(s, f)| (s.clone(), Some(f.clone())))
+            .chain(
+                last.keys()
+                    .filter(|s| !now.contains_key(*s))
+                    .map(|s| (s.clone(), None)),
+            )
+            .collect();
+        *last = now;
+        news
+    }
+}
+
 /// Which image is in each slot, from `<state_dir>/slots/<SLOT>.json` (the JSON of
 /// [`SlotInfo`]), written by the board's install tooling. Only the slots the profile's bootctl
 /// lists are read. A slot whose record is missing, is not a regular file, cannot be read, or
 /// fails [`slot_ok`] is left out: the card then claims nothing about it, which is also what a
 /// slot that was never installed looks like.
-pub fn slots(state_dir: &Path, profile: &BoardProfile) -> BTreeMap<String, SlotInfo> {
-    let Some(b) = &profile.bootctl else {
-        return BTreeMap::new();
-    };
+pub fn slots(
+    state_dir: &Path,
+    profile: &BoardProfile,
+    faults: &SlotFaults,
+) -> BTreeMap<String, SlotInfo> {
+    let (slots, news) = read_slots(state_dir, profile, faults);
     let dir = state_dir.join("slots");
-    b.slots
-        .iter()
-        .take(MAX_SLOTS)
-        // The slot name becomes a path component.
-        .filter(|s| safe_name(s))
-        .filter_map(|s| {
-            let p = dir.join(format!("{s}.json"));
-            // Not a FIFO or a device: opening one could block the card or read without end.
-            if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
-                return None;
+    for (slot, fault) in news {
+        let p = dir.join(format!("{slot}.json"));
+        match fault {
+            Some(reason) => {
+                tracing::warn!(file = %p.display(), reason = %reason, "the slot record is left off the node card")
             }
-            let rec = read_capped(&p)
-                .map_err(|e| e.to_string())
-                .and_then(|t| serde_json::from_str::<SlotInfo>(&t).map_err(|e| e.to_string()))
-                .and_then(|r| slot_ok(&r).map(|()| r));
-            match rec {
-                Ok(r) => Some((s.clone(), r)),
-                Err(e) => {
-                    tracing::warn!(file = %p.display(), error = %e, "the slot record is left off the node card");
-                    None
-                }
+            None => {
+                tracing::info!(file = %p.display(), "the slot record is no longer refused: it is sound, or gone")
             }
-        })
-        .collect()
+        }
+    }
+    slots
+}
+
+/// [`slots`] without the logging: the records, and what there is to log about them.
+fn read_slots(
+    state_dir: &Path,
+    profile: &BoardProfile,
+    faults: &SlotFaults,
+) -> (BTreeMap<String, SlotInfo>, SlotNews) {
+    let dir = state_dir.join("slots");
+    let mut slots = BTreeMap::new();
+    let mut bad = BTreeMap::new();
+    let listed = profile.bootctl.iter().flat_map(|b| &b.slots);
+    // The slot name becomes a path component.
+    for s in listed.take(MAX_SLOTS).filter(|s| safe_name(s)) {
+        let p = dir.join(format!("{s}.json"));
+        // Not a FIFO or a device: opening one could block the card or read without end.
+        if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+        match read_slot(&p) {
+            Ok(r) => {
+                slots.insert(s.clone(), r);
+            }
+            Err(reason) => {
+                bad.insert(s.clone(), reason);
+            }
+        }
+    }
+    (slots, faults.replace(bad))
+}
+
+/// One record, or why it is refused. The reason never holds text from the record: it is logged,
+/// and a record may be as large as the read cap. serde's own message quotes the value it
+/// rejects, so only its kind and position are kept.
+fn read_slot(p: &Path) -> Result<SlotInfo, String> {
+    // An I/O error's text is the system's, or `read_capped`'s path and size.
+    let text = read_capped(p).map_err(|e| format!("cannot be read: {e}"))?;
+    let r = serde_json::from_str::<SlotInfo>(&text).map_err(|e| {
+        use serde_json::error::Category;
+        let kind = match e.classify() {
+            Category::Syntax => "a syntax error",
+            Category::Eof => "an unexpected end",
+            Category::Data => "a field of the wrong type",
+            Category::Io => "a read error",
+        };
+        format!(
+            "not the JSON of a slot record: {kind} at line {} column {}",
+            e.line(),
+            e.column()
+        )
+    })?;
+    slot_ok(&r).map(|()| r)
 }
 
 /// A record with one bad field is dropped whole rather than served without that field: a
@@ -231,7 +307,7 @@ pub fn build(app: &ApplianceApp) -> Result<ApplianceView, String> {
         ),
         bootctl_status: boot.unwrap_or_else(|_| BootctlStatus::default()),
         script_check: script.ok().flatten(),
-        slots: slots(&p.state_dir, &p.profile),
+        slots: slots(&p.state_dir, &p.profile, app.slot_faults()),
         health,
         resources: resources(&p.sys, maxmem_sum, guests_mem),
         pools: zfs_ok.map(|z| z.pools.clone()).unwrap_or_default(),
@@ -279,7 +355,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let profile = BoardProfile::parse(super::super::fake::FAKE_PROFILE).unwrap();
         // No directory at all: nothing is claimed.
-        assert!(slots(d.path(), &profile).is_empty());
+        assert!(slots(d.path(), &profile, &SlotFaults::default()).is_empty());
         let dir = d.path().join("slots");
         std::fs::create_dir(&dir).unwrap();
         let sha = "0123456789abcdef".repeat(4);
@@ -292,7 +368,7 @@ mod tests {
         );
         // Not a slot of the profile: never read.
         w("C", r#"{"version":"r9"}"#);
-        let s = slots(d.path(), &profile);
+        let s = slots(d.path(), &profile, &SlotFaults::default());
         assert_eq!(s.keys().collect::<Vec<_>>(), ["A"]);
         assert_eq!(
             s["A"],
@@ -304,7 +380,10 @@ mod tests {
         );
         // Fields are optional; unknown ones are ignored.
         w("B", r#"{"installed_at":7,"later":true}"#);
-        assert_eq!(slots(d.path(), &profile)["B"].installed_at, Some(7));
+        assert_eq!(
+            slots(d.path(), &profile, &SlotFaults::default())["B"].installed_at,
+            Some(7)
+        );
 
         let long = "v".repeat(65);
         let upper = sha.to_uppercase();
@@ -323,34 +402,126 @@ mod tests {
             r#"{"version":"r11","image_sha256":"zz"}"#.into(),
         ] {
             w("B", &bad);
-            let s = slots(d.path(), &profile);
+            let s = slots(d.path(), &profile, &SlotFaults::default());
             assert!(!s.contains_key("B") && s.contains_key("A"), "{bad:?}");
         }
         let max = "v".repeat(64);
         w("B", &format!(r#"{{"version":"{max}"}}"#));
-        assert!(slots(d.path(), &profile).contains_key("B"));
+        assert!(slots(d.path(), &profile, &SlotFaults::default()).contains_key("B"));
         // Not UTF-8, and larger than any host file is read.
         std::fs::write(dir.join("B.json"), [b'{', 0xff, b'}']).unwrap();
-        assert!(!slots(d.path(), &profile).contains_key("B"));
+        assert!(!slots(d.path(), &profile, &SlotFaults::default()).contains_key("B"));
         let mut big = br#"{"version":"r11","pad":""#.to_vec();
         big.resize(super::super::sys::FILE_MAX as usize + 1, b' ');
         std::fs::write(dir.join("B.json"), big).unwrap();
-        assert!(!slots(d.path(), &profile).contains_key("B"));
+        assert!(!slots(d.path(), &profile, &SlotFaults::default()).contains_key("B"));
         // A directory or a link where the record should be is not read.
         std::fs::remove_file(dir.join("B.json")).unwrap();
         std::fs::create_dir(dir.join("B.json")).unwrap();
-        assert!(!slots(d.path(), &profile).contains_key("B"));
+        assert!(!slots(d.path(), &profile, &SlotFaults::default()).contains_key("B"));
         std::fs::remove_dir(dir.join("B.json")).unwrap();
         std::os::unix::fs::symlink(dir.join("A.json"), dir.join("B.json")).unwrap();
-        assert!(!slots(d.path(), &profile).contains_key("B"));
+        assert!(!slots(d.path(), &profile, &SlotFaults::default()).contains_key("B"));
 
         // A profile with no boot control, or a slot name that is not a path component.
         let mut none = profile.clone();
         none.bootctl = None;
-        assert!(slots(d.path(), &none).is_empty());
+        assert!(slots(d.path(), &none, &SlotFaults::default()).is_empty());
         let mut odd = profile.clone();
         odd.bootctl.as_mut().unwrap().slots = vec!["../slots/A".into(), "..".into()];
-        assert!(slots(d.path(), &odd).is_empty());
+        assert!(slots(d.path(), &odd, &SlotFaults::default()).is_empty());
+    }
+
+    #[test]
+    fn a_refused_slot_record_is_news_once_and_its_reason_holds_none_of_it() {
+        let d = tempfile::tempdir().unwrap();
+        let profile = BoardProfile::parse(super::super::fake::FAKE_PROFILE).unwrap();
+        let dir = d.path().join("slots");
+        std::fs::create_dir(&dir).unwrap();
+        let w = |text: &str| std::fs::write(dir.join("B.json"), text).unwrap();
+        let faults = SlotFaults::default();
+        let news = || read_slots(d.path(), &profile, &faults).1;
+        let fault = |n: SlotNews| match n.as_slice() {
+            [(slot, Some(reason))] if slot == "B" => reason.clone(),
+            _ => panic!("{n:?}"),
+        };
+        let gone = vec![("B".to_string(), None)];
+
+        // Every build of the card reads the record; only the first has something to log.
+        w(r#"{"installed_at":"x"}"#);
+        let first = fault(news());
+        assert!(first.contains("wrong type"), "{first}");
+        assert!(news().is_empty() && news().is_empty());
+        // Another fault is news again, once.
+        w("{");
+        let second = fault(news());
+        assert_ne!(first, second);
+        assert!(news().is_empty());
+        w(r#"{"version":"r11 beta"}"#);
+        assert!(fault(news()).starts_with("version"));
+        assert!(news().is_empty());
+        // So is its end, whether the record is sound again or gone.
+        w(r#"{"version":"r11"}"#);
+        assert_eq!(news(), gone);
+        assert!(news().is_empty());
+        w("{");
+        fault(news());
+        std::fs::remove_file(dir.join("B.json")).unwrap();
+        assert_eq!(news(), gone);
+        assert!(news().is_empty());
+        // The same fault again after that is new.
+        w("{");
+        assert_eq!(fault(news()), second);
+
+        // Nothing of the record reaches the reason, wherever in it the fault is.
+        let mark = "Zq7".repeat(200);
+        for bad in [
+            format!(r#"{{"installed_at":"{mark}"}}"#),
+            format!(r#"{{"installed_at":{{"{mark}":1}}}}"#),
+            format!(r#"{{"version":"{mark}"}}"#),
+            format!(r#"{{"version":"r11","image_sha256":"{mark}"}}"#),
+            format!(r#"{{"version":["{mark}"]}}"#),
+            format!(r#"{{"{mark}":1,}}"#),
+            format!(r#""{mark}""#),
+            format!(r#"{{"version":"r11"}}{mark}"#),
+            mark.clone(),
+        ] {
+            w(&bad);
+            let reason = read_slot(&dir.join("B.json")).unwrap_err();
+            assert!(!reason.contains("Zq7") && reason.len() < 100, "{reason}");
+        }
+        let mut raw = mark.clone().into_bytes();
+        raw.push(0xff);
+        std::fs::write(dir.join("B.json"), raw).unwrap();
+        let reason = read_slot(&dir.join("B.json")).unwrap_err();
+        assert!(!reason.contains("Zq7"), "{reason}");
+    }
+
+    #[test]
+    fn no_more_faults_are_remembered_than_slots_are_read() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("slots");
+        std::fs::create_dir(&dir).unwrap();
+        let mut profile = BoardProfile::parse(super::super::fake::FAKE_PROFILE).unwrap();
+        let names: Vec<String> = (0..40).map(|i| format!("S{i:02}")).collect();
+        for n in &names {
+            std::fs::write(dir.join(format!("{n}.json")), "{").unwrap();
+        }
+        let faults = SlotFaults::default();
+        let held = || faults.0.lock().unwrap().len();
+        profile.bootctl.as_mut().unwrap().slots = names.clone();
+        assert_eq!(read_slots(d.path(), &profile, &faults).1.len(), MAX_SLOTS);
+        assert_eq!(held(), MAX_SLOTS);
+        // A slot the profile no longer lists is forgotten, not kept beside the new ones.
+        profile.bootctl.as_mut().unwrap().slots = names[20..].to_vec();
+        assert_eq!(
+            read_slots(d.path(), &profile, &faults).1.len(),
+            2 * MAX_SLOTS
+        );
+        assert_eq!(held(), MAX_SLOTS);
+        profile.bootctl = None;
+        assert_eq!(read_slots(d.path(), &profile, &faults).1.len(), MAX_SLOTS);
+        assert_eq!(held(), 0);
     }
 
     #[test]

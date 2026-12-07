@@ -140,6 +140,7 @@ struct Caches {
     /// Unix seconds of the last request that carried a valid token; 0 for none since start. The
     /// status page shows it as the controller's last contact.
     last_contact: AtomicU64,
+    slot_faults: card::SlotFaults,
 }
 
 #[derive(Clone)]
@@ -166,6 +167,7 @@ impl ApplianceApp {
                 cpu: CpuUse::default(),
                 rates: CpuRates::default(),
                 last_contact: AtomicU64::new(0),
+                slot_faults: card::SlotFaults::default(),
             }),
         }
     }
@@ -179,6 +181,10 @@ impl ApplianceApp {
     /// which is the controller in the supported setup.
     pub fn last_contact(&self) -> Option<u64> {
         Some(self.caches.last_contact.load(Ordering::Relaxed)).filter(|t| *t != 0)
+    }
+
+    pub(super) fn slot_faults(&self) -> &card::SlotFaults {
+        &self.caches.slot_faults
     }
 
     pub fn zfs_snapshot(&self) -> Result<ZfsSnapshot, ZfsError> {
