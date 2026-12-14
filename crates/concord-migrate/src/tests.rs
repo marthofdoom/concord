@@ -2346,3 +2346,7 @@ async fn a_tagged_guest_reads_the_targets_tag_rules_unless_the_token_has_sys_mod
     let c = named(&run(&a, &b, &g, &[]).await.checks, "tags").clone();
     assert_eq!(c.status, Status::Warn, "{c:?}");
 }
+
+// The engine's tests build on the worlds above.
+#[path = "engine_tests.rs"]
+mod engine;

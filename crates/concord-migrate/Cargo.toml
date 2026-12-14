@@ -1,6 +1,6 @@
 [package]
 name = "concord-migrate"
-description = "Moving a guest between standalone hosts: the read-only preflight (CON-11) that says whether, how and where a remote migration would run."
+description = "Moving a guest between standalone hosts: the read-only preflight (CON-11) and the journaled engine that runs the move (CON-12)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,12 @@ concord-core = { path = "../concord-core" }
 concord-inventory = { path = "../concord-inventory" }
 concord-placement = { path = "../concord-placement" }
 concord-pve = { path = "../concord-pve" }
+concord-store = { path = "../concord-store" }
 async-trait = "0.1"
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 concord-pve = { path = "../concord-pve", features = ["mock", "capture"] }

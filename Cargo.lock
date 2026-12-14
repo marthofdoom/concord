@@ -361,9 +361,11 @@ dependencies = [
  "concord-inventory",
  "concord-placement",
  "concord-pve",
+ "concord-store",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

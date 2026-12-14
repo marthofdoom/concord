@@ -113,3 +113,9 @@ crates/concord-harness/src/lib.rs	pveapitoken
 crates/concord-harness/src/policy.rs	pveapitoken
 crates/concord-harness/src/tests.rs	pveapitoken
 crates/concord-harness/src/tests.rs	0f0e0d0c-1111-4222-8333-a1b2c3d4e5f6
+# The migration engine builds a remote_migrate target-endpoint; its tests use a made-up secret and made-up guest UUIDs.
+crates/concord-migrate/src/engine_tests.rs	pveapitoken
+crates/concord-migrate/src/engine_tests.rs	5ec7e75e-cafe-4bad-8eed-c0ffee000009
+crates/concord-migrate/src/engine_tests.rs	11111111-1111-4111-8111-111111111111
+crates/concord-migrate/src/engine_tests.rs	22222222-2222-4222-8222-222222222222
+crates/concord-pve/src/tests.rs	pveapitoken

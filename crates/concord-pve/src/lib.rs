@@ -36,7 +36,7 @@ mod task;
 mod tls;
 
 pub use api::{api_path, Method, NodeInfo, NodeStatus, PveApi, TaskState, TaskStatus, VersionInfo};
-pub use auth::{ApiToken, Secret};
+pub use auth::{ApiToken, Secret, TargetEndpoint};
 #[cfg(any(test, feature = "capture"))]
 pub use capture::{capture_all, write_set, CaptureLimits, Entry, ErrBody, ReadOnly};
 pub use error::PveError;
