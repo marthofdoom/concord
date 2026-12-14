@@ -834,3 +834,41 @@ async fn mock_repeats_an_error_faithfully() {
         }
     }
 }
+
+#[test]
+fn a_target_endpoint_pins_the_certificate_and_never_prints_its_secret() {
+    let fp: crate::Fingerprint = ["AB"; 32].join(":").parse().unwrap();
+    let ep = token().target_endpoint("192.0.2.12", 8006, &fp).unwrap();
+    assert_eq!(
+        ep.param(),
+        format!("host=192.0.2.12,port=8006,fingerprint={fp},apitoken=PVEAPIToken=root@pam!concord={CANARY}")
+    );
+    assert_eq!(format!("{ep:?}"), "TargetEndpoint(<redacted>)");
+    assert_eq!(
+        token().scrub(&format!("failed with {CANARY} in it")),
+        "failed with <redacted> in it"
+    );
+    // A property string is split at `,` and `=`: an address that holds
+    // either would let PVE read another key out of it.
+    for host in [
+        "",
+        "a,port=1",
+        "a=b",
+        "a b",
+        "-a",
+        "[2001:db8::12]",
+        "2001:db8::12",
+    ] {
+        let e = token().target_endpoint(host, 8006, &fp).unwrap_err();
+        assert!(
+            e.to_string().contains("IPv4 address or a DNS name"),
+            "{host}: {e}"
+        );
+    }
+    assert!(token()
+        .target_endpoint("pve2.example.org", 8006, &fp)
+        .is_ok());
+    let odd = ApiToken::new("root@pam", "concord", Secret::new("not-a-uuid=x"));
+    let e = odd.target_endpoint("192.0.2.12", 8006, &fp).unwrap_err();
+    assert!(!e.to_string().contains("not-a-uuid"), "{e}");
+}

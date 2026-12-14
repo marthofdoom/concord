@@ -105,6 +105,88 @@ impl ApiToken {
     }
 }
 
+/// The `target-endpoint` value of `remote_migrate`: where the source PVE
+/// connects, the certificate it must find there, and the target's token. It
+/// holds the token secret, so it prints as `<redacted>`; [`TargetEndpoint::param`]
+/// is the only way to the string.
+pub struct TargetEndpoint {
+    param: String,
+}
+
+impl TargetEndpoint {
+    /// The parameter value. Pass it to the request and nowhere else.
+    pub fn param(&self) -> String {
+        self.param.clone()
+    }
+}
+
+impl fmt::Debug for TargetEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TargetEndpoint(<redacted>)")
+    }
+}
+
+impl Drop for TargetEndpoint {
+    fn drop(&mut self) {
+        self.param.zeroize();
+    }
+}
+
+impl ApiToken {
+    /// `text` with this token's secret, should PVE or a transport have
+    /// repeated it, replaced: what a caller runs Proxmox's words through
+    /// before keeping or logging them when a request carried the secret as a
+    /// parameter (`target-endpoint`).
+    pub fn scrub(&self, text: &str) -> String {
+        text.replace(self.secret.expose(), "<redacted>")
+    }
+
+    /// This token as the target of a remote migration reached at `host:port`
+    /// with the certificate `fingerprint`.
+    ///
+    /// The value is a PVE property string (format `proxmox-remote`,
+    /// `PVE::JSONSchema`): parts split at `,`, key from value at the first
+    /// `=`. `host` must therefore be an IPv4 address or a DNS name, and the
+    /// secret a UUID, so that PVE cannot read another host or token out of
+    /// it. The fingerprint is always sent: without one PVE trusts the system
+    /// store and then pins whatever certificate the target shows.
+    pub fn target_endpoint(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &crate::tls::Fingerprint,
+    ) -> Result<TargetEndpoint, PveError> {
+        check_id(&self.user, &self.token_id)?;
+        if !uuid_shaped(self.secret.expose()) {
+            return Err(PveError::InvalidRequest(
+                "token secret must be a UUID (8-4-4-4-12 hex digits), as PVE generates".into(),
+            ));
+        }
+        // No IPv6 literal: PVE builds the tunnel's URL as `https://HOST:PORT`
+        // with no brackets (`QemuMigrate.pm`, `LXC/Migrate.pm`).
+        let plain = host.parse::<std::net::Ipv4Addr>().is_ok()
+            || (!host.is_empty()
+                && host.len() <= 253
+                && !host.starts_with(['-', '.'])
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')));
+        if !plain {
+            return Err(PveError::InvalidRequest(
+                "the migration target's address must be an IPv4 address or a DNS name".into(),
+            ));
+        }
+        Ok(TargetEndpoint {
+            param: format!(
+                "host={host},port={port},fingerprint={fingerprint},apitoken=PVEAPIToken={}!{}={}",
+                self.user,
+                self.token_id,
+                self.secret.expose()
+            ),
+        })
+    }
+}
+
 fn check_id(user: &str, token_id: &str) -> Result<(), PveError> {
     if !valid_userid(user) {
         return Err(PveError::InvalidRequest(

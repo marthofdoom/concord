@@ -1,4 +1,5 @@
-//! Moving a guest between standalone hosts: the read-only preflight (CON-11).
+//! Moving a guest between standalone hosts: the read-only preflight (CON-11)
+//! and the engine that runs the move and journals it (CON-12, [`Engine`]).
 //!
 //! [`preflight`] answers one question for one guest and one target: could
 //! PVE's remote migration move it there, how, and if not, why not and what
@@ -20,6 +21,7 @@
 )]
 
 mod checks;
+mod engine;
 mod gather;
 mod perms;
 mod placement;
@@ -27,9 +29,14 @@ mod preflight;
 mod route;
 mod storage;
 mod types;
+mod verify;
 mod volumes;
 
 pub use checks::MIN_PVE;
+pub use engine::{
+    Engine, EngineError, GuestLeases, Held, Move, Outcome, Progress, Remote, SourceCopy, Tuning,
+    SOURCE_LOCKED,
+};
 pub use gather::{AgentFault, Endpoint, HostAgent, Read};
 pub use placement::PlacementInput;
 pub use preflight::{preflight, Request};
