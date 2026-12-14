@@ -1087,7 +1087,12 @@ PVE: a lock on the guest, the scratch container, and an `unusedN` volume on the 
 root volume until commit (or, after a rollback, until discard-parked); its checks and template download before
 the scratch container do not show, and a token retired then stops it before the guest changes. The configuration file wins over an
 enrolment. The agent then listens on the host's address on its route to the
-server and accepts connections from the server and the host only. Schema changes are numbered migrations,
+server and accepts connections from the server and the host only. The same enrolment carries the host's
+migration token (CON-12): `--enroll` makes it with roles of its own (guests on `/vms`, the two system
+privileges on `/` without propagation, allocation on the storages guests may land on, `SDN.Use` on the zone
+of plain bridges), the server checks it with itself for exactly that set before it keeps it beside the
+enrolment, and a host without `[hosts.migrate]` in the file is moved to and from with it, looked up at each
+request. Schema changes are numbered migrations,
 each applied in one transaction with the version it reaches; a store newer
 than the binary is refused. The journals stay files in a journal directory
 beside it, because the crash safety above is built on them: each is fsynced

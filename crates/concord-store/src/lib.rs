@@ -165,6 +165,17 @@ const MIGRATIONS: &[&str] = &[
     lease::MIGRATION,
     // 5: the migration journal (CON-12).
     migration::MIGRATION,
+    // 6: the migration token an enrolled host handed over with its
+    // enrolment (`deploy.sh --enroll --server`), secret included, in this
+    // 0600 file like the update token's. A table of its own: a host
+    // enrolled by an older `deploy.sh` has an enrolment and no such token.
+    "CREATE TABLE migrate_tokens (
+        host TEXT PRIMARY KEY,
+        token_id TEXT NOT NULL,
+        secret TEXT NOT NULL,
+        storages TEXT NOT NULL,
+        enrolled_at INTEGER NOT NULL
+    );",
 ];
 
 /// A job's progress stops being recorded past this many lines; the last one
@@ -336,6 +347,28 @@ impl std::fmt::Debug for Enrolment {
             .field("token_id", &self.token_id)
             .field("pool", &self.pool)
             .field("agent_url", &self.agent_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The migration token of an enrolled host: what `[hosts.migrate]` and the
+/// secrets file would hold. Printing it shows no secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MigrateToken {
+    pub host: String,
+    pub token_id: String,
+    pub secret: Zeroizing<String>,
+    /// The storages the host granted it on: where a guest moved there may land.
+    pub storages: Vec<String>,
+    pub enrolled_at: u64,
+}
+
+impl std::fmt::Debug for MigrateToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigrateToken")
+            .field("host", &self.host)
+            .field("token_id", &self.token_id)
+            .field("storages", &self.storages)
             .finish_non_exhaustive()
     }
 }
@@ -1268,6 +1301,89 @@ impl Store {
         Ok(())
     }
 
+    /// Adds or replaces the host's enrolment together with its migration
+    /// token, in one step: the token the host had before goes, and `migrate`
+    /// (when the host sent one) takes its place, so the two are never of
+    /// different enrolments.
+    pub fn put_enrolment_with_migrate(
+        &self,
+        e: &Enrolment,
+        migrate: Option<&MigrateToken>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            &format!(
+                "INSERT OR REPLACE INTO enrolments ({ENROLMENT_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+            ),
+            params![
+                e.host,
+                e.node,
+                e.token_id,
+                e.update_secret.as_str(),
+                e.pool,
+                e.scratch_vmid_first,
+                e.scratch_vmid_last,
+                e.template_storage,
+                e.backup_storage,
+                e.platform,
+                e.agent_url,
+                e.agent_fingerprint,
+                e.agent_token.as_str(),
+                e.key_sha256,
+                int(e.enrolled_at),
+                e.enrolled_by
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM migrate_tokens WHERE host = ?1",
+            params![e.host],
+        )?;
+        if let Some(m) = migrate {
+            // Stored under the enrolment's host whatever the token says.
+            tx.execute(
+                "INSERT INTO migrate_tokens (host, token_id, secret, storages, enrolled_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    e.host,
+                    m.token_id,
+                    m.secret.as_str(),
+                    m.storages.join(","),
+                    int(m.enrolled_at)
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The migration token the host enrolled with, if it sent one.
+    pub fn migrate_token(&self, host: &str) -> Result<Option<MigrateToken>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT host, token_id, secret, storages, enrolled_at
+                 FROM migrate_tokens WHERE host = ?1",
+                params![host],
+                |r| {
+                    let storages: String = r.get(3)?;
+                    Ok(MigrateToken {
+                        host: r.get(0)?,
+                        token_id: r.get(1)?,
+                        secret: Zeroizing::new(r.get(2)?),
+                        storages: storages
+                            .split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        enrolled_at: secs(r.get(4)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn enrolment(&self, host: &str) -> Result<Option<Enrolment>, StoreError> {
         Ok(self
             .conn()
@@ -1288,11 +1404,14 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Whether there was one to remove.
+    /// Whether there was one to remove. The host's migration token goes
+    /// with it.
     pub fn remove_enrolment(&self, host: &str) -> Result<bool, StoreError> {
-        let n = self
-            .conn()
-            .execute("DELETE FROM enrolments WHERE host = ?1", params![host])?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute("DELETE FROM enrolments WHERE host = ?1", params![host])?;
+        tx.execute("DELETE FROM migrate_tokens WHERE host = ?1", params![host])?;
+        tx.commit()?;
         Ok(n > 0)
     }
 

@@ -113,6 +113,7 @@ async fn estate(cfg: HarnessConfig, state_dir: &Path) -> Estate {
         agents: None,
         api_ip: ip(name),
         remote,
+        enrolled: None,
     };
     let hosts = vec![
         host(

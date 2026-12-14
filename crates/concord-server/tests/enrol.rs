@@ -41,6 +41,18 @@ const SLOW_AGENT_TOKEN: &str = "b9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6
 const HUNG_AGENT_TOKEN: &str = "c9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8";
 // In pieces, so that no scanner takes it for a real estate's token.
 const UPDATE_TOKEN_ID: &str = concat!("concord-update", "@", "pve", "!update");
+const MIGRATE_TOKEN_ID: &str = concat!("concord-migrate", "@", "pve", "!migrate");
+const MIGRATE_SECRET: &str = concat!("5d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+/// Migration tokens the fake PVE reports with a grant too many (`Sys.Audit`
+/// on a node, which is what the grant on `/` gives when it propagates) and
+/// with one too few (no `Sys.Incoming`).
+const MIG_WIDE_SECRET: &str = concat!("6d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+const MIG_SHORT_SECRET: &str = concat!("7d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+/// `GET /access/permissions` as a nested PVE 9.2.28 answered the migration
+/// token of a host `deploy.sh --enroll` had just enrolled, with
+/// `--migrate-storage concord-scratch` (captured 2026-12-14; the node also
+/// had per-guest ACLs of another user, which is why `/vms/N` paths show).
+const MIGRATE_GRANTED: &str = include_str!("fixtures/enrolled-migrate-permissions.json");
 const KEY: &str = "5f4e3d2c1b0a99887766554433221100ffeeddccbbaa00112233445566778899";
 const D1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
@@ -137,6 +149,25 @@ fn pve(head: &str) -> (u16, String) {
     // The scheme is spelled in two parts so no scanner takes it for a credential.
     let auth = |secret: &str| format!("{}={UPDATE_TOKEN_ID}={secret}", concat!("PVEAPI", "Token"));
     let got = header(head, "authorization").unwrap_or("");
+    let mig = |secret: &str| format!("{}={MIGRATE_TOKEN_ID}={secret}", concat!("PVEAPI", "Token"));
+    if head.starts_with("GET /api2/json/access/permissions ") {
+        let root = r#""/": {"#;
+        assert!(MIGRATE_GRANTED.contains(root));
+        if got == mig(MIGRATE_SECRET) {
+            return (200, MIGRATE_GRANTED.into());
+        } else if got == mig(MIG_WIDE_SECRET) {
+            let wide = format!(r#""/nodes/node1": {{"Sys.Audit": 1}}, {root}"#);
+            return (200, MIGRATE_GRANTED.replace(root, &wide));
+        } else if got == mig(MIG_SHORT_SECRET) {
+            let mut v: Value = serde_json::from_str(MIGRATE_GRANTED).expect("fixture");
+            let had = v["data"]["/"]
+                .as_object_mut()
+                .expect("root")
+                .remove("Sys.Incoming");
+            assert!(had.is_some());
+            return (200, v.to_string());
+        }
+    }
     let pool_role = r#"{"Pool.Audit":1,"VM.Allocate":1,"VM.Audit":1,"VM.Backup":1,"VM.Config.Disk":1,
         "VM.Config.Network":1,"VM.Config.Options":1,"VM.PowerMgmt":1}"#;
     let with = |paths: &[&str]| {
@@ -444,6 +475,162 @@ async fn host_view(app: &App, host: &str) -> Value {
         .find(|h| h["host"] == host)
         .cloned()
         .expect("host")
+}
+
+/// A claim as `deploy.sh` sends it since the migration token: with the
+/// token, its secret and the storages it is granted on.
+fn claim_with_migrate(app: &App, code: &str, secret: &str) -> Value {
+    let mut b = claim(app, code);
+    b["migrate_token_id"] = json!(MIGRATE_TOKEN_ID);
+    b["migrate_secret"] = json!(secret);
+    b["migrate_storages"] = json!(["concord-scratch"]);
+    b
+}
+
+#[tokio::test]
+async fn a_claims_migration_token_is_checked_kept_with_the_enrolment_and_removed_with_it() {
+    let env = Env::new().await;
+    let app = env.start().await;
+    let c = code(&app, "h1").await;
+    let kept = |app: &App| app.oci.store().migrate_token("h1").expect("store");
+
+    // Malformed: the three fields go together, and each is checked.
+    for (field, value) in [
+        ("migrate_secret", Value::Null),
+        ("migrate_token_id", Value::Null),
+        ("migrate_storages", Value::Null),
+        ("migrate_secret", json!("not-a-secret")),
+        ("migrate_token_id", json!("no-token-here")),
+        ("migrate_storages", json!([])),
+        ("migrate_storages", json!(["bad/name"])),
+    ] {
+        let mut b = claim_with_migrate(&app, &c, MIGRATE_SECRET);
+        if value.is_null() {
+            b.as_object_mut().expect("object").remove(field);
+        } else {
+            b[field] = value.clone();
+        }
+        let (s, v, text) = send(&app, "/api/v1/enrol/claim", b).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{field} {value}: {v}");
+        assert!(!text.contains(MIGRATE_SECRET), "{text}");
+    }
+
+    // Not the token deploy.sh makes; one PVE does not know; one with a grant
+    // too many; one with a grant too few. Nothing is kept for any of them,
+    // the update token's enrolment included.
+    let other = |id: &str| {
+        let mut b = claim_with_migrate(&app, &c, MIGRATE_SECRET);
+        b["migrate_token_id"] = json!(id);
+        b
+    };
+    let unknown = concat!("8d1e2f30", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5");
+    for (b, code) in [
+        (other(UPDATE_TOKEN_ID), "wrong_token"),
+        (
+            other(&MIGRATE_TOKEN_ID.replace("!migrate", "!other")),
+            "wrong_token",
+        ),
+        (
+            other(&MIGRATE_TOKEN_ID.replace("@pve", "@pam")),
+            "wrong_token",
+        ),
+        (claim_with_migrate(&app, &c, unknown), "token_refused"),
+        (
+            claim_with_migrate(&app, &c, MIG_WIDE_SECRET),
+            "token_too_wide",
+        ),
+        (
+            claim_with_migrate(&app, &c, MIG_SHORT_SECRET),
+            "token_lacks_privileges",
+        ),
+    ] {
+        let (s, v, text) = send(&app, "/api/v1/enrol/claim", b).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{v}"
+        );
+        for secret in [MIGRATE_SECRET, MIG_WIDE_SECRET, MIG_SHORT_SECRET, unknown] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(app.oci.store().enrolments().expect("store").is_empty());
+        assert_eq!(kept(&app), None);
+    }
+    // The storages are part of what is checked: one the token holds nothing
+    // on is a grant missing.
+    let mut b = claim_with_migrate(&app, &c, MIGRATE_SECRET);
+    b["migrate_storages"] = json!(["concord-scratch", "tank"]);
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", b).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("token_lacks_privileges")
+        ),
+        "{v}"
+    );
+    assert!(
+        v["error"]
+            .as_str()
+            .expect("error")
+            .contains("/storage/tank"),
+        "{v}"
+    );
+    assert_eq!(kept(&app), None);
+
+    let (s, v, text) = send(
+        &app,
+        "/api/v1/enrol/claim",
+        claim_with_migrate(&app, &c, MIGRATE_SECRET),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["migration"], true);
+    assert!(!text.contains(MIGRATE_SECRET), "{text}");
+    let t = kept(&app).expect("the migration token");
+    assert_eq!(
+        (
+            t.token_id.as_str(),
+            t.secret.as_str(),
+            t.storages.as_slice()
+        ),
+        (
+            MIGRATE_TOKEN_ID,
+            MIGRATE_SECRET,
+            &["concord-scratch".to_string()][..]
+        )
+    );
+    assert!(!format!("{t:?}").contains(MIGRATE_SECRET));
+
+    // A claim from a deploy.sh that sends none replaces the enrolment, and
+    // the token of the one before does not outlive it.
+    let c = code(&app, "h1").await;
+    let (s, v, _) = send(&app, "/api/v1/enrol/claim", claim(&app, &c)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["replaced"].clone(), v["migration"].clone()),
+        (json!(true), json!(false))
+    );
+    assert_eq!(kept(&app), None);
+
+    // Removing the enrolment removes the token.
+    let c = code(&app, "h1").await;
+    let (s, _, _) = send(
+        &app,
+        "/api/v1/enrol/claim",
+        claim_with_migrate(&app, &c, MIGRATE_SECRET),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(kept(&app).is_some());
+    let (s, v, _) = send(
+        &app,
+        "/api/v1/enrol/release",
+        json!({ "host": "h1", "key": KEY }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(kept(&app), None);
 }
 
 fn no_secret(text: &str) {

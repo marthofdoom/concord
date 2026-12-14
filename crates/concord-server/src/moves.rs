@@ -113,7 +113,7 @@ impl Moves {
             .hosts
             .iter()
             .find(|h| h.name == target)
-            .map(|h| h.remote.clone())
+            .map(|h| h.remote_now())
             .unwrap_or_else(|| Err(format!("no such host: {target}")))
             .map_err(StartError::NoToken)?;
         let id = random::<8>()
@@ -259,7 +259,7 @@ impl Moves {
             .hosts
             .iter()
             .find(|h| h.name == m.dst)
-            .map(|h| h.remote.clone())
+            .map(|h| h.remote_now())
             .unwrap_or_else(|| Err(format!("no such host: {}", m.dst)))
             .map_err(|e| (false, e))?;
         Ok((source, target, remote))

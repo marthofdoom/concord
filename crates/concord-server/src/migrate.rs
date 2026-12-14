@@ -6,7 +6,7 @@
 //! be stale by the time anyone acted on it.
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,9 +22,10 @@ use concord_inventory::{EstateSnapshot, Guest, InventoryHandle};
 use concord_migrate::{AgentFault, Endpoint, HostAgent, Remote, Request};
 use concord_oci::update::HttpAgent;
 use concord_placement::{ArchFit, Occupancy, Rule, Source};
-use concord_pve::{ApiToken, HttpPveClient, PveApi};
+use concord_pve::{ApiToken, Fingerprint, HttpPveClient, PveApi, Secret};
 use concord_store::Store;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::agents::AgentDirectory;
 use crate::{error, not_supported, placement};
@@ -51,6 +52,98 @@ pub struct MigHost {
     /// The host as the target of a move: its migration token, API port and
     /// certificate, which the source's PVE is given; or why there is none.
     pub remote: Result<Arc<Remote>, String>,
+    /// For a host whose file entry has no `[hosts.migrate]`: where the
+    /// migration token it enrolled with (`deploy.sh --enroll --server`) is
+    /// looked up, at each request, so an enrolment made or removed while the
+    /// server runs is seen. `None` when the file names a token (the file
+    /// wins) and in tests.
+    pub enrolled: Option<Arc<EnrolledMigrate>>,
+}
+
+impl MigHost {
+    /// The migration token's client now: the file's, or else the one the
+    /// host enrolled with; or why there is none.
+    pub fn migrate_now(&self) -> Result<Arc<dyn PveApi>, String> {
+        match (&self.migrate, &self.enrolled) {
+            (Err(_), Some(e)) => e.now().map(|(api, _)| api),
+            (m, _) => m.clone(),
+        }
+    }
+
+    /// The host as the target of a move now, by the same rule.
+    pub fn remote_now(&self) -> Result<Arc<Remote>, String> {
+        match (&self.remote, &self.enrolled) {
+            (Err(_), Some(e)) => e.now().map(|(_, remote)| remote),
+            (r, _) => r.clone(),
+        }
+    }
+}
+
+type MigrateClients = (Arc<dyn PveApi>, Arc<Remote>);
+
+/// The migration token of an enrolled host, read from the store when asked.
+pub struct EnrolledMigrate {
+    host: String,
+    store: Arc<Store>,
+    api_url: url::Url,
+    fingerprint: Fingerprint,
+    /// The clients built for the token in force, kept while the store holds
+    /// that token id with that secret.
+    built: Mutex<Option<(String, Zeroizing<String>, MigrateClients)>>,
+}
+
+impl EnrolledMigrate {
+    pub fn new(host: &str, store: Arc<Store>, api_url: url::Url, fingerprint: Fingerprint) -> Self {
+        Self {
+            host: host.to_string(),
+            store,
+            api_url,
+            fingerprint,
+            built: Mutex::new(None),
+        }
+    }
+
+    fn now(&self) -> Result<MigrateClients, String> {
+        let none = || {
+            format!(
+                "no migration token for host {0}: rerun deploy.sh --enroll --server on it, or add a [hosts.migrate] section (docs/DEPLOY.md)",
+                self.host
+            )
+        };
+        let t = self
+            .store
+            .migrate_token(&self.host)
+            .map_err(|e| format!("cannot read host {}'s migration token: {e}", self.host))?
+            .ok_or_else(none)?;
+        let mut built = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((id, secret, clients)) = built.as_ref() {
+            if *id == t.token_id && *secret == t.secret {
+                return Ok(clients.clone());
+            }
+        }
+        let bad = |e: concord_pve::PveError| {
+            format!("host {}'s enrolled migration token: {e}", self.host)
+        };
+        let token = || -> Result<ApiToken, String> {
+            let (user, id) = ApiToken::parse_full_id(&t.token_id).map_err(bad)?;
+            Ok(ApiToken::new(user, id, Secret::new(t.secret.to_string())))
+        };
+        let api = HttpPveClient::new(
+            self.api_url.clone(),
+            token()?,
+            self.fingerprint,
+            PVE_TIMEOUT,
+        )
+        .map_err(bad)?;
+        let remote = Remote {
+            token: token()?,
+            fingerprint: self.fingerprint,
+            port: self.api_url.port_or_known_default().unwrap_or(8006),
+        };
+        let clients: MigrateClients = (Arc::new(api), Arc::new(remote));
+        *built = Some((t.token_id.clone(), t.secret.clone(), clients.clone()));
+        Ok(clients)
+    }
 }
 
 /// The agent as a preflight asks it: only the two read-only routes.
@@ -135,6 +228,16 @@ pub fn hosts(
                 (Err(why.clone()), Err(why))
             }
         };
+        // Only without `[hosts.migrate]`: a file that names a token and lacks
+        // its secret is a mistake to report, not one to paper over.
+        let enrolled = h.migrate.is_none().then(|| {
+            Arc::new(EnrolledMigrate::new(
+                &h.name,
+                agents.store().clone(),
+                h.api_url.clone(),
+                h.fingerprint,
+            ))
+        });
         let api_ip = match h.api_url.host() {
             Some(url::Host::Ipv4(a)) => Some(IpAddr::V4(a)),
             Some(url::Host::Ipv6(a)) => Some(IpAddr::V6(a)),
@@ -148,6 +251,7 @@ pub fn hosts(
             agents: Some(agents.clone()),
             api_ip,
             remote,
+            enrolled,
         });
     }
     Ok(out)
@@ -214,7 +318,7 @@ pub(crate) fn endpoint(
         host: name.to_string(),
         node,
         api: m.api.clone(),
-        migrate: m.migrate.clone(),
+        migrate: m.migrate_now(),
         agent,
         api_ip: m.api_ip,
     })
@@ -340,4 +444,212 @@ async fn preflight(
     };
     let report = concord_migrate::preflight(&p.request()).await;
     Json(report).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concord_pve::MockPve;
+    use concord_store::{Enrolment, MigrateToken};
+
+    const FP: &str = "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F";
+
+    fn enrolment(host: &str) -> Enrolment {
+        Enrolment {
+            host: host.into(),
+            node: "node1".into(),
+            token_id: "user2@pve!token-2".into(),
+            update_secret: "u".to_string().into(),
+            pool: "pool1".into(),
+            scratch_vmid_first: 9180,
+            scratch_vmid_last: 9183,
+            template_storage: "local".into(),
+            backup_storage: "local".into(),
+            platform: "linux/amd64".into(),
+            agent_url: "https://192.0.2.11:8017".into(),
+            agent_fingerprint: FP.into(),
+            agent_token: "t".to_string().into(),
+            key_sha256: "00".repeat(32),
+            enrolled_at: 1,
+            enrolled_by: "admin".into(),
+        }
+    }
+
+    /// Shaped as PVE makes them; in pieces, so no scanner takes it for a real one.
+    fn secret(n: u8) -> String {
+        format!("{n}d1e2f30{}{}", "-4a5b-6c7d-8e9f-", "a0b1c2d3e4f5")
+    }
+
+    fn token(n: u8, at: u64) -> MigrateToken {
+        MigrateToken {
+            host: "h1".into(),
+            token_id: format!("user3{}pve!token-{n}", '@'),
+            secret: secret(n).into(),
+            storages: vec!["local".into()],
+            enrolled_at: at,
+        }
+    }
+
+    fn host(store: &Arc<Store>, file: bool) -> MigHost {
+        let api: Arc<dyn PveApi> = Arc::new(MockPve::new());
+        let fingerprint: Fingerprint = FP.parse().expect("fingerprint");
+        let none = || Err::<Arc<Remote>, String>("no migration token is configured".into());
+        let filed = Arc::new(Remote {
+            token: ApiToken::new("user1@pve", "token-0", Secret::new(secret(0))),
+            fingerprint,
+            port: 8006,
+        });
+        MigHost {
+            name: "h1".into(),
+            api: api.clone(),
+            migrate: if file {
+                Ok(api.clone())
+            } else {
+                Err("no migration token is configured".into())
+            },
+            agent: None,
+            agents: None,
+            api_ip: None,
+            remote: if file { Ok(filed) } else { none() },
+            enrolled: Some(Arc::new(EnrolledMigrate::new(
+                "h1",
+                store.clone(),
+                "https://192.0.2.11:8443".parse().expect("url"),
+                fingerprint,
+            ))),
+        }
+    }
+
+    /// The token a `Remote` would hand the source's PVE, as `ID=SECRET`.
+    fn sent(r: &Remote) -> String {
+        let p = r
+            .token
+            .target_endpoint("192.0.2.11", r.port, &r.fingerprint)
+            .expect("endpoint")
+            .param();
+        let (_, t) = p.split_once("apitoken=").expect("apitoken");
+        let (_, t) = t.split_once('=').expect("scheme");
+        format!("{t} port {}", r.port)
+    }
+
+    #[test]
+    fn a_host_without_a_token_in_the_file_uses_the_one_it_enrolled_with_as_the_store_holds_it_now()
+    {
+        let store = Arc::new(Store::in_memory().expect("store"));
+        let h = host(&store, false);
+        // Not enrolled: the reason says how to get one.
+        let why = h.remote_now().err().expect("no token");
+        assert!(why.contains("deploy.sh --enroll --server"), "{why}");
+        assert!(h.migrate_now().is_err());
+
+        // Enrolled while the server runs: used at the next request, with the
+        // port the server reaches the host's API on.
+        store
+            .put_enrolment_with_migrate(&enrolment("h1"), Some(&token(1, 10)))
+            .expect("put");
+        assert_eq!(
+            sent(&h.remote_now().expect("remote")),
+            format!("user3@pve!token-1={} port 8443", secret(1))
+        );
+        let first = h.migrate_now().expect("client");
+        // The same enrolment again: the client built for it is kept.
+        assert!(Arc::ptr_eq(&first, &h.migrate_now().expect("client")));
+
+        // Another host's token is not this one's.
+        let other = host(&store, false);
+        let other = MigHost {
+            enrolled: Some(Arc::new(EnrolledMigrate::new(
+                "h2",
+                store.clone(),
+                "https://192.0.2.12:8006".parse().expect("url"),
+                FP.parse().expect("fingerprint"),
+            ))),
+            ..other
+        };
+        assert!(other.remote_now().is_err());
+
+        // Rotated on the host and enrolled again: the new token, at once.
+        let mut same_name = token(1, 10);
+        same_name.secret = secret(3).into();
+        store
+            .put_enrolment_with_migrate(&enrolment("h1"), Some(&same_name))
+            .expect("put");
+        assert_eq!(
+            sent(&h.remote_now().expect("remote")),
+            format!("user3@pve!token-1={} port 8443", secret(3)),
+            "a token of the same name with another secret is another token"
+        );
+        store
+            .put_enrolment_with_migrate(&enrolment("h1"), Some(&token(2, 20)))
+            .expect("put");
+        assert_eq!(
+            sent(&h.remote_now().expect("remote")),
+            format!("user3@pve!token-2={} port 8443", secret(2))
+        );
+        assert!(!Arc::ptr_eq(&first, &h.migrate_now().expect("client")));
+
+        // Unenrolled: gone at once, and no client built earlier is handed out.
+        assert!(store.remove_enrolment("h1").expect("remove"));
+        assert!(h.remote_now().is_err());
+        assert!(h.migrate_now().is_err());
+    }
+
+    /// `hosts()` over the example configuration: pve1 as the file has it,
+    /// pve2 with a `[hosts.migrate]` section whose secret is missing.
+    #[test]
+    fn only_a_host_whose_file_entry_names_no_migration_token_falls_back_to_its_enrolment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmp");
+        let secrets = dir.path().join("secrets.toml");
+        let text = format!("pve1 = {:?}\npve2 = {:?}\n", secret(8), secret(9));
+        std::fs::write(&secrets, text).expect("write");
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        let example = include_str!("../../../concord.example.toml").replace(
+            "secrets_file = \"concord-secrets.toml\"",
+            &format!("secrets_file = {:?}", secrets.display().to_string()),
+        );
+        let config = Config::parse(&format!(
+            "{example}\n[hosts.migrate]\ntoken_id = \"user3@pve!token-3\"\n"
+        ))
+        .expect("config");
+        let secrets = Secrets::load(&config).expect("secrets");
+        let store = Arc::new(Store::in_memory().expect("store"));
+        let agents = Arc::new(AgentDirectory::new(&config, &secrets, store.clone()));
+        for name in ["pve1", "pve2"] {
+            let mut t = token(1, 10);
+            t.host = name.into();
+            store
+                .put_enrolment_with_migrate(&enrolment(name), Some(&t))
+                .expect("put");
+        }
+        let hosts = hosts(&config, &secrets, &agents).expect("hosts");
+        let by = |n: &str| hosts.iter().find(|h| h.name == n).expect("host");
+        assert_eq!(
+            sent(&by("pve1").remote_now().expect("the enrolled token")),
+            format!("user3@pve!token-1={} port 8006", secret(1))
+        );
+        assert!(by("pve1").migrate_now().is_ok());
+        // The file names a token and has no secret for it: that is reported,
+        // not papered over with the enrolled one.
+        let why = by("pve2").remote_now().err().expect("no secret");
+        assert!(why.contains("pve2/migrate"), "{why}");
+        assert!(by("pve2").migrate_now().is_err());
+    }
+
+    #[test]
+    fn the_files_migration_token_wins_over_an_enrolled_one() {
+        let store = Arc::new(Store::in_memory().expect("store"));
+        store
+            .put_enrolment_with_migrate(&enrolment("h1"), Some(&token(1, 10)))
+            .expect("put");
+        let h = host(&store, true);
+        assert_eq!(
+            sent(&h.remote_now().expect("remote")),
+            format!("user1@pve!token-0={} port 8006", secret(0))
+        );
+        assert!(Arc::ptr_eq(
+            &h.migrate_now().expect("client"),
+            h.migrate.as_ref().expect("file")
+        ));
+    }
 }

@@ -775,6 +775,53 @@ fn rules_and_version_are_read_together() {
     writer.join().unwrap();
 }
 
+fn migrate_token(host: &str, n: u8) -> MigrateToken {
+    MigrateToken {
+        host: host.into(),
+        token_id: format!("user9{}pve!token-{n}", '@'),
+        secret: format!("secret-migrate-{n}").into(),
+        storages: vec!["local-lvm".into(), "tank".into()],
+        enrolled_at: 7,
+    }
+}
+
+#[test]
+fn a_migration_token_lives_and_dies_with_its_hosts_enrolment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("concord.db");
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.migrate_token("h1").unwrap(), None);
+    s.put_enrolment_with_migrate(&enrolment("h1"), Some(&migrate_token("h1", 1)))
+        .unwrap();
+    s.put_enrolment_with_migrate(&enrolment("h2"), Some(&migrate_token("h2", 2)))
+        .unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.migrate_token("h1").unwrap(), Some(migrate_token("h1", 1)));
+    let shown = format!("{:?}", s.migrate_token("h1").unwrap());
+    assert!(!shown.contains("secret-"), "{shown}");
+    // The plain write, as tests and older callers use it, leaves the token.
+    s.put_enrolment(&enrolment("h1")).unwrap();
+    assert_eq!(s.migrate_token("h1").unwrap(), Some(migrate_token("h1", 1)));
+    // A later enrolment replaces it, and one that brings none removes it:
+    // the token kept is never of an earlier enrolment.
+    s.put_enrolment_with_migrate(&enrolment("h1"), Some(&migrate_token("h1", 3)))
+        .unwrap();
+    assert_eq!(s.migrate_token("h1").unwrap(), Some(migrate_token("h1", 3)));
+    s.put_enrolment_with_migrate(&enrolment("h1"), None)
+        .unwrap();
+    assert_eq!(s.migrate_token("h1").unwrap(), None);
+    assert_eq!(s.enrolment("h1").unwrap(), Some(enrolment("h1")));
+    // Removing the enrolment removes the token, and its secret from the file.
+    assert_eq!(s.migrate_token("h2").unwrap(), Some(migrate_token("h2", 2)));
+    assert!(s.remove_enrolment("h2").unwrap());
+    assert_eq!(s.migrate_token("h2").unwrap(), None);
+    assert!(s.remove_enrolment("h1").unwrap());
+    drop(s);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("secret-"));
+}
+
 #[test]
 fn enrolments_survive_a_reopen_are_replaced_and_removed_and_never_print_a_secret() {
     let dir = tempfile::tempdir().unwrap();

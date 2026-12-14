@@ -59,6 +59,11 @@ pub struct AgentDirectory {
 }
 
 impl AgentDirectory {
+    /// The state store the enrolments are read from.
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
     pub fn new(config: &Config, secrets: &Secrets, store: Arc<Store>) -> Self {
         let configured = config
             .hosts
