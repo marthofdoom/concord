@@ -937,6 +937,86 @@ Two things PVE does make step 4 necessary:
 
 The `--migrate-target` grants stay on a node until `scratch-acl.sh --remove`.
 
+### The migration engine
+
+`crates/concord-server/tests/migrate_live.rs` runs Concord's own migration
+engine (CON-12) over the same two nodes: the server's `Moves`, leases, store
+and inventory poller, with the guarded clients as each host's API, so every
+call the engine makes passes the guard above. It needs two grants more than
+the suite above, both made by `scratch-acl.sh`:
+
+- on the source, `--migrate-source`: `Sys.Audit` on `/` without propagation,
+  for the preflight's read of the HA resource list (a real Concord reads it
+  with its inventory token; the harness has one token per node);
+- on the target, `--bridge-acl` with `--migrate-target`: `SDN.Audit` on the
+  ACL path of the node's bridge (for a plain bridge that is
+  `/sdn/zones/localnetwork/<bridge>`), so the engine can name a bridge for a
+  guest with no NIC. Not `SDN.Use`: a guest with a NIC still cannot arrive.
+
+```sh
+# Once (both keep the existing token; name a TOKEN_OUT that does not exist):
+testbed/nested/scratch-acl.sh --execute --migrate-source 9001 /path/that/does/not/exist
+testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 \
+    --bridge-acl /sdn/zones/localnetwork/vmbr0 9002 /path/that/does/not/exist
+
+# The suite. Without the two fill commands the full-target case is skipped.
+CONCORD_IT=1 CONCORD_IT_CONFIG=/path/to/private/it-nest1.toml \
+CONCORD_IT_FILL="$PWD/testbed/nested/scratch-fill.sh --execute 9002" \
+CONCORD_IT_UNFILL="$PWD/testbed/nested/scratch-fill.sh --execute --remove 9002" \
+    cargo test -p concord-server --locked --test migrate_live -- --test-threads=1 --nocapture
+
+# Afterwards (dry run first): the source copies, as for the suite above; what
+# the cancelled moves left on the target; and the target's grants again.
+testbed/nested/scratch-retire.sh [--execute] 9001
+testbed/nested/scratch-retire.sh [--execute] --arrivals 9180-9189 9002
+testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 9002 /path/that/does/not/exist
+```
+
+What it proves, each on a fresh scratch guest with a 1 GB disk and no NIC, and
+each checked on both nodes afterwards as well as in the journal:
+
+| Case | Expected |
+|---|---|
+| a running VM, live | `completed`; running on the target; source copy stopped, locked `migrate` |
+| a stopped VM, offline | `completed`; stopped on the target; source copy as above |
+| a running container, restart mode | `completed`; running on the target; source copy as above |
+| the target's storage fills mid-transfer | `failed`; the container is running on the source again, unlocked; nothing on the target |
+| cancel, VM (as soon as the task exists) | the task is stopped; the VM never stopped running on the source and is unlocked; `needs_attention` naming the copy Proxmox left on the target (running, locked `migrate`) and the root command that removes it |
+| cancel, container (15 s into a rate-limited transfer) | the task is stopped; Proxmox restarted it on the source, unlocked; `needs_attention` naming the copy left on the target (stopped, locked `create`) and the command |
+| Concord killed (SIGKILL) mid-transfer, then a new one started on the same state directory | the new one adopts the journaled task and ends `completed`; the source lists **one** migration task for the guest; the dead run's lease is taken over and released |
+
+`scratch-fill.sh [--execute] [--remove] NODE_VMID` is what fills the target:
+the harness token cannot (PVE allocates a raw image on a directory storage
+sparse, so a volume made through the API takes no room). As root over SSH it
+writes one file, `concord-fill.bin`, the size of all free space into the
+scratch storage's mount, and refuses unless that mount is a filesystem of its
+own (it is a fixed-size image file), so it cannot fill the node's disk. Dry
+run by default. If a run dies between the two commands, `--remove` it by hand:
+until then nothing can be written to the scratch storage on that node.
+
+**What a cancel leaves on the target** is Proxmox's doing and was first seen
+here (PVE 9.2.28): stopping a migration task kills its tunnel with it, so the
+cleanup the task then runs cannot reach the target (`writing to tunnel failed:
+broken pipe` in the source's log, `mtunnel exited unexpectedly` as the
+target's task). The source is restored properly. The target keeps a locked
+copy that no token can remove: for a container a config holding only `lock:
+create` and the part of the volume that had arrived; for a VM moved live the
+whole config locked `migrate`, its disk and the QEMU process waiting for the
+guest. `scratch-retire.sh --arrivals FIRST-LAST NODE_VMID` removes these as
+root: a VMID in the range that is not in the scratch pool, is locked `create`
+or `migrate`, has no task running and no volume outside the scratch storage.
+A move that *fails* with its tunnel up (the full-target case) is cleaned by
+Proxmox itself.
+
+The kill case re-executes the test binary as a child that starts a
+rate-limited move and is killed once the journal says `transferring`. The
+guard lets a client stop only tasks it started itself, so a cancel *after* a
+restart cannot be shown through the harness; the engine's unit tests cover it
+against the mock.
+
+`CONCORD_IT_SWEEP=1 ... --test migrate_live sweep` removes every scratch
+guest the token may remove on both nodes (an interrupted run's leftovers).
+
 **The server's updates under the harness.** `concord --update-harness
 it-nest1.toml` (or `CONCORD_UPDATE_HARNESS`; hidden from `--help`) runs the
 real server with updates on the harness's node going through `Confined`

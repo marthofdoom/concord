@@ -531,8 +531,8 @@ case that matters): the arrival is stopped and removed. The engine never
 destroys the copy that arrived while the source's is still locked.
 
 **Restart.** A Concord that dies mid-move takes nothing with it: the PVE task
-runs on. `Engine::resume` settles a move from the journal state it was left
-in:
+runs on. At start, before any new move is accepted, every move still in flight
+is resumed from its journal state:
 
 - `created`, `preflight`: nothing was sent; the move ends `failed`
   ("interrupted before it started").
@@ -548,6 +548,11 @@ in:
 - `transferring`, `cancelling`: the journaled UPID is followed again (a cancel
   asked before the crash is still honoured: the flag is in the journal).
 - `verifying`, `rolling_back`: that step is run again; both are idempotent.
+
+The previous run's `migration` lease is taken over by the resumed move, and a
+`migration` lease with no move in flight is released. Recovery waits for the
+inventory to name both hosts (retrying every 10 s for a day) before it gives a
+move up as `needs_attention`.
 
 #### Guest leases (CON-16)
 
