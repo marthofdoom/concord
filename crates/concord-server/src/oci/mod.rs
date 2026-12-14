@@ -327,7 +327,14 @@ impl Oci {
         // Not released here: a guest with a journal must stay held across the
         // restart, and only the inventory says which host a journal's node is.
         let stale = Mutex::new(Some(Stale {
-            rows: leases.previous_run()?,
+            // Only its own: a migration's lease is settled with its journal
+            // (`moves`), and releasing it here would unprotect a move that
+            // is still under way on the hosts.
+            rows: leases
+                .previous_run()?
+                .into_iter()
+                .filter(|l| l.purpose == Purpose::OciUpdate.as_str())
+                .collect(),
             bridge: HashMap::new(),
         }));
         for (node, vmid, step) in journals(&settings.journal_dir) {

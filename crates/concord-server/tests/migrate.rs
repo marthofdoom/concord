@@ -183,6 +183,7 @@ async fn app(token_on_target: bool) -> App {
             agent: None,
             agents: None,
             api_ip: None,
+            remote: Err("no migration token in this test".into()),
         },
         MigHost {
             name: "h2".into(),
@@ -195,6 +196,7 @@ async fn app(token_on_target: bool) -> App {
             agent: None,
             agents: None,
             api_ip: None,
+            remote: Err("no migration token in this test".into()),
         },
     ];
     let state = MigrateState {

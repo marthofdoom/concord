@@ -14,6 +14,7 @@ pub mod cli;
 mod host_guard;
 pub mod leases;
 pub mod migrate;
+pub mod moves;
 pub mod oci;
 pub mod placement;
 pub mod pressure;

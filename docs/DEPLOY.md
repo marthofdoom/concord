@@ -1028,9 +1028,13 @@ host that may be a source or a target, with a role holding the privileges
 below. Proxmox applies the incoming config on the target as the token, so the
 set is the one that *setting each of the guest's config keys by hand* needs;
 the preflight derives it from the guest's own keys and names what is missing
-and where. (The set below is read from the PVE source and the live checks
-only prove it fails as described; it has not yet been exercised by an actual
-move, which belongs to CON-12 on the nest.)
+and where. (The set below is read from the PVE source. The migration engine's
+moves on the nested estate exercise the rows a guest with one disk needs:
+`VM.Migrate`, `Sys.Audit`, `Sys.Incoming`, `VM.Allocate`,
+`Datastore.AllocateSpace` and the `VM.Config.*` set, and, for a VM with one
+untagged NIC on a plain bridge, `SDN.Use` on `/sdn/zones/localnetwork/{bridge}`
+of the target. A tagged NIC, a trunk and an SDN vnet have not been exercised
+by a move.)
 
 | Privilege | ACL path | Used for (Proxmox's own code, pve-manager 9.2.21, qemu-server 9.2.11, pve-container 6.1.14) |
 |---|---|---|
@@ -1051,6 +1055,25 @@ move, which belongs to CON-12 on the nest.)
 | `VM.PowerMgmt` | `/vms/{vmid}` | `freeze` |
 | `Sys.Modify` | `/` | a **privileged** container (`API2/LXC.pm` 3275), or a VM with `startup` (`API2/Qemu.pm` 1033); also lets a tag through whatever the target's tag rules say |
 | `Mapping.Use` | `/mapping/{pci,usb,dir,cpu}/{name}`, `/mapping/hwrng` | a mapped PCI/USB device, a virtiofs directory, a `custom-` CPU model, an RNG fed from `/dev/hwrng` (`rng0: /dev/hwrng` or `source=/dev/hwrng`) |
+
+The migration engine (CON-12) uses the same token for three more things:
+
+| Privilege | ACL path | Used for |
+|---|---|---|
+| `VM.Audit` | `/vms/{vmid}` | both sides: reading the guest's status and config before, during and after a move |
+| `VM.PowerMgmt` | `/vms/{vmid}` | the target: stopping the copy that arrived when its verification fails (`API2/Qemu.pm` 3736-3743, `API2/LXC/Status.pm` 221-228). Without it a failed verification is reported and the copy is left running |
+| `SDN.Audit` or `SDN.Use` | `/sdn/zones/{zone}/{bridge}` | the target, **only for a guest with no NIC**: Proxmox requires `target-bridge` even then, so the engine names a bridge the token can see there (`GET /nodes/{node}/network` lists a bridge only to a caller with one of the two on it, `PVE/Network/SDN.pm` `get_local_vnets`) |
+
+Stopping a migration needs no privilege of its own: Proxmox lets the token
+that started a task stop it (`API2/Tasks.pm` 292-331).
+
+**Where to grant the `/vms/{vmid}` rows on a target.** Grant them on `/vms`
+(propagating), or on a pool the guests arrive into, not per VMID: the guest
+does not exist on the target before the move, and Proxmox deletes a guest's
+own `/vms/{vmid}` ACL when the guest is destroyed, so a per-VMID grant is used
+up by the first rollback. `Sys.Audit` and `Sys.Incoming` go on `/` with
+propagation off, so they reach nothing below it. The nested test estate does
+use per-VMID grants (ten scratch VMIDs), and re-grants them after each run.
 
 `VM.Config.*` are in the `PVEVMAdmin` role. The preflight asks only for what
 the guest's keys need, so a plain VM or container needs a subset (most need

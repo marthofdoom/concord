@@ -18,10 +18,10 @@ use axum::{Json, Router};
 use concord_config::{migrate_env_var, Config, ConfigError, Secrets};
 use concord_core::agent::{HostFacts, PathCheck};
 use concord_core::HostKind;
-use concord_inventory::{EstateSnapshot, InventoryHandle};
-use concord_migrate::{AgentFault, Endpoint, HostAgent, Request};
+use concord_inventory::{EstateSnapshot, Guest, InventoryHandle};
+use concord_migrate::{AgentFault, Endpoint, HostAgent, Remote, Request};
 use concord_oci::update::HttpAgent;
-use concord_placement::{ArchFit, Rule, Source};
+use concord_placement::{ArchFit, Occupancy, Rule, Source};
 use concord_pve::{ApiToken, HttpPveClient, PveApi};
 use concord_store::Store;
 use serde::Deserialize;
@@ -48,6 +48,9 @@ pub struct MigHost {
     /// an enrolment made while the server runs is used.
     pub agents: Option<Arc<AgentDirectory>>,
     pub api_ip: Option<IpAddr>,
+    /// The host as the target of a move: its migration token, API port and
+    /// certificate, which the source's PVE is given; or why there is none.
+    pub remote: Result<Arc<Remote>, String>,
 }
 
 /// The agent as a preflight asks it: only the two read-only routes.
@@ -105,17 +108,32 @@ pub fn hosts(
             client_err(concord_pve::PveError::InvalidRequest("no token_id".into()))
         })?;
         let api = client(token_id, read)?;
-        let migrate = match (&h.migrate, secrets.migrate(&h.name)) {
-            (Some(m), Some(s)) => Ok(client(&m.token_id, s)?),
-            (Some(_), None) => Err(format!(
-                "no migration token secret for host {0}: add \"{0}/migrate\" to the secrets file or set {1}",
-                h.name,
-                migrate_env_var(&h.name)
-            )),
-            (None, _) => Err(format!(
-                "no migration token is configured for host {}: add a [hosts.migrate] section (docs/DEPLOY.md)",
-                h.name
-            )),
+        let (migrate, remote) = match (&h.migrate, secrets.migrate(&h.name)) {
+            (Some(m), Some(s)) => {
+                let (user, id) = ApiToken::parse_full_id(&m.token_id).map_err(client_err)?;
+                let remote = Remote {
+                    token: ApiToken::new(user, id, s.clone()),
+                    fingerprint: h.fingerprint,
+                    // The port the server itself reaches the host's API on.
+                    port: h.api_url.port_or_known_default().unwrap_or(8006),
+                };
+                (Ok(client(&m.token_id, s)?), Ok(Arc::new(remote)))
+            }
+            (Some(_), None) => {
+                let why = format!(
+                    "no migration token secret for host {0}: add \"{0}/migrate\" to the secrets file or set {1}",
+                    h.name,
+                    migrate_env_var(&h.name)
+                );
+                (Err(why.clone()), Err(why))
+            }
+            (None, _) => {
+                let why = format!(
+                    "no migration token is configured for host {}: add a [hosts.migrate] section (docs/DEPLOY.md)",
+                    h.name
+                );
+                (Err(why.clone()), Err(why))
+            }
         };
         let api_ip = match h.api_url.host() {
             Some(url::Host::Ipv4(a)) => Some(IpAddr::V4(a)),
@@ -129,6 +147,7 @@ pub fn hosts(
             agent: None,
             agents: Some(agents.clone()),
             api_ip,
+            remote,
         });
     }
     Ok(out)
@@ -155,7 +174,7 @@ struct TargetQuery {
     target: Option<String>,
 }
 
-fn endpoint(
+pub(crate) fn endpoint(
     snap: &EstateSnapshot,
     hosts: &[MigHost],
     name: &str,
@@ -201,6 +220,106 @@ fn endpoint(
     })
 }
 
+/// Everything a preflight, or a move, is asked about, read from the
+/// inventory and the store at one moment and owned, so a move can outlive
+/// the request that started it.
+pub struct Prepared {
+    pub source: Endpoint,
+    pub target: Endpoint,
+    pub guest: Guest,
+    user_rules: Vec<Rule>,
+    occupancy: Occupancy,
+    guest_arch: Option<String>,
+    host_arch: Option<String>,
+    appliance: bool,
+}
+
+impl Prepared {
+    pub fn request(&self) -> Request<'_> {
+        Request {
+            source: &self.source,
+            target: &self.target,
+            guest: &self.guest,
+            user_rules: &self.user_rules,
+            occupancy: &self.occupancy,
+            // The unreliable-host flag does not exist yet (design section 3);
+            // this is where its reason for the target goes.
+            target_flag: None,
+            arch: ArchFit {
+                guest: self.guest_arch.as_deref(),
+                host: self.host_arch.as_deref(),
+                appliance: self.appliance,
+            },
+        }
+    }
+}
+
+/// Finds the guest and both hosts, with the guest's own placement rules.
+pub fn prepare(
+    s: &MigrateState,
+    host: &str,
+    vmid: u32,
+    target: &str,
+) -> Result<Prepared, Box<Response>> {
+    let fail = |r: Response| Box::new(r);
+    let Some(snap) = s.inventory.current() else {
+        return Err(fail(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inventory has not completed its first cycle",
+        )));
+    };
+    let Some(guest) = snap
+        .hosts
+        .iter()
+        .find(|h| h.name == host)
+        .and_then(|h| h.guests.iter().find(|g| g.vmid == vmid))
+    else {
+        return Err(fail(error(StatusCode::NOT_FOUND, "no such guest")));
+    };
+    let (source, target) = match (
+        endpoint(&snap, &s.hosts, host),
+        endpoint(&snap, &s.hosts, target),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(r), _) | (_, Err(r)) => return Err(r),
+    };
+    let unreadable = |e: &dyn std::fmt::Display, what: &str| {
+        tracing::error!(error = %e, "migrate preflight: {what} unreadable");
+        fail(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the placement rules could not be read",
+        ))
+    };
+    let rules = match s.store.placement_rules_versioned(host, vmid) {
+        Ok((r, _)) => r,
+        Err(e) => return Err(unreadable(&e, "placement rules")),
+    };
+    let user_rules: Vec<Rule> = rules
+        .into_iter()
+        .filter(|r| r.source == Source::User)
+        .collect();
+    let groups: Vec<String> = user_rules.iter().filter_map(|r| r.group.clone()).collect();
+    let occupancy = match placement::occupancy(&s.store, (host, vmid), &groups) {
+        Ok(o) => o,
+        Err(e) => return Err(unreadable(&e, "anti-affinity members")),
+    };
+    // Both hosts are in the snapshot: `endpoint` found them there.
+    let (from, to) = (
+        snap.hosts.iter().find(|h| h.name == host),
+        snap.hosts.iter().find(|h| h.name == target.host),
+    );
+    Ok(Prepared {
+        guest_arch: from.and_then(|h| h.guest_arch(guest)).map(str::to_string),
+        host_arch: to.and_then(|h| h.arch.clone()),
+        appliance: to.is_some_and(|h| h.kind == HostKind::Appliance),
+        guest: guest.clone(),
+        source,
+        target,
+        user_rules,
+        occupancy,
+    })
+}
+
 async fn preflight(
     State(s): State<MigrateState>,
     Path((host, vmid)): Path<(String, String)>,
@@ -215,73 +334,10 @@ async fn preflight(
             "name the target host: ?target=HOST",
         );
     };
-    let Some(snap) = s.inventory.current() else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "inventory has not completed its first cycle",
-        );
+    let p = match prepare(&s, &host, vmid, &target) {
+        Ok(p) => p,
+        Err(r) => return *r,
     };
-    let Some(guest) = snap
-        .hosts
-        .iter()
-        .find(|h| h.name == host)
-        .and_then(|h| h.guests.iter().find(|g| g.vmid == vmid))
-    else {
-        return error(StatusCode::NOT_FOUND, "no such guest");
-    };
-    let (source, target) = match (
-        endpoint(&snap, &s.hosts, &host),
-        endpoint(&snap, &s.hosts, &target),
-    ) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(r), _) | (_, Err(r)) => return *r,
-    };
-    let rules = match s.store.placement_rules_versioned(&host, vmid) {
-        Ok((r, _)) => r,
-        Err(e) => {
-            tracing::error!(error = %e, "migrate preflight: placement rules unreadable");
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the placement rules could not be read",
-            );
-        }
-    };
-    let user_rules: Vec<Rule> = rules
-        .into_iter()
-        .filter(|r| r.source == Source::User)
-        .collect();
-    let groups: Vec<String> = user_rules.iter().filter_map(|r| r.group.clone()).collect();
-    let occupancy = match placement::occupancy(&s.store, (&host, vmid), &groups) {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::error!(error = %e, "migrate preflight: anti-affinity members unreadable");
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the placement rules could not be read",
-            );
-        }
-    };
-    // Both hosts are in the snapshot: `endpoint` found them there.
-    let (from, to) = (
-        snap.hosts.iter().find(|h| h.name == host),
-        snap.hosts.iter().find(|h| h.name == target.host),
-    );
-    let arch = ArchFit {
-        guest: from.and_then(|h| h.guest_arch(guest)),
-        host: to.and_then(|h| h.arch.as_deref()),
-        appliance: to.is_some_and(|h| h.kind == HostKind::Appliance),
-    };
-    let report = concord_migrate::preflight(&Request {
-        source: &source,
-        target: &target,
-        guest,
-        user_rules: &user_rules,
-        occupancy: &occupancy,
-        // The unreliable-host flag does not exist yet (design section 3);
-        // this is where its reason for the target goes.
-        target_flag: None,
-        arch,
-    })
-    .await;
+    let report = concord_migrate::preflight(&p.request()).await;
     Json(report).into_response()
 }

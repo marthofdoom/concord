@@ -5,7 +5,7 @@
 # harness's own guard is the first line; this is the second, so a bug in the guard still cannot reach
 # a guest outside the pool.
 #
-#   scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST] NODE_VMID TOKEN_OUT
+#   scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST [--bridge-acl ACLPATH [--bridge-use]]] [--migrate-source] NODE_VMID TOKEN_OUT
 #   scratch-acl.sh [--execute] --remove NODE_VMID
 #
 #   NODE_VMID  the nested node's VMID on the outer host (VMID_MIN..VMID_MAX in lib.sh)
@@ -26,10 +26,28 @@
 # Qemu.pm; without it the migration aborts with 403 on /vms/{vmid}). remote_migrate first reads the
 # target's /cluster/status (Sys.Audit on /, pve-manager PVE/API2/Cluster.pm). Both / privileges go
 # in their own role, granted on / WITHOUT propagation, so they hold on / itself and nowhere below it.
+# --bridge-acl ACLPATH (with --migrate-target) makes one bridge of the node visible to the token,
+# read-only, in a role of its own (SDN.Audit on ACLPATH, the bridge's own ACL path under /sdn/zones;
+# docs/TESTBED.md gives it for a plain bridge). PVE lists a bridge only to a caller with SDN.Audit or
+# SDN.Use on it (pve-manager PVE/API2/Network.pm), PVE requires `target-bridge` even for a guest with
+# no NIC, and Concord's engine then names a bridge it can see on the target. SDN.Use is not granted,
+# so a guest with a NIC still cannot arrive.
+# --bridge-use (with --bridge-acl) adds SDN.Use to that role, so a scratch guest with a NIC on that
+# bridge can arrive: the target applies the guest's config as the token, and for every netN PVE
+# checks SDN.Use on the bridge's ACL path (qemu-server PVE/API2/Qemu.pm `$update_vm_api` ->
+# PVE/QemuServer.pm check_bridge_access -> PVE/GuestHelpers.pm check_vnet_access). The role holds
+# exactly what the last run asked for: a later run with --bridge-acl and without --bridge-use takes
+# SDN.Use away again.
 # PVE drops a guest's /vms/{vmid} ACL when the guest is destroyed (`remove_vm_access` in the destroy
 # calls of Qemu.pm and LXC.pm), so a VMID's grant lasts for one arrival: run this again to put the
 # grants back. They stay otherwise until --remove; a later run without the option does not take
 # them away.
+#
+# --migrate-source makes the node one Concord's migration engine may move a scratch guest FROM.
+# Concord reads the source with its read-only inventory token, which holds Sys.Audit on / on a real
+# host; the migration preflight uses it for the HA resource list (GET /cluster/ha/resources,
+# pve-manager PVE/API2/HA/Resources.pm, Sys.Audit on /). The harness has one token per node, so that
+# token gets Sys.Audit on / in a role of its own, WITHOUT propagation. It stays until --remove.
 #
 # --remove undoes exactly what this script creates: the ACLs, the token, the user, the
 # roles, the pool, the storage definition, its mount, fstab line, image file and mount directory.
@@ -74,6 +92,10 @@ S_STORAGE=concord-scratch
 S_INCOMING_ROLE=ConcordScratchIncoming
 S_INCOMING_PRIVS=Sys.Incoming,Sys.Audit
 S_TARGET_ROLE=ConcordScratchTarget
+S_SOURCE_ROLE=ConcordScratchSource
+S_BRIDGE_ROLE=ConcordScratchBridge
+S_BRIDGE_PRIVS=SDN.Audit
+S_SOURCE_PRIVS=Sys.Audit
 S_STORE_GB=16
 # VM.Backup: vzdump of a scratch guest, and seeing and deleting its backups (Content.pm
 # check_volume_access wants it on the backup's owner). VM.Migrate: the source side of remote_migrate
@@ -88,26 +110,35 @@ S_TARGET_PRIVS=$S_PRIVS,VM.Config.HWType
 # Sys.AccessNetwork on the node: oci-registry-pull fetches from a registry.
 S_AUDIT_PRIVS=Sys.Audit,Sys.AccessNetwork
 
-usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST] NODE_VMID TOKEN_OUT | [--execute] --remove NODE_VMID" >&2; exit 2; }
-exe=0 rotate=0 remove=0 mfirst=0 mlast=0
+usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST [--bridge-acl ACLPATH [--bridge-use]]] [--migrate-source] NODE_VMID TOKEN_OUT | [--execute] --remove NODE_VMID" >&2; exit 2; }
+exe=0 rotate=0 remove=0 mfirst=0 mlast=0 msource=0 bacl=- buse=0
 while [[ ${1:-} == --* ]]; do
     case $1 in
-        --execute) exe=1 ;; --rotate) rotate=1 ;; --remove) remove=1 ;;
+        --execute) exe=1 ;; --rotate) rotate=1 ;; --remove) remove=1 ;; --migrate-source) msource=1 ;;
+        --bridge-use) buse=1 ;;
         --migrate-target)
             # The same bounds the harness puts on its own range (MAX_RANGE in concord-harness).
             [[ ${2:-} =~ ^([1-9][0-9]{2,8})-([1-9][0-9]{2,8})$ ]] || usage
             mfirst=${BASH_REMATCH[1]} mlast=${BASH_REMATCH[2]}
             ((mfirst <= mlast && mlast - mfirst < 64)) || { echo "ABORT: --migrate-target must span 1 to 64 VMIDs" >&2; exit 1; }
             shift ;;
+        --bridge-acl)
+            # One bridge in one zone, nothing wider: /sdn/zones/ZONE/BRIDGE.
+            [[ ${2:-} =~ ^/sdn/zones/[a-z][a-z0-9]{0,31}/[A-Za-z][A-Za-z0-9_.]{0,14}$ ]] || usage
+            bacl=$2
+            shift ;;
         *) usage ;;
     esac
     shift
 done
 if ((remove)); then
-    [[ $# -eq 1 ]] && ((!rotate && !mfirst)) || usage
+    [[ $# -eq 1 && $bacl == - ]] && ((!rotate && !mfirst && !msource && !buse)) || usage
     set -- "$1" /nonexistent/unused
 fi
 [[ $# -eq 2 ]] || usage
+[[ $bacl == - ]] || ((mfirst)) || usage
+((!buse)) || [[ $bacl != - ]] || usage
+((!buse)) || S_BRIDGE_PRIVS=$S_BRIDGE_PRIVS,SDN.Use
 vmid=$1 out=$2
 in_range "$vmid" || { echo "ABORT: $vmid is not a nested node VMID ($VMID_MIN-$VMID_MAX)" >&2; exit 1; }
 ((remove)) || [[ $out == /* && -d $(dirname "$out") ]] || { echo "ABORT: TOKEN_OUT must be an absolute path in an existing directory" >&2; exit 1; }
@@ -125,7 +156,7 @@ remote() {
 # The remote half: stdout carries the secret line and nothing else; everything human goes to stderr.
 read -r -d '' REMOTE <<'EOS' || true
 set -euo pipefail
-exe=$1 rotate=$2 remove=${14} aprivs=${15} mfirst=${16} mlast=${17} irole=${18} iprivs=${19} trole=${20} tprivs=${21} node=$3 storage=$4 pool=$5 user=$6 tok=$7 role=$8 arole=$9 privs=${10} srole=${11} sprivs=${12} gb=${13}
+exe=$1 rotate=$2 remove=${14} aprivs=${15} mfirst=${16} mlast=${17} irole=${18} iprivs=${19} trole=${20} tprivs=${21} msource=${22} xrole=${23} xprivs=${24} brole=${25} bprivs=${26} bacl=${27} node=$3 storage=$4 pool=$5 user=$6 tok=$7 role=$8 arole=$9 privs=${10} srole=${11} sprivs=${12} gb=${13}
 say() { echo "$*" >&2; }
 act() { if ((exe)); then say "+ $*"; "$@" >&2; else say "would: $*"; fi; }
 [[ $(hostname) == "$node" ]] || { say "ABORT: host is $(hostname), expected $node"; exit 1; }
@@ -156,20 +187,22 @@ if ((remove)); then
         fi
     done
     # The --migrate-target grants: the incoming role on /, the target role on each /vms/{vmid}.
+    # The --migrate-source grant: the source role on /. The --bridge-acl grant: the bridge role,
+    # which nothing else uses, wherever under /sdn/zones it was put.
     pveum acl list --output-format json | perl -MJSON::PP -0777 -ne '
         BEGIN { @x = @ARGV; @ARGV = () }
         $d=decode_json($_);
         for (@$d) {
             next unless $_->{ugid} eq $x[0] || $_->{ugid} eq "$x[0]!$x[1]";
-            next unless ($_->{path} eq "/" && $_->{roleid} eq $x[2]) || ($_->{path} =~ m{^/vms/\d+$} && $_->{roleid} eq $x[3]);
+            next unless ($_->{path} eq "/" && ($_->{roleid} eq $x[2] || $_->{roleid} eq $x[4])) || ($_->{path} =~ m{^/vms/\d+$} && $_->{roleid} eq $x[3]) || ($_->{path} =~ m{^/sdn/zones/} && $_->{roleid} eq $x[5]);
             print "$_->{path} $_->{roleid} $_->{type} $_->{ugid}\n";
-        }' "$user" "$tok" "$irole" "$trole" |
+        }' "$user" "$tok" "$irole" "$trole" "$xrole" "$brole" |
     while read -r path r type ugid; do
         act pveum acl delete "$path" --roles "$r" "--${type}s" "$ugid" </dev/null
     done
     have "/access/users/$user/token/$tok" && act pveum user token remove "$user" "$tok"
     have "/access/users/$user" && act pveum user delete "$user"
-    for r in "$role" "$arole" "$srole" "$irole" "$trole"; do have "/access/roles/$r" && act pveum role delete "$r"; done
+    for r in "$role" "$arole" "$srole" "$irole" "$trole" "$xrole" "$brole"; do have "/access/roles/$r" && act pveum role delete "$r"; done
     have "/pools/$pool" && act pveum pool delete "$pool"
     have "/storage/$storage" && act pvesm remove "$storage"
     mountpoint -q "$mnt" && act umount "$mnt"
@@ -241,6 +274,14 @@ if ((mfirst)); then
     for ((id = mfirst; id <= mlast; id++)); do
         act pveum acl modify "/vms/$id" --users "$user" --tokens "$user!$tok" --roles "$trole"
     done
+    if [[ $bacl != - ]]; then
+        if have "/access/roles/$brole"; then act pveum role modify "$brole" --privs "$bprivs"; else act pveum role add "$brole" --privs "$bprivs"; fi
+        act pveum acl modify "$bacl" --users "$user" --tokens "$user!$tok" --roles "$brole"
+    fi
+fi
+if ((msource)); then
+    if have "/access/roles/$xrole"; then act pveum role modify "$xrole" --privs "$xprivs"; else act pveum role add "$xrole" --privs "$xprivs"; fi
+    act pveum acl modify / --users "$user" --tokens "$user!$tok" --roles "$xrole" --propagate 0
 fi
 # Harness grants anywhere else under /storage, or the pool role left on the scratch storage, go.
 pveum acl list --output-format json | perl -MJSON::PP -0777 -ne '
@@ -257,7 +298,7 @@ done
 EOS
 
 # One argument list for every call: the remote half reads all of them under `set -u`.
-args=("$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" "$S_AUDIT_PRIVS" "$mfirst" "$mlast" "$S_INCOMING_ROLE" "$S_INCOMING_PRIVS" "$S_TARGET_ROLE" "$S_TARGET_PRIVS")
+args=("$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" "$S_AUDIT_PRIVS" "$mfirst" "$mlast" "$S_INCOMING_ROLE" "$S_INCOMING_PRIVS" "$S_TARGET_ROLE" "$S_TARGET_PRIVS" "$msource" "$S_SOURCE_ROLE" "$S_SOURCE_PRIVS" "$S_BRIDGE_ROLE" "$S_BRIDGE_PRIVS" "$bacl")
 if ((!exe)); then
     remote 0 0 "${args[@]}" <<<"$REMOTE" >/dev/null
     echo "dry run: nothing changed. Re-run with --execute." >&2

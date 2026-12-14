@@ -963,12 +963,33 @@ fn remote_migrate_storage_bridge_and_vmid_must_be_scratch() {
         rm_refused(RM_VM, &without("target-storage")),
         Refusal::MissingParam("target-storage")
     );
-    for v in ["vmbr1", "1", "vmbr0:vmbr1", "vmbr0,vmbr1", ""] {
+    for v in [
+        "vmbr1",
+        "1",
+        "vmbr0:vmbr1",
+        "vmbr0,vmbr1",
+        "",
+        // A map is allowed only when every entry ends on the bridge.
+        "vmbr0:vmbr0,vmbr1:vmbr1",
+        "vmbr0:vmbr0,",
+        ",vmbr0",
+        ":vmbr0",
+        "vmbr0:",
+        "vmbr0:vmbr0:vmbr0",
+        "vmbr0;vmbr1:vmbr1",
+        "vmbr0 vmbr1",
+        "vm br:vmbr0",
+        "0br:vmbr0",
+        "averyveryverylongname:vmbr0",
+    ] {
         assert_eq!(
             reason(RM_VM, &with("target-bridge", v)),
             "target-bridge is not the configured migrate target bridge",
             "{v:?}"
         );
+    }
+    for v in ["vmbr0:vmbr0", "vmbr7:vmbr0", "vmbr0:vmbr0,vnet1:vmbr0"] {
+        rm(RM_VM, &with("target-bridge", v)).unwrap_or_else(|e| panic!("{v:?}: {e}"));
     }
     assert_eq!(
         rm_refused(RM_CT, &without("target-bridge")),

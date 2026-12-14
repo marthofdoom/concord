@@ -15,6 +15,7 @@ use concord_server::appliance::{self, ApplianceState};
 use concord_server::cli::{self, Cli};
 use concord_server::leases;
 use concord_server::migrate::{self, MigrateState};
+use concord_server::moves::Moves;
 use concord_server::oci::{self, EnrolSetup, Oci, OciHost, Settings};
 use concord_server::placement;
 use concord_server::pressure;
@@ -161,6 +162,18 @@ async fn main() -> anyhow::Result<()> {
     oci.load_enrolments().await?;
     let _checks = oci.spawn_checks();
     let _lease_reconcile = oci.spawn_lease_reconcile();
+    // Moves a previous run left in flight are picked up from their journal.
+    // No agent call restores a source copy yet, so an arrival that fails
+    // its verification is left as it is and reported, not rolled back.
+    let mover = Moves::new(
+        moves.clone(),
+        oci.leases().clone(),
+        None,
+        concord_migrate::Tuning::default(),
+    );
+    let _move_recover = mover
+        .spawn_recover()
+        .context("reading the migration journal")?;
     let app = guard_host(
         router_full(
             AppState { inventory },
