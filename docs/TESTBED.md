@@ -728,7 +728,9 @@ Two layers, each enough on its own to keep the harness off anything else:
    `skiplock` and every other unlisted key are refused. Outside guests, the
    only writes are stopping a task the harness itself started, and pulling or
    deleting a template whose name carries the harness prefix on a scratch
-   storage. Paths are percent-decoded once and compared exactly: double
+   storage. One write leaves the node: `remote_migrate` (VM or container),
+   and only to the configured `[migrate_target]`; see "Remote migration"
+   below. Paths are percent-decoded once and compared exactly: double
    encoding, dot segments, encoded `/` tricks and case changes are refused.
    A refusal is a typed `Refusal`, logged with `tracing`, returned as
    `PveError::Refused`, and never reaches the network. `Confined` offers no
@@ -743,9 +745,17 @@ Two layers, each enough on its own to keep the harness off anything else:
 
 | Path | Role | Privileges |
 |---|---|---|
-| `/pool/concord-scratch` | `ConcordScratch` | VM.Allocate, VM.Audit, VM.PowerMgmt, VM.Config.{Disk,CPU,Memory,Network,Options}, VM.Backup (vzdump of scratch guests; seeing and deleting their backups) |
+| `/pool/concord-scratch` | `ConcordScratch` | VM.Allocate, VM.Audit, VM.PowerMgmt, VM.Config.{Disk,CPU,Memory,Network,Options}, VM.Backup (vzdump of scratch guests; seeing and deleting their backups), VM.Migrate (the source side of `remote_migrate`) |
 | `/storage/concord-scratch` | `ConcordScratchStore` | Datastore.AllocateSpace, Datastore.Audit, Datastore.AllocateTemplate (oci-registry-pull), Datastore.Allocate (deleting templates; residual: it also allows changing or removing this storage's definition, which the harness has no route for) |
 | `/nodes/<node>` | `ConcordScratchAudit` | Sys.Audit (the harness's startup check reads the node's status), Sys.AccessNetwork (oci-registry-pull fetches from a registry) |
+
+A node set up with `--migrate-target FIRST-LAST` (somewhere a scratch guest may
+be remote-migrated to) gets two more:
+
+| Path | Role | Privileges |
+|---|---|---|
+| `/vms/<vmid>`, one ACL per VMID of the range | `ConcordScratchTarget` | the `ConcordScratch` set plus VM.Config.HWType (the target applies the guest's config as this token, and every VM has `smbios1`) |
+| `/`, **not propagated** | `ConcordScratchIncoming` | Sys.Incoming (PVE's `mtunnel`), Sys.Audit (`remote_migrate` reads the target's `/cluster/status`) |
 
 Set on both `concord-it@pve` and `concord-it@pve!harness` (privilege
 separation on). Why the pool ACL is enough, from PVE's source: `create_vm`
@@ -782,13 +792,15 @@ the part still to allocate, so a full scratch storage never takes space from
 the node's own disk. Checked live: with the token and no guard, allocating on `local`
 returns 403, on `concord-scratch` 200.
 
-**Applied on nest1 only** (2026-11-29): pool `concord-scratch`, roles
+**Applied on nest1** (2026-11-29): pool `concord-scratch`, roles
 `ConcordScratch` and `ConcordScratchAudit`, user `concord-it@pve`, token
 `concord-it@pve!harness`, storage `concord-scratch`, role
 `ConcordScratchStore`, ACLs on `/pool/concord-scratch`,
 `/storage/concord-scratch` and `/nodes/nest1`. The first version granted
 `/storage/local`; the script removes that grant. Scratch VMIDs **9180-9189**; nest1's other guests are
-outside the range and the pool.
+outside the range and the pool. **Applied on nest2 as the migrate target** (2026-12-13): the same
+pool, storage, user, token and roles, plus `ConcordScratchTarget` on `/vms/9180`-`/vms/9189` and
+`ConcordScratchIncoming` on `/`. nest1's `ConcordScratch` role gained VM.Migrate the same day.
 
 ### Run it
 
@@ -804,7 +816,7 @@ testbed/nested/scratch-acl.sh --execute 9001 /path/to/private/it-nest1.token
 #    nothing, while the pool has members or the storage holds any volume.
 testbed/nested/scratch-acl.sh [--execute] --remove 9001
 
-# 2. A config file (mode 600, outside the repo). Every key is required;
+# 2. A config file (mode 600, outside the repo). Every key here is required;
 #    there is no default host.
 cat > /path/to/private/it-nest1.toml <<'TOML'
 endpoint = "nest1"
@@ -826,7 +838,7 @@ CONCORD_IT=1 CONCORD_IT_CONFIG=/path/to/private/it-nest1.toml \
     cargo test -p concord-harness --locked --test nested -- --test-threads=1 --nocapture
 ```
 
-Without `CONCORD_IT=1` the suite prints "skipped" and passes, so CI and a
+Without `CONCORD_IT=1` the suites print "skipped" and pass, so CI and a
 plain `cargo test` run only the guard's unit tests. Before handing out the
 client, `connect` checks that the host calls itself the endpoint's name,
 that every node it reports is configured, and that its CPU reports the
@@ -839,6 +851,91 @@ reaching PVE and its stop refused without a request being sent.
 
 The harness has no `concordctl` command: it is test infrastructure for
 proving subsystems, not an operator capability.
+
+### Remote migration
+
+`POST /nodes/{node}/{qemu|lxc}/{vmid}/remote_migrate` sends a guest to another
+PVE installation, so the guard pins every part of where it goes. It is refused
+unless the config has a `[migrate_target]`, and then allowed only when:
+
+- the guest is in the scratch VMID range, on a configured node;
+- `target-endpoint` names the migrate target exactly: its host as written in
+  that node's `api`, its port (or none, PVE's default 8006), **its certificate
+  fingerprint** (required: without one PVE falls back to the system trust
+  store), and the configured token id with a secret in PVE's form;
+- `target-storage` names scratch storages only, on both sides of a
+  `SRC:DST` map (`1`, "same as the source", is refused);
+- `target-bridge` is the configured bridge;
+- `target-vmid`, if given, is in the scratch range;
+- `delete` is absent or `0`, so the source copy is never removed;
+- nothing else is passed but `online`, `bwlimit` and, for a container,
+  `restart` and `timeout`.
+
+`target-endpoint` carries the target token's secret. The guard therefore
+refuses on this route with fixed text that never repeats a parameter value,
+`RemoteEndpoint` (what `HarnessConfig::remote_endpoint` builds from the token
+file) prints as `<redacted>`, and an error from PVE or the transport that
+repeats the secret is replaced before it is returned. `connect` puts the
+migrate target through the same scratch-node proof as the endpoint, with the
+target's own token, before it hands out a client.
+
+```sh
+# 1. Once: the target node, with the harness's scratch VMID range. (Re-run on
+#    the source node as in "Run it" too if its role predates VM.Migrate.)
+testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 9002 /path/to/private/it-nest2.token
+
+# 2. Add to the config from "Run it":
+cat >> /path/to/private/it-nest1.toml <<'TOML'
+[[nodes]]
+name = "nest2"
+api = "<nest2 address>:8006"
+fingerprint = "<SHA-256 of /etc/pve/local/pve-ssl.pem on nest2>"
+[migrate_target]
+node = "nest2"
+token_file = "/path/to/private/it-nest2.token"
+token_id = "concord-it@pve!harness"
+bridge = "vmbr0"
+TOML
+
+# 3. The suite:
+CONCORD_IT=1 CONCORD_IT_CONFIG=/path/to/private/it-nest1.toml \
+    cargo test -p concord-harness --locked --test migrate -- --test-threads=1 --nocapture
+
+# 4. Afterwards (dry run first): remove the source copies the migrations left,
+#    and grant the used VMIDs on the target again.
+testbed/nested/scratch-retire.sh [--execute] 9001
+testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 9002 /path/that/does/not/exist
+```
+
+The suite migrates a stopped VM, a running VM (live, `online=1`) and a running
+Alpine container (`restart=1`) from the endpoint to the migrate target. Each
+guest has a 1 GB disk on the scratch storage and no network device. After each
+migration it checks, through a second guarded client on the target, that the
+guest is there, unlocked, in the expected state and with its disk on the
+scratch storage; that the source copy is stopped and locked `migrate`; and
+that PVE's task log does not contain the token secret. A fourth test shows the
+refusals live: a guest outside the range, a non-scratch target storage,
+`delete=1`, an out-of-range `target-vmid` and an endpoint with another host
+are refused without a request being sent.
+
+Two things PVE does make step 4 necessary:
+
+- **The source copy stays, locked.** Without `delete`, PVE leaves the migrated
+  guest on the source, stopped, with `lock: migrate`. Destroying a locked guest
+  needs `skiplock`, which only root@pam may pass, so the harness token cannot
+  remove it (the suite checks that PVE refuses) and the VMID stays taken.
+  `scratch-retire.sh` does it as root: it unlocks and destroys a guest only if
+  it is in the harness's pool, locked `migrate`, stopped, and has no task still
+  running. Run it before the other suites: `nested` picks a VMID from the
+  containers it can see and would collide with a leftover VM.
+- **A target VMID's grant is used up.** PVE removes the `/vms/<vmid>` ACL when
+  that guest is destroyed, and the suite destroys what arrived on the target.
+  The suite skips VMIDs the target token can no longer receive; re-running
+  `scratch-acl.sh --migrate-target` grants them again. The script keeps the
+  existing token and writes nothing, but still refuses a `TOKEN_OUT` that
+  exists, so name a path that does not.
+
+The `--migrate-target` grants stay on a node until `scratch-acl.sh --remove`.
 
 **The server's updates under the harness.** `concord --update-harness
 it-nest1.toml` (or `CONCORD_UPDATE_HARNESS`; hidden from `--help`) runs the

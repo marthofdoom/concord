@@ -6,6 +6,11 @@
 //! only. A refusal is returned as [`PveError::Refused`], logged, and never
 //! reaches the network.
 //!
+//! One write leaves the node: `remote_migrate`, allowed only towards the
+//! configured `[migrate_target]` (see [`MigrateTarget`]). Its
+//! `target-endpoint` parameter carries the target token's secret, so that
+//! route refuses with fixed text and never repeats a parameter value.
+//!
 //! The suite itself (`tests/nested.rs`) runs only with `CONCORD_IT=1` and
 //! `CONCORD_IT_CONFIG` pointing at a config file; see `docs/TESTBED.md`.
 
@@ -30,7 +35,7 @@ use concord_pve::{
 use serde::Deserialize;
 use serde_json::Value;
 
-pub use policy::{parse_vmid, segments, Refusal, Scope};
+pub use policy::{parse_vmid, segments, Refusal, RemoteTarget, Scope};
 
 /// The most VMIDs a scratch range may span. A typo that widens the range
 /// (9180-91890) is caught here rather than trusted.
@@ -60,8 +65,8 @@ pub struct NodeEntry {
     pub fingerprint: String,
 }
 
-/// The harness config file (TOML). Every field is required: there is no
-/// default host, range or storage.
+/// The harness config file (TOML). Every field but `migrate_target` is
+/// required: there is no default host, range or storage.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessConfig {
@@ -78,6 +83,55 @@ pub struct HarnessConfig {
     pub name_prefix: String,
     /// An LXC template volume id on a scratch storage, for the lifecycle test.
     pub template: String,
+    /// Where `remote_migrate` may send a scratch guest. Without it every
+    /// `remote_migrate` is refused.
+    #[serde(default)]
+    pub migrate_target: Option<MigrateTarget>,
+}
+
+/// The one node a `remote_migrate` may target, and the scratch token it is
+/// reached with. [`connect`] proves this node a scratch node as well.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrateTarget {
+    /// One of `nodes`, and not the endpoint.
+    pub node: String,
+    /// That node's scratch token, one line `USER@REALM!TOKENID=SECRET`; must
+    /// be yours and mode 0600.
+    pub token_file: PathBuf,
+    /// The `USER@REALM!TOKENID` the token file must hold. The guard compares
+    /// it without reading the file.
+    pub token_id: String,
+    /// The bridge on the target that every source bridge is mapped to.
+    pub bridge: String,
+}
+
+/// A `target-endpoint` value for the configured migrate target. It holds the
+/// target token's secret, so it prints as `<redacted>` and gives the string
+/// up only through [`RemoteEndpoint::param`].
+pub struct RemoteEndpoint {
+    param: String,
+    secret: String,
+}
+
+impl RemoteEndpoint {
+    /// The value for `remote_migrate`'s `target-endpoint` parameter. Pass it
+    /// to the request and nowhere else.
+    pub fn param(&self) -> String {
+        self.param.clone()
+    }
+
+    /// Whether `text` repeats the token secret: how a caller checks what PVE
+    /// wrote (a task log, an exit status) before printing it.
+    pub fn secret_in(&self, text: &str) -> bool {
+        text.contains(&self.secret)
+    }
+}
+
+impl std::fmt::Debug for RemoteEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteEndpoint(<redacted>)")
+    }
 }
 
 fn ident(s: &str) -> bool {
@@ -131,6 +185,7 @@ impl HarnessConfig {
             storages: self.storages.iter().cloned().collect(),
             pool: self.pool.clone(),
             prefix: self.name_prefix.clone(),
+            remote: self.remote_target()?,
         };
         // The template must itself pass the guard as an ostemplate.
         scope
@@ -147,15 +202,96 @@ impl HarnessConfig {
         Ok(scope)
     }
 
-    fn endpoint_entry(&self) -> Result<&NodeEntry, HarnessError> {
+    fn entry(&self, node: &str) -> Result<&NodeEntry, HarnessError> {
         self.nodes
             .iter()
-            .find(|n| n.name == self.endpoint)
-            .ok_or_else(|| cfg_err("endpoint is not one of the configured nodes"))
+            .find(|n| n.name == node)
+            .ok_or_else(|| cfg_err(format!("{node:?} is not one of the configured nodes")))
+    }
+
+    /// `[migrate_target]` as the guard needs it: the target node's address
+    /// and certificate from `nodes`, the token id and the bridge.
+    fn remote_target(&self) -> Result<Option<RemoteTarget>, HarnessError> {
+        let Some(t) = &self.migrate_target else {
+            return Ok(None);
+        };
+        if t.node == self.endpoint {
+            return Err(cfg_err("migrate_target.node must not be the endpoint"));
+        }
+        let entry = self.entry(&t.node)?;
+        // `HOST:PORT` with a plain name or IPv4 address: the guard compares
+        // the host as text, so there must be one way to write it.
+        let (host, port) = entry
+            .api
+            .rsplit_once(':')
+            .and_then(|(h, p)| Some((h, parse_vmid(p).and_then(|p| u16::try_from(p).ok())?)))
+            .filter(|(h, _)| {
+                !h.is_empty()
+                    && h.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            })
+            .ok_or_else(|| {
+                cfg_err("migrate_target: the node's api must be HOST:PORT (a name or IPv4 address)")
+            })?;
+        let fingerprint: Fingerprint = entry.fingerprint.parse()?;
+        ApiToken::parse_full_id(&t.token_id)?;
+        if !ident(&t.bridge) {
+            return Err(cfg_err("migrate_target.bridge must be a plain identifier"));
+        }
+        Ok(Some(RemoteTarget {
+            host: host.to_string(),
+            port,
+            fingerprint: fingerprint.to_string(),
+            token_id: t.token_id.clone(),
+            bridge: t.bridge.clone(),
+        }))
+    }
+
+    /// The `target-endpoint` for the configured migrate target, built from
+    /// its token file. The file must hold the configured `token_id`.
+    pub fn remote_endpoint(&self) -> Result<RemoteEndpoint, HarnessError> {
+        let (t, target) = match (&self.migrate_target, self.remote_target()?) {
+            (Some(t), Some(target)) => (t, target),
+            _ => return Err(cfg_err("no [migrate_target] is configured")),
+        };
+        let (id, secret) = read_token_line(&t.token_file)?;
+        if id != target.token_id {
+            return Err(cfg_err(
+                "migrate_target.token_file does not hold the token named by migrate_target.token_id",
+            ));
+        }
+        Ok(RemoteEndpoint {
+            param: format!(
+                "host={},port={},fingerprint={},apitoken=PVEAPIToken={id}={secret}",
+                target.host, target.port, target.fingerprint
+            ),
+            secret,
+        })
+    }
+
+    /// This config as seen from the migrate target: the same scope, with the
+    /// target node as the endpoint and its token, and no migrate target of
+    /// its own. [`connect`] it to check on, and clean up, what a
+    /// `remote_migrate` delivered.
+    pub fn migrate_target_side(&self) -> Result<HarnessConfig, HarnessError> {
+        let t = self
+            .migrate_target
+            .as_ref()
+            .ok_or_else(|| cfg_err("no [migrate_target] is configured"))?;
+        let side = HarnessConfig {
+            endpoint: t.node.clone(),
+            token_file: t.token_file.clone(),
+            migrate_target: None,
+            ..self.clone()
+        };
+        side.scope()?;
+        Ok(side)
     }
 }
 
-fn read_token(path: &Path) -> Result<ApiToken, HarnessError> {
+/// `(USER@REALM!TOKENID, SECRET)` from a token file that is a regular file
+/// owned by this user with mode 0600.
+fn read_token_line(path: &Path) -> Result<(String, String), HarnessError> {
     let meta = std::fs::metadata(path)
         .map_err(|e| cfg_err(format!("token file {}: {e}", path.display())))?;
     // /proc/self is owned by this process's effective uid: the owner check
@@ -171,7 +307,18 @@ fn read_token(path: &Path) -> Result<ApiToken, HarnessError> {
         .trim_end()
         .split_once('=')
         .ok_or_else(|| cfg_err("token file must hold USER@REALM!TOKENID=SECRET"))?;
-    let (user, token_id) = ApiToken::parse_full_id(id)?;
+    ApiToken::parse_full_id(id)?;
+    // PVE generates UUID secrets. Anything else is refused here, without
+    // being repeated, before it can become part of a property string.
+    if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err(cfg_err("token file: the secret is not a PVE token secret"));
+    }
+    Ok((id.to_string(), secret.to_string()))
+}
+
+fn read_token(path: &Path) -> Result<ApiToken, HarnessError> {
+    let (id, secret) = read_token_line(path)?;
+    let (user, token_id) = ApiToken::parse_full_id(&id)?;
     Ok(ApiToken::new(user, token_id, Secret::new(secret)))
 }
 
@@ -266,6 +413,25 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// An error for a request that carried a `target-endpoint`, safe to print:
+/// if PVE or the transport repeated the token secret anywhere in it, the
+/// whole error is replaced. Nothing PVE 9.2 sends was seen to do this; the
+/// check is there because the caller will log whatever comes back.
+fn withhold_secret(e: PveError, params: &[(&str, String)]) -> PveError {
+    let secret = params
+        .iter()
+        .find(|(k, _)| *k == "target-endpoint")
+        .and_then(|(_, v)| policy::endpoint_secret(v));
+    match secret {
+        // The guard let only hex digits and dashes through as a secret, so
+        // neither rendering can have escaped it out of sight.
+        Some(s) if format!("{e} {e:?}").contains(s) => PveError::Transport(
+            "the error repeated the target token's secret and is withheld".into(),
+        ),
+        _ => e,
+    }
+}
+
 #[async_trait]
 impl<A: PveApi> PveApi for Confined<A> {
     async fn request(
@@ -280,7 +446,10 @@ impl<A: PveApi> PveApi for Confined<A> {
             return Err(PveError::Refused(r.to_string()));
         }
         self.forwarded.fetch_add(1, Ordering::SeqCst);
-        let out = self.inner.request(method, path, params).await?;
+        let out = match self.inner.request(method, path, params).await {
+            Ok(out) => out,
+            Err(e) => return Err(withhold_secret(e, params)),
+        };
         if method != Method::Get {
             if let Value::String(s) = &out {
                 if s.starts_with("UPID:") {
@@ -296,9 +465,22 @@ impl<A: PveApi> PveApi for Confined<A> {
 /// before handing out the guarded client: the host must call itself by the
 /// configured name, every node it reports must be configured, and its CPU
 /// must report the `hypervisor` flag (it is a VM, so not a bare-metal host).
+///
+/// With a `[migrate_target]`, that node goes through the same proof with its
+/// own token first: a guest is never allowed to leave for a host that has
+/// not shown itself to be a nested node.
 pub async fn connect(cfg: &HarnessConfig) -> Result<Confined<HttpPveClient>, HarnessError> {
+    if cfg.migrate_target.is_some() {
+        // Also checks that the token file holds the configured token id.
+        cfg.remote_endpoint()?;
+        connect_one(&cfg.migrate_target_side()?).await?;
+    }
+    connect_one(cfg).await
+}
+
+async fn connect_one(cfg: &HarnessConfig) -> Result<Confined<HttpPveClient>, HarnessError> {
     let scope = cfg.scope()?;
-    let entry = cfg.endpoint_entry()?;
+    let entry = cfg.entry(&cfg.endpoint)?;
     let fp: Fingerprint = entry.fingerprint.parse()?;
     let url = url::Url::parse(&format!("https://{}", entry.api))
         .map_err(|e| cfg_err(format!("node {} api: {e}", entry.name)))?;

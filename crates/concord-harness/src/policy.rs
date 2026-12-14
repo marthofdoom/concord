@@ -42,6 +42,25 @@ pub enum Refusal {
     TaskNotOurs(String),
     #[error("volume {0:?} is not a harness template on a scratch storage")]
     NotHarnessTemplate(String),
+    /// A `remote_migrate` the scope does not allow. The reason is a fixed
+    /// string: `target-endpoint` carries a token secret, so nothing on this
+    /// route is ever built from a parameter value.
+    #[error("remote_migrate: {0}")]
+    RemoteMigrate(&'static str),
+}
+
+/// The one place a `remote_migrate` may send a guest: a configured scratch
+/// node, reached at exactly this address, certificate and token identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTarget {
+    pub host: String,
+    pub port: u16,
+    /// SHA-256 of the target's API certificate, uppercase with colons.
+    pub fingerprint: String,
+    /// `USER@REALM!TOKENID` of the scratch token on the target.
+    pub token_id: String,
+    /// The bridge on the target that every source bridge is mapped to.
+    pub bridge: String,
 }
 
 /// The confinement: scratch nodes, VMIDs, storages, pool and the name prefix
@@ -53,6 +72,8 @@ pub struct Scope {
     pub storages: BTreeSet<String>,
     pub pool: String,
     pub prefix: String,
+    /// `None` refuses every `remote_migrate`.
+    pub remote: Option<RemoteTarget>,
 }
 
 /// A path split into percent-decoded segments.
@@ -451,6 +472,7 @@ impl Scope {
                 "with-local-disks",
                 "bwlimit",
             ],
+            (Post, ["remote_migrate"]) => return Some(self.remote_migrate(kind, params)),
             (Post, ["snapshot"]) => &["snapname", "description", "vmstate"],
             (Delete, ["snapshot", _]) => &["force"],
             (Post, ["snapshot", _, "rollback"]) => &["start"],
@@ -517,6 +539,109 @@ impl Scope {
                 }
                 _ if is_volume_key(kind, k) => self.volume_spec(k, v)?,
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `POST /nodes/{n}/{kind}/{vmid}/remote_migrate`, source VMID already
+    /// checked. The guest leaves this node for another PVE installation, so
+    /// every part of where it goes is pinned: the target's address,
+    /// certificate and token identity, scratch storages on both sides of the
+    /// map, the configured bridge, an in-range target VMID, and the source
+    /// copy kept (`delete` absent or `0`).
+    fn remote_migrate(&self, kind: Kind, params: &[(&str, String)]) -> Result<(), Refusal> {
+        use Refusal::RemoteMigrate as No;
+        let target = self
+            .remote
+            .as_ref()
+            .ok_or(No("no migrate target is configured"))?;
+        let mut keys = vec![
+            "target-endpoint",
+            "target-storage",
+            "target-bridge",
+            "target-vmid",
+            "delete",
+            "online",
+            "bwlimit",
+        ];
+        if kind == Kind::Lxc {
+            keys.extend(["restart", "timeout"]);
+        }
+        only(params, &keys)?;
+
+        let ep = get(params, "target-endpoint").ok_or(Refusal::MissingParam("target-endpoint"))?;
+        let ep = Endpoint::parse(ep).map_err(No)?;
+        if ep.host != target.host {
+            return Err(No(
+                "the target endpoint's host is not the configured migrate target",
+            ));
+        }
+        // PVE connects to 8006 when the port is left out. A given port must
+        // be canonical decimal, like a VMID.
+        let port = match ep.port {
+            None => Some(8006),
+            Some(p) => parse_vmid(p).and_then(|p| u16::try_from(p).ok()),
+        };
+        if port != Some(target.port) {
+            return Err(No(
+                "the target endpoint's port is not the configured migrate target's",
+            ));
+        }
+        // Without a fingerprint PVE falls back to the system trust store;
+        // here the certificate must be the configured one. PVE upper-cases
+        // what it is given before comparing.
+        let pinned = ep
+            .fingerprint
+            .is_some_and(|f| f.eq_ignore_ascii_case(&target.fingerprint));
+        if !pinned {
+            return Err(No(
+                "the target endpoint must pin the configured migrate target's certificate fingerprint",
+            ));
+        }
+        // PVE takes everything before the token's last `=` as its id; a
+        // secret in PVE's own form (a UUID) has none, so the id read here is
+        // the id PVE reads.
+        let own_token = ep.token().is_some_and(|(id, _)| id == target.token_id);
+        if !own_token {
+            return Err(No(
+                "the target endpoint's token is not the configured scratch target token",
+            ));
+        }
+
+        let storage =
+            get(params, "target-storage").ok_or(Refusal::MissingParam("target-storage"))?;
+        if self.target_storage(storage).is_err() {
+            return Err(No(
+                "target-storage names a storage that is not a scratch storage",
+            ));
+        }
+        let bridge = get(params, "target-bridge").ok_or(Refusal::MissingParam("target-bridge"))?;
+        if bridge != target.bridge {
+            return Err(No(
+                "target-bridge is not the configured migrate target bridge",
+            ));
+        }
+        if get(params, "target-vmid").is_some_and(|v| self.vmid("target-vmid", v).is_err()) {
+            return Err(No("target-vmid is outside the scratch VMID range"));
+        }
+        // PVE reads on/yes/true as 1 too; only an explicit 0 (its default)
+        // is known to keep the source.
+        if !matches!(get(params, "delete"), None | Some("0")) {
+            return Err(No(
+                "deleting the source is refused: delete must be absent or 0",
+            ));
+        }
+        for flag in ["online", "restart"] {
+            if !matches!(get(params, flag), None | Some("0" | "1")) {
+                return Err(No("online and restart must be 0 or 1"));
+            }
+        }
+        for number in ["bwlimit", "timeout"] {
+            if get(params, number).is_some_and(|v| {
+                v.is_empty() || v.len() > 9 || !v.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return Err(No("bwlimit and timeout must be whole numbers"));
             }
         }
         Ok(())
@@ -651,6 +776,67 @@ impl Scope {
             self.volid(param, vol, None)
         }
     }
+}
+
+/// A `target-endpoint` property string, split the way PVE's
+/// `parse_property_string` splits it: parts at `,`, key and value at the
+/// first `=` (so the value of `apitoken` keeps its own `=`). Stricter than
+/// PVE where PVE is lenient: an empty part, whitespace anywhere, an unknown
+/// or repeated key are all refused, so PVE cannot read a different host out
+/// of a string this accepted.
+struct Endpoint<'a> {
+    host: &'a str,
+    port: Option<&'a str>,
+    apitoken: &'a str,
+    fingerprint: Option<&'a str>,
+}
+
+impl<'a> Endpoint<'a> {
+    fn parse(v: &'a str) -> Result<Self, &'static str> {
+        const MALFORMED: &str = "target-endpoint is malformed";
+        if v.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(MALFORMED);
+        }
+        let (mut host, mut port, mut apitoken, mut fingerprint) = (None, None, None, None);
+        for part in v.split(',') {
+            let (key, value) = part.split_once('=').ok_or(MALFORMED)?;
+            let slot = match key {
+                "host" => &mut host,
+                "port" => &mut port,
+                "apitoken" => &mut apitoken,
+                "fingerprint" => &mut fingerprint,
+                _ => return Err(MALFORMED),
+            };
+            if value.is_empty() || slot.replace(value).is_some() {
+                return Err(MALFORMED);
+            }
+        }
+        Ok(Endpoint {
+            host: host.ok_or(MALFORMED)?,
+            port,
+            apitoken: apitoken.ok_or(MALFORMED)?,
+            fingerprint,
+        })
+    }
+}
+
+impl<'a> Endpoint<'a> {
+    /// `(USER@REALM!TOKENID, SECRET)` from `PVEAPIToken=ID=SECRET`, with the
+    /// secret in the form PVE generates: hex digits and dashes.
+    fn token(&self) -> Option<(&'a str, &'a str)> {
+        self.apitoken
+            .strip_prefix("PVEAPIToken=")?
+            .split_once('=')
+            .filter(|(_, secret)| {
+                !secret.is_empty() && secret.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            })
+    }
+}
+
+/// The token secret inside a `target-endpoint` value the guard would accept:
+/// what must never show up in an error.
+pub(crate) fn endpoint_secret(v: &str) -> Option<&str> {
+    Some(Endpoint::parse(v).ok()?.token()?.1)
 }
 
 fn kind_of(s: &str) -> Kind {

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # PVE-side confinement for the CON-49 harness, on ONE nested node: a pool, a role, and a user+token
 # whose rights are granted on that pool, one scratch storage and (read-only) the node itself.
-# Nothing on /, /vms or any other storage. The harness's own guard is the first line; this is the
-# second, so a bug in the guard still cannot reach a guest outside the pool.
+# Nothing on /, /vms or any other storage (--migrate-target, below, is the one exception). The
+# harness's own guard is the first line; this is the second, so a bug in the guard still cannot reach
+# a guest outside the pool.
 #
-#   scratch-acl.sh [--execute] [--rotate] NODE_VMID TOKEN_OUT
+#   scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST] NODE_VMID TOKEN_OUT
 #   scratch-acl.sh [--execute] --remove NODE_VMID
 #
 #   NODE_VMID  the nested node's VMID on the outer host (VMID_MIN..VMID_MAX in lib.sh)
@@ -15,7 +16,22 @@
 # SSH with the estate key from testbed/site.env; the secret travels on the SSH channel's stdout
 # straight into TOKEN_OUT and is never printed.
 #
-# --remove undoes exactly what this script creates: the three ACLs, the token, the user, the three
+# --migrate-target FIRST-LAST makes the node one a scratch guest may be remote-migrated TO, with
+# FIRST-LAST the harness's scratch VMID range. PVE's mtunnel wants VM.Allocate on /vms/{vmid} and
+# Sys.Incoming on / (qemu-server PVE/API2/Qemu.pm and pve-container PVE/API2/LXC.pm, `mtunnel`), for
+# a VMID that does not exist yet and arrives outside any pool, so the pool ACL cannot supply it: a
+# target role is granted on each /vms/{vmid} of the range, which also lets the harness stop and
+# destroy what arrived. It is the pool role plus VM.Config.HWType: the target applies the guest's
+# config as this token, and every VM carries `smbios1`, a hardware-type key (`$hwtypeoptions` in
+# Qemu.pm; without it the migration aborts with 403 on /vms/{vmid}). remote_migrate first reads the
+# target's /cluster/status (Sys.Audit on /, pve-manager PVE/API2/Cluster.pm). Both / privileges go
+# in their own role, granted on / WITHOUT propagation, so they hold on / itself and nowhere below it.
+# PVE drops a guest's /vms/{vmid} ACL when the guest is destroyed (`remove_vm_access` in the destroy
+# calls of Qemu.pm and LXC.pm), so a VMID's grant lasts for one arrival: run this again to put the
+# grants back. They stay otherwise until --remove; a later run without the option does not take
+# them away.
+#
+# --remove undoes exactly what this script creates: the ACLs, the token, the user, the
 # roles, the pool, the storage definition, its mount, fstab line, image file and mount directory.
 # It refuses (and changes nothing) while the pool still has members or the storage still holds any
 # volume, so it never destroys a guest or data it did not create; empty them first.
@@ -55,26 +71,40 @@ S_ROLE=ConcordScratch
 S_AUDIT_ROLE=ConcordScratchAudit
 S_STORE_ROLE=ConcordScratchStore
 S_STORAGE=concord-scratch
+S_INCOMING_ROLE=ConcordScratchIncoming
+S_INCOMING_PRIVS=Sys.Incoming,Sys.Audit
+S_TARGET_ROLE=ConcordScratchTarget
 S_STORE_GB=16
 # VM.Backup: vzdump of a scratch guest, and seeing and deleting its backups (Content.pm
-# check_volume_access wants it on the backup's owner).
-S_PRIVS=VM.Allocate,VM.Audit,VM.PowerMgmt,VM.Config.Disk,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.Backup
+# check_volume_access wants it on the backup's owner). VM.Migrate: the source side of remote_migrate
+# (with VM.Audit and VM.Config.Disk, the `remote_migrate_vm` check in Qemu.pm and LXC.pm).
+S_PRIVS=VM.Allocate,VM.Audit,VM.PowerMgmt,VM.Config.Disk,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.Backup,VM.Migrate
 # AllocateTemplate: oci-registry-pull writes a template (Storage/Status.pm). Allocate: deleting a
 # template (Content.pm DELETE). Residual: Allocate also lets the bare token change or remove the
 # concord-scratch storage definition itself (PUT/DELETE /storage/concord-scratch); the harness has no
 # route for either, and the storage holds only scratch data.
 S_STORE_PRIVS=Datastore.AllocateSpace,Datastore.Audit,Datastore.AllocateTemplate,Datastore.Allocate
+S_TARGET_PRIVS=$S_PRIVS,VM.Config.HWType
 # Sys.AccessNetwork on the node: oci-registry-pull fetches from a registry.
 S_AUDIT_PRIVS=Sys.Audit,Sys.AccessNetwork
 
-usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] NODE_VMID TOKEN_OUT | [--execute] --remove NODE_VMID" >&2; exit 2; }
-exe=0 rotate=0 remove=0
+usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST] NODE_VMID TOKEN_OUT | [--execute] --remove NODE_VMID" >&2; exit 2; }
+exe=0 rotate=0 remove=0 mfirst=0 mlast=0
 while [[ ${1:-} == --* ]]; do
-    case $1 in --execute) exe=1 ;; --rotate) rotate=1 ;; --remove) remove=1 ;; *) usage ;; esac
+    case $1 in
+        --execute) exe=1 ;; --rotate) rotate=1 ;; --remove) remove=1 ;;
+        --migrate-target)
+            # The same bounds the harness puts on its own range (MAX_RANGE in concord-harness).
+            [[ ${2:-} =~ ^([1-9][0-9]{2,8})-([1-9][0-9]{2,8})$ ]] || usage
+            mfirst=${BASH_REMATCH[1]} mlast=${BASH_REMATCH[2]}
+            ((mfirst <= mlast && mlast - mfirst < 64)) || { echo "ABORT: --migrate-target must span 1 to 64 VMIDs" >&2; exit 1; }
+            shift ;;
+        *) usage ;;
+    esac
     shift
 done
 if ((remove)); then
-    [[ $# -eq 1 ]] && ((!rotate)) || usage
+    [[ $# -eq 1 ]] && ((!rotate && !mfirst)) || usage
     set -- "$1" /nonexistent/unused
 fi
 [[ $# -eq 2 ]] || usage
@@ -95,7 +125,7 @@ remote() {
 # The remote half: stdout carries the secret line and nothing else; everything human goes to stderr.
 read -r -d '' REMOTE <<'EOS' || true
 set -euo pipefail
-exe=$1 rotate=$2 remove=${14} aprivs=${15} node=$3 storage=$4 pool=$5 user=$6 tok=$7 role=$8 arole=$9 privs=${10} srole=${11} sprivs=${12} gb=${13}
+exe=$1 rotate=$2 remove=${14} aprivs=${15} mfirst=${16} mlast=${17} irole=${18} iprivs=${19} trole=${20} tprivs=${21} node=$3 storage=$4 pool=$5 user=$6 tok=$7 role=$8 arole=$9 privs=${10} srole=${11} sprivs=${12} gb=${13}
 say() { echo "$*" >&2; }
 act() { if ((exe)); then say "+ $*"; "$@" >&2; else say "would: $*"; fi; }
 [[ $(hostname) == "$node" ]] || { say "ABORT: host is $(hostname), expected $node"; exit 1; }
@@ -125,9 +155,21 @@ if ((remove)); then
             act pveum acl delete "$1" --roles "$2" --users "$user" --tokens "$user!$tok"
         fi
     done
+    # The --migrate-target grants: the incoming role on /, the target role on each /vms/{vmid}.
+    pveum acl list --output-format json | perl -MJSON::PP -0777 -ne '
+        BEGIN { @x = @ARGV; @ARGV = () }
+        $d=decode_json($_);
+        for (@$d) {
+            next unless $_->{ugid} eq $x[0] || $_->{ugid} eq "$x[0]!$x[1]";
+            next unless ($_->{path} eq "/" && $_->{roleid} eq $x[2]) || ($_->{path} =~ m{^/vms/\d+$} && $_->{roleid} eq $x[3]);
+            print "$_->{path} $_->{roleid} $_->{type} $_->{ugid}\n";
+        }' "$user" "$tok" "$irole" "$trole" |
+    while read -r path r type ugid; do
+        act pveum acl delete "$path" --roles "$r" "--${type}s" "$ugid" </dev/null
+    done
     have "/access/users/$user/token/$tok" && act pveum user token remove "$user" "$tok"
     have "/access/users/$user" && act pveum user delete "$user"
-    for r in "$role" "$arole" "$srole"; do have "/access/roles/$r" && act pveum role delete "$r"; done
+    for r in "$role" "$arole" "$srole" "$irole" "$trole"; do have "/access/roles/$r" && act pveum role delete "$r"; done
     have "/pools/$pool" && act pveum pool delete "$pool"
     have "/storage/$storage" && act pvesm remove "$storage"
     mountpoint -q "$mnt" && act umount "$mnt"
@@ -192,6 +234,14 @@ fi
 act pveum acl modify "/pool/$pool" --users "$user" --tokens "$user!$tok" --roles "$role"
 act pveum acl modify "/storage/$storage" --users "$user" --tokens "$user!$tok" --roles "$srole"
 act pveum acl modify "/nodes/$node" --users "$user" --tokens "$user!$tok" --roles "$arole"
+if ((mfirst)); then
+    if have "/access/roles/$irole"; then act pveum role modify "$irole" --privs "$iprivs"; else act pveum role add "$irole" --privs "$iprivs"; fi
+    act pveum acl modify / --users "$user" --tokens "$user!$tok" --roles "$irole" --propagate 0
+    if have "/access/roles/$trole"; then act pveum role modify "$trole" --privs "$tprivs"; else act pveum role add "$trole" --privs "$tprivs"; fi
+    for ((id = mfirst; id <= mlast; id++)); do
+        act pveum acl modify "/vms/$id" --users "$user" --tokens "$user!$tok" --roles "$trole"
+    done
+fi
 # Harness grants anywhere else under /storage, or the pool role left on the scratch storage, go.
 pveum acl list --output-format json | perl -MJSON::PP -0777 -ne '
     BEGIN { @x = @ARGV; @ARGV = () }
@@ -206,18 +256,20 @@ while read -r path r type ugid; do
 done
 EOS
 
+# One argument list for every call: the remote half reads all of them under `set -u`.
+args=("$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" "$S_AUDIT_PRIVS" "$mfirst" "$mlast" "$S_INCOMING_ROLE" "$S_INCOMING_PRIVS" "$S_TARGET_ROLE" "$S_TARGET_PRIVS")
 if ((!exe)); then
-    remote 0 0 "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" "$S_AUDIT_PRIVS" <<<"$REMOTE" >/dev/null
+    remote 0 0 "${args[@]}" <<<"$REMOTE" >/dev/null
     echo "dry run: nothing changed. Re-run with --execute." >&2
     exit 0
 fi
 if ((remove)); then
-    remote 1 0 "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" 1 <<<"$REMOTE" >/dev/null
+    remote 1 0 "${args[@]}" <<<"$REMOTE" >/dev/null
     exit 0
 fi
 tmp=$(umask 077 && mktemp "$out.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-remote 1 "$rotate" "$node" "$S_STORAGE" "$S_POOL" "$S_USER" "$S_TOKEN" "$S_ROLE" "$S_AUDIT_ROLE" "$S_PRIVS" "$S_STORE_ROLE" "$S_STORE_PRIVS" "$S_STORE_GB" "$remove" "$S_AUDIT_PRIVS" <<<"$REMOTE" >"$tmp"
+remote 1 "$rotate" "${args[@]}" <<<"$REMOTE" >"$tmp"
 if [[ -s $tmp ]]; then
     grep -Eqx "${S_USER//./\\.}!${S_TOKEN}=[0-9a-f-]{36}" "$tmp" || { echo "ABORT: unexpected token output (not written)" >&2; exit 1; }
     chmod 600 "$tmp" && mv -f "$tmp" "$out"

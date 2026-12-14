@@ -108,3 +108,8 @@ testbed/nestview/src/web/tests.rs	concord@pve!nest
 docs/TESTBED.md	concord-it@pve!harness
 docs/TESTBED.md	concord-it@pve
 testbed/nested/scratch-acl.sh	concord-it@pve
+# The harness guard reads and builds a remote_migrate target-endpoint; its tests use a made-up secret.
+crates/concord-harness/src/lib.rs	pveapitoken
+crates/concord-harness/src/policy.rs	pveapitoken
+crates/concord-harness/src/tests.rs	pveapitoken
+crates/concord-harness/src/tests.rs	0f0e0d0c-1111-4222-8333-a1b2c3d4e5f6
