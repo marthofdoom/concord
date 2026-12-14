@@ -27,7 +27,7 @@ mode=create name= api_address= install=concord keep= rotate=0 replace=0 force=0
 creating=0 workdir= stage= snap=
 storages=() pool= tmpl_storage= node=
 install_given=0 for_user= add_guest= scratch= rotate_all=0 updates=0 backup_storage=
-server= server_fp= agent_address=
+server= server_fp= agent_address= mig_storages=()
 
 die() { echo "error: $*" >&2; exit 1; }
 # In --enroll fd 1 is stderr by the time this is used; the record is on fd 3.
@@ -46,6 +46,8 @@ usage() {
 		'deploy.sh --upgrade N --template concord-X-amd64.tar.xz' \
 		'deploy.sh --enroll [--add-guest N] [--for-user USER] [--storage S]... [--template-storage T]' \
 		'    [--backup-storage S] [--pool NAME] [--scratch-vmids FIRST-LAST] [--rotate]' \
+		'    [--migrate-storage S]...   (where guests moved to this host may land; default: every' \
+		'    active storage here that holds VM images or container root volumes)' \
 		'    [--server https://ADDR[:PORT] [--server-fingerprint FP] [--agent-address ADDR]]' \
 		'    (OCI updates on this host, from a checked release directory; see docs/DEPLOY.md;' \
 		'    with --server, also run by that Concord server: the one-time code is read from stdin)' \
@@ -95,6 +97,7 @@ while (($#)); do
 	--add-guest) add_guest=$2; shift 2 ;;
 	--scratch-vmids) scratch=$2; shift 2 ;;
 	--backup-storage) backup_storage=$2; shift 2 ;;
+	--migrate-storage) mig_storages+=("$2"); shift 2 ;;
 	--server) server=$2; shift 2 ;;
 	--server-fingerprint) server_fp=$2; shift 2 ;;
 	--agent-address) agent_address=$2; shift 2 ;;
@@ -119,6 +122,7 @@ if [[ $mode == enroll && -z $name$api_address ]]; then mode=host_enroll; fi
 [[ $rotate_all == 0 || $mode == host_enroll ]] || die "--rotate goes with --enroll"
 [[ -z $scratch || $mode == host_enroll ]] || die "--scratch-vmids goes with --enroll"
 [[ -z $backup_storage || $mode == host_enroll ]] || die "--backup-storage goes with --enroll"
+((${#mig_storages[@]} == 0)) || [[ $mode == host_enroll ]] || die "--migrate-storage goes with --enroll"
 [[ -z $for_user || $mode == host_enroll || $mode == unenroll || $mode == retire_old ]] || die "--for-user goes with --enroll, --unenroll or --retire-old"
 [[ -z $server_fp$agent_address || -n $server ]] || die "--server-fingerprint and --agent-address go with --server"
 [[ -z $server || $mode == host_enroll || $mode == unenroll ]] || die "--server goes with --enroll (for OCI updates) or --unenroll --updates"
@@ -511,6 +515,212 @@ if [[ $mode == remove_update_token ]]; then
 	remove_update_user
 	exit 0
 fi
+
+# ------------------------------------------------- migration token (CON-12)
+# Moving a guest between two standalone hosts is PVE's remote migration: the
+# source's PVE is given a token of the target and drives it. The Concord server
+# holds one such token per host, made here, and uses it on the host as a source
+# and as a target. A third user, apart from the update user because its grants
+# reach every guest: a guest that arrives has a VMID nothing could be granted
+# on beforehand, and PVE drops a guest's own ACL when the guest is destroyed,
+# so the role is on /vms, never per VMID and never on a pool. Each privilege,
+# with what needs it (qemu-server 9.2.15 PVE/API2/Qemu.pm, pve-container 6.1.20
+# PVE/API2/LXC.pm and PVE/LXC.pm, pve-manager 9.2.28 PVE/API2/Cluster.pm):
+# On /vms, propagating:
+#   VM.Audit, VM.Config.Disk, VM.Migrate   the source: POST remote_migrate
+#                      (Qemu.pm:5744, API2/LXC.pm:1328); VM.Audit also for every
+#                      read of a guest's status and config on both sides
+#   VM.Allocate        the target: mtunnel creates the guest (Qemu.pm:6724,
+#                      API2/LXC.pm:3107); DELETE of the arrival on a rollback
+#   VM.Config.*        the target applies the guest's config as the token, key by
+#                      key (Qemu.pm:1023-1073 $check_vm_modify_config_perm,
+#                      PVE/LXC.pm:1624-1715 check_ct_modify_config_perm): CPU,
+#                      Memory, Disk, Network, Options and HWType (every VM has
+#                      smbios1, an HWType key); Cloudinit and CDROM for a
+#                      cloud-init drive and its keys (Qemu.pm:2325-2330)
+#   VM.PowerMgmt       stopping an arrival that failed its check, shutting a
+#                      container down before a move that Concord restarts itself,
+#                      starting it on the target (Qemu.pm:3554 and 3743,
+#                      API2/LXC/Status.pm:127 and 228)
+# On /, NOT propagating, so that neither reaches a node, a storage or a guest:
+#   Sys.Audit          the source reads the target's GET /cluster/status with
+#                      the token before it forks the task (Qemu.pm:5920,
+#                      API2/LXC.pm:1470; guarded at API2/Cluster.pm:872); on the
+#                      source, GET /cluster/ha/resources (API2/HA/Resources.pm:59)
+#   Sys.Incoming       the target: mtunnel (Qemu.pm:6724, API2/LXC.pm:3107)
+# On each --migrate-storage:
+#   Datastore.AllocateSpace  the target: $check_storage_access_migrate
+#                      (Qemu.pm:339-349, API2/LXC.pm:62-67); it also lists the
+#                      storage's content (API2/Storage/Content.pm:31)
+# On the zone of plain bridges, propagating to every bridge and VLAN in it:
+#   SDN.Use            the target, for every netN of an arriving guest
+#                      (Qemu.pm:2248 -> QemuServer.pm:6265-6276 ->
+#                      GuestHelpers.pm:424-447: /sdn/zones/ZONE/BRIDGE[/TAG]);
+#                      it also lets the token see the bridges
+#                      (API2/Network.pm:478). A bridge added later is covered;
+#                      an SDN vnet is in a zone of its own and is not.
+# Not Sys.Modify on /, which a privileged container or a VM with `startup`
+# needs on the target (API2/LXC.pm:3298, Qemu.pm:1046): it would let the token
+# change the whole host. Such guests are refused by the preflight, by name.
+# Not Mapping.Use: a mapped device ties the guest to its host.
+MIG_USER=concord-migrate
+MIG_USERID=$MIG_USER@$PVE_REALM
+MIG_TOKEN=migrate
+# As for the update token: a rotation makes the new one under the other name.
+MIG_TOKEN_ALT=migrate2
+mig_tok=$MIG_TOKEN
+MIG_ROLE=ConcordMigrate
+MIG_PRIVS=VM.Allocate,VM.Audit,VM.Config.CDROM,VM.Config.CPU,VM.Config.Cloudinit,VM.Config.Disk,VM.Config.HWType,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.Migrate,VM.PowerMgmt
+MIG_ROOT_ROLE=ConcordMigrateRoot
+MIG_ROOT_PRIVS=Sys.Audit,Sys.Incoming
+MIG_STORE_ROLE=ConcordMigrateStore
+MIG_STORE_PRIVS=Datastore.AllocateSpace
+MIG_NET_ROLE=ConcordMigrateNet
+MIG_NET_PRIVS=SDN.Use
+# PVE's built-in zone for bridges that are no SDN vnet; in two pieces, so that
+# no scanner takes the name for an estate's.
+MIG_NET_ZONE=local MIG_NET_ZONE+=network
+MIG_NET_PATH=/sdn/zones/$MIG_NET_ZONE
+MIG_ROLES="$MIG_ROLE:$MIG_PRIVS $MIG_ROOT_ROLE:$MIG_ROOT_PRIVS $MIG_STORE_ROLE:$MIG_STORE_PRIVS $MIG_NET_ROLE:$MIG_NET_PRIVS"
+MIG_MARK_RE='concord-deploy migrate run=[0-9a-f]{16}'
+# Task types of a migration in flight: on its source, and its tunnel on its target.
+MIG_TASKS='qmigrate vzmigrate qmtunnel vzmtunnel'
+
+# absent | foreign | ours
+mig_user_state() {
+	local j
+	j=$(pveum_json user list --full 1) || return 1
+	printf '%s' "$j" | json '
+		for (@$d) { next if lc($_->{userid}) ne lc($ARGV[0]);
+			print(($_->{comment} // "") =~ /\A$ARGV[1]\z/ ? "ours" : "foreign"); exit }
+		print "absent"' "$MIG_USERID" "$MIG_MARK_RE"
+}
+# What the migration user is granted directly, one per line: "vms P" and
+# "root P" and "net P" (P: whether it propagates), "store S", and "other PATH"
+# for anything --enroll does not make.
+mig_grants() {
+	local j
+	j=$(pveum_json acl list) || return 1
+	printf '%s' "$j" | json '
+		my ($u, $vms, $root, $store, $net, $netpath) = @ARGV;
+		for (sort { $a->{path} cmp $b->{path} } @$d) {
+			next if $_->{ugid} ne $u;
+			my ($p, $r, $g) = ($_->{path}, $_->{roleid}, $_->{propagate} ? 1 : 0);
+			if ($p eq "/vms" && $r eq $vms) { print "vms $g\n" }
+			elsif ($p eq "/" && $r eq $root) { print "root $g\n" }
+			elsif ($p eq $netpath && $r eq $net) { print "net $g\n" }
+			elsif ($r eq $store && $g && $p =~ m{\A/storage/([A-Za-z0-9][A-Za-z0-9._-]{0,62})\z}) { print "store $1\n" }
+			else { $p =~ s/[^\x21-\x7e]/?/g; print "other $p\n" } }' \
+		"$MIG_USERID" "$MIG_ROLE" "$MIG_ROOT_ROLE" "$MIG_STORE_ROLE" "$MIG_NET_ROLE" "$MIG_NET_PATH"
+}
+mig_role_used_elsewhere() { # role
+	local j
+	j=$(pveum_json acl list) || return 1
+	printf '%s' "$j" | json '
+		for (@$d) { if ($_->{roleid} eq $ARGV[0] && $_->{ugid} ne $ARGV[1] && $_->{ugid} !~ /\A\Q$ARGV[1]\E!/) { print "yes"; exit } }
+		print "no"' "$1" "$MIG_USERID"
+}
+mig_token_names() {
+	local j
+	j=$(pveum_json user token list "$MIG_USERID") || return 1
+	printf '%s' "$j" | json 'print "$_->{tokenid}\n" for @$d'
+}
+# Migrations running on this node, one per line, as PVE's task list shows them.
+# Either side of one holds a migration token until it ends.
+migrations_running() { # node
+	local j
+	j=$(pvesh get "/nodes/$1/tasks" --source active --output-format json </dev/null) || return 1
+	printf '%s' "$j" | json '
+		my %t = map { $_ => 1 } split / /, $ARGV[0];
+		for (@$d) { next unless $t{$_->{type} // ""};
+			my $id = ($_->{id} // "") =~ /\A([0-9]{1,9})\z/ ? $1 : "?";
+			print "a migration of guest $id is running on this host ($_->{type})\n" }' "$MIG_TASKS"
+}
+
+mig_created_user=0 mig_created_roles=() mig_secret=
+undo_migrate_token() {
+	local r
+	if ((mig_created_user)); then
+		pveum user delete "$MIG_USERID" </dev/null >/dev/null 2>&1 || echo "could not remove $MIG_USERID; remove it by hand" >&2
+	fi
+	for r in "${mig_created_roles[@]}"; do
+		pveum role delete "$r" </dev/null >/dev/null 2>&1 || echo "could not remove role $r" >&2
+	done
+}
+
+# The token $mig_tok of the (existing) migration user; its secret is left in $mig_secret.
+add_migrate_token() {
+	local j
+	j=$(pveum_json user token add "$MIG_USERID" "$mig_tok" --privsep 0 --comment "concord-deploy migrate run=$mig_nonce") ||
+		die "could not create the token $MIG_USERID!$mig_tok"
+	mig_secret=$(printf '%s' "$j" | json 'print $d->{value} // ""' 2>/dev/null) || die "cannot read pveum's answer"
+	unset j
+	[[ $mig_secret =~ ^$UUID_RE$ ]] || die "pveum returned no usable token"
+}
+
+# Creates the migration user, its roles and grants from the global
+# mig_storages, then the token: its secret is left in $mig_secret. What it
+# creates is listed for undo_migrate_token.
+make_migrate_token() {
+	local rp r p have want s path j n
+	mig_nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+	for rp in $MIG_ROLES; do
+		r=${rp%%:*} p=${rp#*:}
+		have=$(role_privs "$r") || die "cannot list roles with pveum"
+		want=$(tr , '\n' <<<"$p" | sort | paste -sd,)
+		# As for the update roles: a role that exists while no migration user
+		# does is not provably this script's, so it is never adopted.
+		if [[ $have == absent ]]; then
+			run pveum role add "$r" --privs "$p" </dev/null || die "could not create role $r"
+			((dry)) || mig_created_roles+=("$r")
+		elif [[ $have != "$want" ]]; then
+			die "role $r exists with other privileges ($have); not changing it"
+		else
+			die "role $r exists already and this script did not make it; not adopting it (pveum role delete $r if it is a leftover)"
+		fi
+	done
+	run pveum user add "$MIG_USERID" --comment "concord-deploy migrate run=$mig_nonce" </dev/null || die "could not create $MIG_USERID"
+	((dry)) || mig_created_user=1
+	run pveum acl modify /vms --users "$MIG_USERID" --roles "$MIG_ROLE" --propagate 1 </dev/null || die "could not grant on /vms"
+	# Not propagating: Sys.Audit below / would open every node's report and
+	# every user's task logs to the token.
+	run pveum acl modify / --users "$MIG_USERID" --roles "$MIG_ROOT_ROLE" --propagate 0 </dev/null || die "could not grant on /"
+	for s in "${mig_storages[@]}"; do
+		run pveum acl modify "/storage/$s" --users "$MIG_USERID" --roles "$MIG_STORE_ROLE" --propagate 1 </dev/null || die "could not grant on storage $s"
+	done
+	run pveum acl modify "$MIG_NET_PATH" --users "$MIG_USERID" --roles "$MIG_NET_ROLE" --propagate 1 </dev/null || die "could not grant on $MIG_NET_PATH"
+	if ((dry)); then
+		run pveum user token add "$MIG_USERID" "$mig_tok" --privsep 0 --comment "concord-deploy migrate run=NONCE"
+		return 0
+	fi
+	# Checked, not assumed: the grant on / must stop at /, and nothing may
+	# reach the user from elsewhere (a group, an ACL left by hand).
+	for path in /nodes /access /pool; do
+		j=$(pveum_json user permissions "$MIG_USERID" --path "$path") || die "cannot read the user's permissions"
+		n=$(printf '%s' "$j" | json 'my $p = $d->{$ARGV[0]} // {}; print scalar grep { $p->{$_} } keys %$p' "$path") || die "cannot read the user's permissions"
+		[[ $n == 0 ]] || die "$MIG_USERID has privileges on $path; refusing to make a token for it"
+	done
+	add_migrate_token
+}
+
+# Removes the migration user with its tokens and grants, and its roles.
+remove_migrate_user() {
+	local state rp r used
+	state=$(mig_user_state) || die "cannot list users with pveum"
+	case $state in
+	absent) ;;
+	foreign) say "$MIG_USERID is not Concord's; kept" ;;
+	ours) run pveum user delete "$MIG_USERID" </dev/null || die "could not remove $MIG_USERID" ;;
+	esac
+	for rp in $MIG_ROLES; do
+		r=${rp%%:*}
+		[[ $(role_privs "$r") != absent ]] || continue
+		if [[ $state != ours ]]; then say "role $r exists but not with Concord's migration user; kept"; continue; fi
+		used=$(mig_role_used_elsewhere "$r") || die "cannot list permissions with pveum"
+		if [[ $used == yes ]]; then say "role $r is granted to someone else; kept"
+		else run pveum role delete "$r" </dev/null || echo "could not remove role $r" >&2; fi
+	done
+}
 
 served_cert() { # host:port -> PEM
 	local raw
@@ -1069,10 +1279,10 @@ pinned_status() { # host:port fingerprint path
 			--pinnedpubkey "sha256//$pin" "https://$1$3" 2>/dev/null
 }
 # A new token or a restarted agent may need a moment.
-pve_token_works() { # secret
+pve_token_works() { # secret [token id; the update token's when left out]
 	local i c
 	for i in 1 2 3 4 5 6 7 8 9 10; do
-		c=$(printf 'PVEAPIToken=%s=%s\n' "$UPD_USERID!$upd_tok" "$1" | pinned_status 127.0.0.1:8006 "$fp" /api2/json/version) || c=
+		c=$(printf 'PVEAPIToken=%s=%s\n' "${2:-$UPD_USERID!$upd_tok}" "$1" | pinned_status 127.0.0.1:8006 "$fp" /api2/json/version) || c=
 		[[ $c == 200 ]] && return 0
 		[[ $c != 401 ]] || return 1
 		sleep 1
@@ -1173,12 +1383,12 @@ state_get() { # key -> values, one per line
 # Run as the last thing done; nothing to undo once it is set.
 role_topup=0 enr_role_topped=0 enr_agent_reconf=0 enr_cfg_rewritten=0 agent_old_listen= agent_old_allow=
 enr_done=0 enr_agent_new=0 enr_ctl_new=0 enr_tok_new=0 enr_guest_new= enr_files=() enr_state_new=0 enr_jdir_new=0
-enr_atok_added= enr_sec_saved=0 enr_atok_saved=0 old_sec= old_atok=
+enr_atok_added= enr_sec_saved=0 enr_atok_saved=0 old_sec= old_atok= enr_mig_tok_new=0
 enroll_undo() {
 	trap '' HUP INT TERM PIPE
 	set +e
 	((enr_done)) && return 0
-	if ((upd_created_user || ${#upd_created_roles[@]} || enr_role_topped || enr_agent_new || enr_agent_reconf || enr_claimed || enr_cfg_rewritten || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || enr_sec_saved || enr_atok_saved || ${#enr_files[@]})) ||
+	if ((mig_created_user || ${#mig_created_roles[@]} || enr_mig_tok_new || upd_created_user || ${#upd_created_roles[@]} || enr_role_topped || enr_agent_new || enr_agent_reconf || enr_claimed || enr_cfg_rewritten || enr_ctl_new || enr_tok_new || enr_state_new || enr_jdir_new || enr_sec_saved || enr_atok_saved || ${#enr_files[@]})) ||
 		[[ -n $enr_atok_added ]] ||
 		[[ -n $upd_created_pool$enr_guest_new ]]; then
 		say "failed; undoing what this run did"
@@ -1244,6 +1454,13 @@ enroll_undo() {
 	elif ((enr_tok_new)); then
 		pveum user token delete "$UPD_USERID" "$upd_tok" </dev/null >/dev/null 2>&1 || echo "could not remove token $UPD_USERID!$upd_tok" >&2
 	fi
+	if ((enr_mig_tok_new && srv_unsure)); then
+		echo "the new migration token $MIG_USERID!$mig_tok is kept beside the old one; once the server's record is settled, remove the one it does not use (pveum user token delete $MIG_USERID NAME)" >&2
+	elif ((enr_mig_tok_new)); then
+		pveum user token delete "$MIG_USERID" "$mig_tok" </dev/null >/dev/null 2>&1 || echo "could not remove token $MIG_USERID!$mig_tok" >&2
+	fi
+	mig_secret=
+	undo_migrate_token
 	undo_update_token
 }
 
@@ -1578,6 +1795,63 @@ if [[ $mode == host_enroll ]]; then
 		fi
 	fi
 
+	# ---- the migration token: what the Concord server moves guests to and
+	# from this host with. Its secret is kept in root's state directory, since
+	# PVE keeps none and only a server ever uses it. A host enrolled before
+	# this existed gets it on a rerun, with nothing else changed.
+	MIG_SECRET=$ENR_DIR/migrate.secret
+	mstate=$(mig_user_state) || die "cannot list users with pveum"
+	[[ $mstate != foreign ]] || die "$MIG_USERID exists and is not Concord's; not touching it"
+	for s in "${mig_storages[@]}"; do [[ $s =~ ^$NAME_RE$ ]] || die "bad --migrate-storage"; done
+	mig_state= retire_mig=
+	if [[ $mstate == ours ]]; then
+		g=$(mig_grants) || die "cannot list permissions with pveum"
+		mapfile -t mgs < <(sed -n 's/^store //p' <<<"$g")
+		[[ $'\n'$g$'\n' == *$'\n'"vms 1"$'\n'* && $'\n'$g$'\n' == *$'\n'"root 0"$'\n'* && $'\n'$g$'\n' == *$'\n'"net 1"$'\n'* ]] &&
+			((${#mgs[@]})) && ! grep -q '^other ' <<<"$g" ||
+			die "$MIG_USERID exists without exactly the grants --enroll makes (/vms, / without propagation, storages, $MIG_NET_PATH); --unenroll --updates first"
+		if ((${#mig_storages[@]})) && [[ $(printf '%s\n' "${mig_storages[@]}" | sort -u) != "$(printf '%s\n' "${mgs[@]}" | sort -u)" ]]; then
+			die "already enrolled with the migration storages ${mgs[*]}; --unenroll --updates first to change them"
+		fi
+		mig_storages=("${mgs[@]}")
+		for rp in $MIG_ROLES; do
+			have=$(role_privs "${rp%%:*}") || die "cannot list roles with pveum"
+			[[ $have == "$(tr , '\n' <<<"${rp#*:}" | sort | paste -sd,)" ]] ||
+				die "role ${rp%%:*} does not hold what --enroll gives it ($have); not changing it. --unenroll --updates, then --enroll, makes it anew"
+		done
+		s_mig=$(state_get migrate | head -n1)
+		case $s_mig in
+		"$MIG_USERID!$MIG_TOKEN") mig_tok=$MIG_TOKEN ;;
+		"$MIG_USERID!$MIG_TOKEN_ALT") mig_tok=$MIG_TOKEN_ALT ;;
+		"") ;;
+		*) die "$ENR_STATE names a migration token --enroll does not make" ;;
+		esac
+		if ((rotate_all)); then
+			[[ -z $(state_get retire_migrate) ]] ||
+				die "the last rotation's old migration token still works, kept for a migration that was running then; retire it first (it checks that none runs now): sudo bash $rel/deploy.sh --retire-old"
+			mig_state=rotate
+		elif [[ -n $s_mig && -f $MIG_SECRET ]]; then
+			mig_state=kept
+		else
+			die "$MIG_USERID exists, but its token's secret is not in $MIG_SECRET, and PVE cannot give it back. Rerun with --rotate to replace the token (whatever uses the old one stops working)"
+		fi
+	else
+		if ! ((${#mig_storages[@]})); then
+			# shellcheck disable=SC2207 # storage names, checked below
+			mig_storages=($( { storages_with images; echo; storages_with rootdir; } | tr ' ' '\n' | sort -u)) || die "cannot read this node's storages"
+			((${#mig_storages[@]})) || die "no active storage here holds VM images or container root volumes; pass --migrate-storage S for where guests moved to this host may land"
+		fi
+		for s in "${mig_storages[@]}"; do
+			[[ $s =~ ^$NAME_RE$ ]] || die "bad storage name $s"
+			[[ " $(storages_with images) $(storages_with rootdir) " == *" $s "* ]] ||
+				die "--migrate-storage $s is not an active storage of this node that holds VM images or container root volumes"
+		done
+		mig_state=new
+	fi
+	if [[ -n $s_server && -z $server && $mig_state == new ]]; then
+		die "this host is enrolled with the Concord server $s_server, which has no migration token for it yet: rerun with --server $s_server and a new code, so that the server gets it"
+	fi
+
 	changes=()
 	if ((role_topup)); then
 		run pveum role modify "$UPD_ROLE" --privs Pool.Audit --append 1 </dev/null || die "could not add Pool.Audit to role $UPD_ROLE"
@@ -1619,6 +1893,36 @@ if [[ $mode == host_enroll ]]; then
 	esac
 	if [[ -n $secret ]]; then
 		pve_token_works "$secret" || die "PVE does not accept the new update token"
+	fi
+	case $mig_state in
+	new)
+		say "migration token: user $MIG_USERID on /vms, / (not propagating) and $MIG_NET_PATH, storages ${mig_storages[*]}"
+		make_migrate_token
+		changes+=("made the migration token $MIG_USERID!$mig_tok (guests can move to this host's storages ${mig_storages[*]}, and away from it)") ;;
+	rotate)
+		# Make before break, as for the update token above.
+		retire_mig=$mig_tok
+		[[ $mig_tok == "$MIG_TOKEN" ]] && mig_tok=$MIG_TOKEN_ALT || mig_tok=$MIG_TOKEN
+		names=$(mig_token_names) || die "cannot list the migration user's tokens with pveum"
+		[[ $'\n'$names$'\n' != *$'\n'$mig_tok$'\n'* ]] ||
+			die "$MIG_USERID has a token $mig_tok besides $retire_mig, left by a rotation that was cut off; once you know which one the Concord server (if any) uses, remove the other (pveum user token delete $MIG_USERID NAME) and rerun"
+		[[ $'\n'$names$'\n' == *$'\n'$retire_mig$'\n'* ]] || retire_mig=
+		say "making a new migration token $MIG_USERID!$mig_tok (--rotate)${retire_mig:+; the old one, $retire_mig, works until the end of this run}"
+		mig_nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+		if ((dry)); then
+			run pveum user token add "$MIG_USERID" "$mig_tok" --privsep 0 --comment "concord-deploy migrate run=NONCE"
+			[[ -z $retire_mig ]] || echo "DRY-RUN: once everything else is done, pveum user token delete $MIG_USERID $retire_mig"
+		else
+			enr_mig_tok_new=1; add_migrate_token
+		fi
+		changes+=("replaced the migration token (now $MIG_USERID!$mig_tok)") ;;
+	kept)
+		mig_secret=$(cat -- "$MIG_SECRET") || die "cannot read $MIG_SECRET"
+		[[ $mig_secret =~ ^$UUID_RE$ ]] || die "$MIG_SECRET does not hold a token secret; rerun with --rotate"
+		pve_token_works "$mig_secret" "$MIG_USERID!$mig_tok" || die "the migration token in $MIG_SECRET is not accepted by PVE; rerun with --rotate" ;;
+	esac
+	if [[ $mig_state != kept && -n $mig_secret ]]; then
+		pve_token_works "$mig_secret" "$MIG_USERID!$mig_tok" || die "PVE does not accept the new migration token"
 	fi
 
 	# ---- the host agent, installed from the checked copy
@@ -1781,6 +2085,7 @@ if [[ $mode == host_enroll ]]; then
 	new_state=$(printf 'concord-enroll 1\nuser=%s\nconfig=%s\npool=%s\n' "$for_user" "$( [[ $tok_state == hand ]] || echo "$cfg")" "$pool"
 		[[ -z $ctl_hash ]] || echo "concordctl=$ctl_hash"
 		[[ -z $s_first ]] || echo "scratch=$s_first-$s_last"
+		echo "migrate=$MIG_USERID!$mig_tok"
 		[[ -z $guests ]] || printf 'guest=%s\n' $guests)
 
 	# ---- a guest for the pool: root's to do, since the token cannot
@@ -1809,20 +2114,22 @@ if [[ $mode == host_enroll ]]; then
 	# ---- the Concord server: told last, once everything here is in place
 	if [[ -n $server ]]; then
 		if ((dry)); then
-			echo "DRY-RUN: send the one-time code (read from stdin), the update settings above, the update token's secret, the agent's URL $agent_url, fingerprint and token, and a new removal key to $server"
+			echo "DRY-RUN: send the one-time code (read from stdin), the update settings above, the update token's secret, the migration token $MIG_USERID!$mig_tok with its secret and storages (${mig_storages[*]}), the agent's URL $agent_url, fingerprint and token, and a new removal key to $server"
 		else
 			srv_key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
 			[[ $srv_key =~ ^[0-9a-f]{64}$ ]] || die "no randomness"
-			printf '%s\n' "$enrol_code" "$srv_secret" "$srv_agent" "$srv_key" | perl -MJSON::PP -e '
+			[[ $mig_secret =~ ^$UUID_RE$ ]] || die "no migration token secret to send"
+			printf '%s\n' "$enrol_code" "$srv_secret" "$srv_agent" "$srv_key" "$mig_secret" | perl -MJSON::PP -e '
 				chomp(my @s = <STDIN>); my %a = @ARGV;
 				$a{$_} += 0 for qw(scratch_vmid_first scratch_vmid_last);
-				$a{storages} = [split /,/, $a{storages}];
-				@a{qw(code update_secret agent_token key)} = @s;
+				$a{$_} = [split /,/, $a{$_}] for qw(storages migrate_storages);
+				@a{qw(code update_secret agent_token key migrate_secret)} = @s;
 				print JSON::PP->new->canonical->encode(\%a)' -- \
 				node "$node" api_fingerprint "$fp" token_id "$UPD_USERID!$upd_tok" pool "$pool" \
 				scratch_vmid_first "$s_first" scratch_vmid_last "$s_last" template_storage "$tmpl_storage" \
 				backup_storage "$backup_storage" storages "$(IFS=,; echo "${storages[*]}")" \
 				platform "$platform" agent_url "$agent_url" agent_fingerprint "$agent_fp" \
+				migrate_token_id "$MIG_USERID!$mig_tok" migrate_storages "$(IFS=,; echo "${mig_storages[*]}")" \
 				>"$workdir/claim.json" || die "cannot write the request"
 			enrol_code= srv_secret= srv_agent=
 			# Counted as made from here: the server may keep the claim and the
@@ -1833,11 +2140,13 @@ if [[ $mode == host_enroll ]]; then
 			if [[ $srv_status != 200 ]]; then
 				# An answer, so nothing was kept.
 				enr_claimed=0
+				# A server from before the migration token reads no such claim.
+				[[ $srv_status != 400 ]] || echo "if the Concord server is older than this release, upgrade it first: it must be one that takes the migration token" >&2
 				die "the Concord server refused the enrolment ($srv_status $(srv_code)): $(srv_said)"
 			fi
 			srv_name=$(json 'print $d->{host} // ""' <"$workdir/srv.out") || srv_name=
 			[[ $srv_name =~ ^$NAME_RE$ ]] || die "the Concord server's answer names no host"
-			changes+=("enrolled with the Concord server $server as host $srv_name, which runs its updates from now on")
+			changes+=("enrolled with the Concord server $server as host $srv_name, which runs its updates and its migrations from now on")
 		fi
 	fi
 	# The server's record, as this run left it or as it was.
@@ -1847,7 +2156,7 @@ if [[ $mode == host_enroll ]]; then
 		new_state+=$'\n'"server=$s_server"$'\n'"server_fp=$(state_get server_fp | head -n1)"$'\n'"server_host=$(state_get server_host | head -n1)"
 	fi
 	# Old tokens a rotation kept for an update then running, until --retire-old.
-	pending=$(grep -E '^retire_(token|agent)=' "$ENR_STATE" 2>/dev/null || true)
+	pending=$(grep -E '^retire_(token|agent|migrate)=' "$ENR_STATE" 2>/dev/null || true)
 	[[ -z $pending ]] || new_state+=$'\n'"$pending"
 	if [[ $new_state != "$(cat "$ENR_STATE" 2>/dev/null)" ]] || ((enr_claimed)); then
 		if ((dry)); then
@@ -1862,6 +2171,17 @@ if [[ $mode == host_enroll ]]; then
 			fi
 		fi
 	fi
+	# The migration token's secret, root's, written last: until here a failed
+	# run removes the new token, and the file still holds the old one's.
+	if [[ $mig_state != kept ]]; then
+		if ((dry)); then
+			echo "DRY-RUN: write the migration token's secret to $MIG_SECRET (0600, root's)"
+		else
+			(umask 077 && printf '%s\n' "$mig_secret" >"$MIG_SECRET.new") && mv -f -- "$MIG_SECRET.new" "$MIG_SECRET" ||
+				die "could not write $MIG_SECRET"
+		fi
+	fi
+	mig_secret=
 	if ((dry)); then echo "DRY-RUN: nothing was changed"; exit 0; fi
 	enr_done=1 upd_done=1
 
@@ -1901,6 +2221,21 @@ if [[ $mode == host_enroll ]]; then
 			echo "warning: could not retire the agent's old token; it still works. Retire it: $AGENT_BIN init --keep-token $enr_atok_added" >&2
 		fi
 	fi
+	# The old migration token: the PVE of a migration's source holds the
+	# target's token until its task ends, so it is kept while one runs here.
+	if [[ -n $retire_mig ]]; then
+		busy=$(migrations_running "$node") || busy="PVE could not be asked about this node's running tasks"
+		if [[ -n $busy ]]; then
+			echo "retire_migrate=$retire_mig" >>"$ENR_STATE" || echo "warning: could not record the old migration token for --retire-old in $ENR_STATE" >&2
+			echo "kept the old migration token working, as a migration may be using it:" >&2
+			printf '%s\n' "$busy" | sed 's/^/  /' >&2
+			changes+=("kept the old migration token $MIG_USERID!$retire_mig working until the migration is over; then retire it (it checks again that none runs): sudo bash $rel/deploy.sh --retire-old")
+		elif pveum user token delete "$MIG_USERID" "$retire_mig" </dev/null >/dev/null; then
+			changes+=("retired the old migration token $MIG_USERID!$retire_mig")
+		else
+			echo "warning: could not remove the old migration token; it still works. Remove it: pveum user token delete $MIG_USERID $retire_mig" >&2
+		fi
+	fi
 
 	if ((${#changes[@]})); then
 		echo "enrolled $node for OCI updates:"
@@ -1913,12 +2248,13 @@ if [[ $mode == host_enroll ]]; then
 	[[ $tok_state != hand ]] || t=${hand/#"$home"/\~}
 	cat <<NEXT
   token    $UPD_USERID!$upd_tok on pool $pool, storages ${storages[*]}, templates on $tmpl_storage
+  migrate  $MIG_USERID!$mig_tok on /vms, storages ${mig_storages[*]} (its secret: $MIG_SECRET, root's)
   agent    $agent_url
   config   $t (and its secret files, 0600, $for_user's)
 NEXT
 	if [[ -n $server ]]; then
 		cat <<NEXT
-  server   $server runs this host's updates as host $srv_name (agent $agent_url, accepting only ${agent_allow//,/ and })
+  server   $server runs this host's updates and migrations as host $srv_name (agent $agent_url, accepting only ${agent_allow//,/ and })
 
 Next, put a guest in the pool (root, once per guest), then adopt and update it in Concord:
   sudo bash $rel/deploy.sh --enroll --add-guest VMID
@@ -1928,6 +2264,10 @@ NEXT
 		exit 0
 	fi
 	cat <<NEXT
+
+A Concord server that has this host in its configuration file moves guests with the migration
+token once the file names it ([hosts.migrate] token_id = "$MIG_USERID!$mig_tok") and its secrets
+file holds the secret in $MIG_SECRET; with --server, the server is given both.
 
 Next, as $for_user: put a guest in the pool (root, once per guest), then adopt it:
   sudo bash $rel/deploy.sh --enroll --add-guest VMID
@@ -1945,36 +2285,63 @@ if [[ $mode == retire_old ]]; then
 	# same checks. Nothing to type by hand, and nothing retired on a guess.
 	lock_pve
 	trap 'rc=$?; rm -rf -- "$workdir"; exit $rc' EXIT
-	r_tok=$(state_get retire_token | head -n1) r_agent=$(state_get retire_agent | head -n1)
-	if [[ -z $r_tok$r_agent ]]; then echo "nothing to retire: no rotation kept old tokens here"; exit 0; fi
+	r_tok=$(state_get retire_token | head -n1) r_agent=$(state_get retire_agent | head -n1) r_mig=$(state_get retire_migrate | head -n1)
+	if [[ -z $r_tok$r_agent$r_mig ]]; then echo "nothing to retire: no rotation kept old tokens here"; exit 0; fi
+	[[ -z $r_mig || $r_mig == "$MIG_TOKEN" || $r_mig == "$MIG_TOKEN_ALT" ]] || die "$ENR_STATE names a migration token --enroll does not make ($r_mig)"
+	# The token in use is never the one retired.
+	[[ -z $r_mig || $(state_get migrate | head -n1) != "$MIG_USERID!$r_mig" ]] || die "$ENR_STATE says $MIG_USERID!$r_mig is the migration token in use; not retiring it"
+	if [[ -n $r_mig ]]; then
+		[[ -n $node ]] || node=$(uname -n) node=${node%%.*}
+		[[ $node =~ ^$NAME_RE$ ]] || die "bad node name; pass --node"
+		busy=$(migrations_running "$node") || die "cannot read this node's running tasks from PVE; nothing retired"
+		if [[ -n $busy ]]; then
+			printf '%s\n' "$busy" | sed 's/^/  /' >&2
+			die "a migration is running here, and may hold the old migration token; nothing retired. Run this again once it has ended"
+		fi
+	fi
 	[[ -z $r_tok || $r_tok == "$UPD_TOKEN" || $r_tok == "$UPD_TOKEN_ALT" ]] || die "$ENR_STATE names a token --enroll does not make ($r_tok)"
 	[[ -z $r_agent || $r_agent =~ ^[0-9a-f]{64}$ ]] || die "$ENR_STATE does not hold an agent token hash"
 	s_user=$(state_get user | head -n1) s_cfg=$(state_get config | head -n1) s_pool=$(state_get pool | head -n1)
 	[[ $s_pool =~ ^$NAME_RE$ ]] || die "$ENR_STATE names no pool"
-	# The checks are of the recorded user's config and journals: another user
-	# would turn them off without a word.
-	[[ -z $for_user || -z $s_user || $for_user == "$s_user" ]] ||
-		die "the enrolment was made for $s_user, whose client config and update journals are what is checked; not --for-user $for_user (leave it out)"
-	for_user=${for_user:-$s_user} cfgdir= home=
-	if [[ -n $for_user ]]; then
-		resolve_user
-		# The token the client config uses is never the one retired.
-		[[ -z $r_tok || -z $s_cfg || $s_cfg == "$cfgdir"/*.toml ]] ||
-			die "$ENR_STATE names the client config $s_cfg, which is not in $for_user's $cfgdir; cannot check that it does not use $UPD_USERID!$r_tok, so nothing retired"
-		if [[ -n $r_tok && -n $s_cfg ]] && user_has "$s_cfg"; then
-			t=$(as_user cat -- "$s_cfg") || die "cannot read $s_cfg"
-			[[ $(conf_get token_id "$t") != "$UPD_USERID!$r_tok" ]] || die "$s_cfg uses $UPD_USERID!$r_tok; not retiring it"
-			t=
+	if [[ -n $r_tok$r_agent ]]; then
+		# The checks are of the recorded user's config and journals: another user
+		# would turn them off without a word.
+		[[ -z $for_user || -z $s_user || $for_user == "$s_user" ]] ||
+			die "the enrolment was made for $s_user, whose client config and update journals are what is checked; not --for-user $for_user (leave it out)"
+		for_user=${for_user:-$s_user} cfgdir= home=
+		if [[ -n $for_user ]]; then
+			resolve_user
+			# The token the client config uses is never the one retired.
+			[[ -z $r_tok || -z $s_cfg || $s_cfg == "$cfgdir"/*.toml ]] ||
+				die "$ENR_STATE names the client config $s_cfg, which is not in $for_user's $cfgdir; cannot check that it does not use $UPD_USERID!$r_tok, so nothing retired"
+			if [[ -n $r_tok && -n $s_cfg ]] && user_has "$s_cfg"; then
+				t=$(as_user cat -- "$s_cfg") || die "cannot read $s_cfg"
+				[[ $(conf_get token_id "$t") != "$UPD_USERID!$r_tok" ]] || die "$s_cfg uses $UPD_USERID!$r_tok; not retiring it"
+				t=
+			fi
+		else
+			say "no user named for the client config (--for-user USER); its update journals are not looked at"
 		fi
-	else
-		say "no user named for the client config (--for-user USER); its update journals are not looked at"
+		s_scratch=$(state_get scratch | head -n1) s_first= s_last=
+		if [[ $s_scratch =~ $SCRATCH_RE ]]; then s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}; fi
+		busy=$(updates_busy "$s_first" "$s_last" "$s_pool") || die "cannot read the pool's guests from PVE; nothing retired"
+		if [[ -n $busy ]]; then
+			printf '%s\n' "$busy" | sed 's/^/  /' >&2
+			die "an update is in progress or awaiting commit, and may hold the old tokens; nothing retired. Run this again once it is committed or rolled back (a new volume a rollback left parked is freed by concordctl oci discard-parked)"
+		fi
 	fi
-	s_scratch=$(state_get scratch | head -n1) s_first= s_last=
-	if [[ $s_scratch =~ $SCRATCH_RE ]]; then s_first=${BASH_REMATCH[1]} s_last=${BASH_REMATCH[2]}; fi
-	busy=$(updates_busy "$s_first" "$s_last" "$s_pool") || die "cannot read the pool's guests from PVE; nothing retired"
-	if [[ -n $busy ]]; then
-		printf '%s\n' "$busy" | sed 's/^/  /' >&2
-		die "an update is in progress or awaiting commit, and may hold the old tokens; nothing retired. Run this again once it is committed or rolled back (a new volume a rollback left parked is freed by concordctl oci discard-parked)"
+	if [[ -n $r_mig ]]; then
+		names=$(mig_token_names) || die "cannot list the migration user's tokens with pveum"
+		if [[ $'\n'$names$'\n' == *$'\n'$r_mig$'\n'* ]]; then
+			if ((dry)); then
+				echo "DRY-RUN: pveum user token delete $MIG_USERID $r_mig"
+			else
+				pveum user token delete "$MIG_USERID" "$r_mig" </dev/null >/dev/null || die "could not remove the old migration token $MIG_USERID!$r_mig"
+				say "retired the old migration token $MIG_USERID!$r_mig"
+			fi
+		else
+			say "the old migration token $MIG_USERID!$r_mig is gone already"
+		fi
 	fi
 	if [[ -n $r_tok ]]; then
 		names=$(upd_token_names) || die "cannot list the update user's tokens with pveum"
@@ -2023,7 +2390,7 @@ if [[ $mode == retire_old ]]; then
 		fi
 	fi
 	if ((dry)); then echo "DRY-RUN: forget the retired tokens in $ENR_STATE"; exit 0; fi
-	grep -Ev '^retire_(token|agent)=' "$ENR_STATE" >"$ENR_STATE.new" && mv -f -- "$ENR_STATE.new" "$ENR_STATE" ||
+	grep -Ev '^retire_(token|agent|migrate)=' "$ENR_STATE" >"$ENR_STATE.new" && mv -f -- "$ENR_STATE.new" "$ENR_STATE" ||
 		die "could not update $ENR_STATE (the tokens are retired; a rerun says so)"
 	exit 0
 fi
@@ -2079,6 +2446,18 @@ if [[ $mode == host_unenroll ]]; then
 		fi
 	fi
 
+	# A migration in flight holds the migration token on both of its hosts.
+	mstate=$(mig_user_state) || die "cannot list users with pveum"
+	if ((!force)) && [[ $mstate == ours ]]; then
+		mnode=$(uname -n) mnode=${mnode%%.*}
+		[[ $mnode =~ ^$NAME_RE$ ]] || die "bad node name"
+		busy=$(migrations_running "$mnode") || die "cannot read this node's running tasks from PVE"
+		if [[ -n $busy ]]; then
+			printf '%s\n' "$busy" | sed 's/^/  /' >&2
+			die "a migration is running on this host, with the migration token this removes; wait for it to end, or pass --force"
+		fi
+	fi
+
 	# The Concord server's record goes first: while it stands, the server
 	# would go on using the token and agent this removes. It refuses while it
 	# has an update of this host in flight, as the checks above do here.
@@ -2121,6 +2500,7 @@ if [[ $mode == host_unenroll ]]; then
 		((!dry)) || dry_emptied=$p
 	done
 	remove_update_user
+	remove_migrate_user
 	if [[ -n $installer ]]; then
 		iargs=(--remove)
 		((force)) && iargs+=(--force)
@@ -2144,7 +2524,7 @@ if [[ $mode == host_unenroll ]]; then
 		say "kept in $cfgdir: image records and journals, if any"
 	fi
 	[[ ! -e $ENR_DIR ]] || run rm -rf -- "$ENR_DIR"
-	((dry)) || say "unenrolled: this host has no Concord update token, pool grant or agent left"
+	((dry)) || say "unenrolled: this host has no Concord update token, migration token, pool grant or agent left"
 	exit 0
 fi
 

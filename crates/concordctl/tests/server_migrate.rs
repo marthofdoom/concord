@@ -129,6 +129,7 @@ async fn start(target_free: u64) -> Server {
             agents: None,
             api_ip: None,
             remote: Err("no migration token in this test".into()),
+            enrolled: None,
         },
         MigHost {
             name: "h2".into(),
@@ -138,6 +139,7 @@ async fn start(target_free: u64) -> Server {
             agents: None,
             api_ip: None,
             remote: Err("no migration token in this test".into()),
+            enrolled: None,
         },
     ];
     let state = MigrateState {

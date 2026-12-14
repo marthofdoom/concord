@@ -104,6 +104,13 @@ pub struct MigrateTarget {
     pub token_id: String,
     /// The bridge on the target that every source bridge is mapped to.
     pub bridge: String,
+    /// The node's scratch token for the harness's own calls there (making,
+    /// checking and cleaning up scratch guests), when `token_file` holds
+    /// another token: the migration token `deploy.sh --enroll` makes, which
+    /// is what a real target is reached with and is no scratch token. Same
+    /// shape and rules as `token_file`; without it `token_file` is both.
+    #[serde(default)]
+    pub side_token_file: Option<PathBuf>,
 }
 
 /// A `target-endpoint` value for the configured migrate target. It holds the
@@ -280,7 +287,10 @@ impl HarnessConfig {
             .ok_or_else(|| cfg_err("no [migrate_target] is configured"))?;
         let side = HarnessConfig {
             endpoint: t.node.clone(),
-            token_file: t.token_file.clone(),
+            token_file: t
+                .side_token_file
+                .clone()
+                .unwrap_or_else(|| t.token_file.clone()),
             migrate_target: None,
             ..self.clone()
         };

@@ -935,6 +935,16 @@ Two things PVE does make step 4 necessary:
   `scratch-acl.sh --migrate-target` grants them again. The script keeps the
   existing token and writes nothing, but still refuses a `TOKEN_OUT` that
   exists, so name a path that does not.
+- **The target reached with the token `deploy.sh --enroll` makes.** That is
+  how a real target is reached, and it is no scratch token (it holds its role
+  on `/vms`), so the harness cannot use it for its own calls there. Set
+  `token_file` and `token_id` in `[migrate_target]` to the enrolled migration
+  token (user `concord-migrate`, token `migrate`; a 0600 file holding `ID=SECRET` made
+  from `/var/lib/concord-enroll/migrate.secret` on the node) and
+  `side_token_file` to the node's scratch token: the guard still lets the
+  source name only that node, token id, VMID range and bridge, the harness
+  makes, checks and removes guests on the target with the scratch token, and
+  Proxmox on the target runs the incoming migration as the enrolled one.
 
 The `--migrate-target` grants stay on a node until `scratch-acl.sh --remove`.
 

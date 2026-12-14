@@ -1,0 +1,171 @@
+{
+    "data": {
+        "/": {
+            "Sys.Audit": 0,
+            "Sys.Incoming": 0
+        },
+        "/sdn/zones/localnetwork": {
+            "SDN.Use": 1
+        },
+        "/sdn/zones/localnetwork/vmbr0": {
+            "SDN.Use": 1
+        },
+        "/storage/concord-scratch": {
+            "Datastore.AllocateSpace": 1
+        },
+        "/vms": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9180": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9181": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9182": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9183": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9184": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9185": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9186": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9187": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9188": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        },
+        "/vms/9189": {
+            "VM.Allocate": 1,
+            "VM.Audit": 1,
+            "VM.Config.CDROM": 1,
+            "VM.Config.CPU": 1,
+            "VM.Config.Cloudinit": 1,
+            "VM.Config.Disk": 1,
+            "VM.Config.HWType": 1,
+            "VM.Config.Memory": 1,
+            "VM.Config.Network": 1,
+            "VM.Config.Options": 1,
+            "VM.Migrate": 1,
+            "VM.PowerMgmt": 1
+        }
+    }
+}

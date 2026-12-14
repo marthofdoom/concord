@@ -8,6 +8,11 @@
 //! keeps anything, keeps them in the state store, and turns the host's
 //! updates on without a restart.
 //!
+//! The same claim carries the host's migration token (CON-12), which
+//! `deploy.sh --enroll` makes beside the update token: it is checked with
+//! itself for exactly the grants `deploy.sh` makes, and kept with the
+//! enrolment or not at all. A `deploy.sh` from before it sends none.
+//!
 //! Why a code and not an admin's login typed on the host: the code can do one
 //! thing, for one named host, once, for a few minutes, and is worth nothing
 //! afterwards; a password typed on a host would be every power an admin has,
@@ -32,7 +37,7 @@ use concord_core::HostKind;
 use concord_harness::HarnessConfig;
 use concord_oci::update::{BindAgent, HttpAgent};
 use concord_pve::{ApiToken, Fingerprint, HttpPveClient, Permissions, PveApi, Secret};
-use concord_store::Enrolment;
+use concord_store::{Enrolment, MigrateToken};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -78,6 +83,30 @@ const POOL_PRIVS: &[&str] = &[
 const STORE_PRIVS: &[&str] = &["Datastore.AllocateSpace", "Datastore.Audit"];
 const TMPL_PRIVS: &[&str] = &["Datastore.AllocateTemplate", "Datastore.Audit"];
 const NODE_PRIVS: &[&str] = &["Sys.AccessNetwork"];
+/// The migration user `deploy.sh --enroll` makes, and its two token names.
+const MIGRATE_USER: &str = concat!("concord-migrate", "@", "pve");
+const MIGRATE_TOKENS: [&str; 2] = ["migrate", "migrate2"];
+/// What `deploy.sh` grants that user (keep in step with its `MIG_*_PRIVS`):
+/// on `/vms`, on `/` without propagation, on each migration storage, and on
+/// PVE's zone of plain bridges.
+const MIG_VMS_PRIVS: &[&str] = &[
+    "VM.Allocate",
+    "VM.Audit",
+    "VM.Config.CDROM",
+    "VM.Config.CPU",
+    "VM.Config.Cloudinit",
+    "VM.Config.Disk",
+    "VM.Config.HWType",
+    "VM.Config.Memory",
+    "VM.Config.Network",
+    "VM.Config.Options",
+    "VM.Migrate",
+    "VM.PowerMgmt",
+];
+const MIG_ROOT_PRIVS: &[&str] = &["Sys.Audit", "Sys.Incoming"];
+const MIG_STORE_PRIVS: &[&str] = &["Datastore.AllocateSpace"];
+const MIG_NET_PRIVS: &[&str] = &["SDN.Use"];
+const MIG_NET_PATH: &str = "/sdn/zones/localnetwork";
 /// What stands in the guest's place in the running map while its host's
 /// enrolment changes: no job or claim starts then.
 pub(crate) const ENROLLING: &str = "enrolment";
@@ -668,6 +697,28 @@ struct ClaimBody {
     agent_token: Zeroizing<String>,
     /// The host keeps it to remove this enrolment; the server, its hash.
     key: Zeroizing<String>,
+    /// The migration token `deploy.sh --enroll` makes, its secret, and the
+    /// storages it is granted on. All three or none: a `deploy.sh` from
+    /// before the migration token sends none, and the host then has no
+    /// migration token here.
+    #[serde(default)]
+    migrate_token_id: Option<String>,
+    #[serde(default)]
+    migrate_secret: Option<Zeroizing<String>>,
+    #[serde(default)]
+    migrate_storages: Option<Vec<String>>,
+}
+
+/// PVE makes token secrets as UUIDs, and the client takes nothing else.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }
 
 /// Positions only: the parser's own text can quote what was sent.
@@ -725,17 +776,34 @@ fn check_form(c: &ClaimBody) -> Result<(), Rej> {
             "the scratch VMIDs must be ascending, from 100 up, and at most {MAX_SCRATCH} wide"
         ))));
     }
-    // PVE makes token secrets as UUIDs, and the client takes nothing else.
-    let uuid = c.update_secret.len() == 36
-        && c.update_secret.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        });
-    if !uuid {
+    if !is_uuid(&c.update_secret) {
         return Err(Box::new(bad("`update_secret` is not a PVE token secret")));
+    }
+    match (&c.migrate_token_id, &c.migrate_secret, &c.migrate_storages) {
+        (None, None, None) => {}
+        (Some(id), Some(secret), Some(storages)) => {
+            if ApiToken::parse_full_id(id).is_err() {
+                return Err(Box::new(bad(
+                    "`migrate_token_id` is not USER@REALM!TOKENID",
+                )));
+            }
+            if !is_uuid(secret) {
+                return Err(Box::new(bad("`migrate_secret` is not a PVE token secret")));
+            }
+            if storages.is_empty()
+                || storages.len() > MAX_STORAGES
+                || !storages.iter().all(|s| name_ok(s))
+            {
+                return Err(Box::new(bad(format!(
+                    "`migrate_storages` must name 1 to {MAX_STORAGES} PVE storages"
+                ))));
+            }
+        }
+        _ => {
+            return Err(Box::new(bad(
+                "`migrate_token_id`, `migrate_secret` and `migrate_storages` go together",
+            )))
+        }
     }
     if !(16..=256).contains(&c.agent_token.len())
         || !c
@@ -780,14 +848,18 @@ async fn claim(State(oci): State<Arc<Oci>>, peer: Option<Extension<Peer>>, raw: 
         code: Some((key, code)),
     };
     match enrol(&oci, &host, &by, c).await {
-        Ok(replaced) => {
+        Ok(Enrolled {
+            replaced,
+            migration,
+        }) => {
             taken.code = None;
-            tracing::info!(target: "audit", user = %by, action = "enrol", %host, from = ?from, replaced, "enrol");
+            tracing::info!(target: "audit", user = %by, action = "enrol", %host, from = ?from, replaced, migration, "enrol");
             Json(json!({
                 "host": host,
                 "updates_enabled": true,
                 "source": UpdatesFrom::Enrolled,
                 "replaced": replaced,
+                "migration": migration,
             }))
             .into_response()
         }
@@ -801,8 +873,7 @@ async fn claim(State(oci): State<Arc<Oci>>, peer: Option<Extension<Peer>>, raw: 
     }
 }
 
-/// `Ok(true)` when an earlier enrolment of the host was replaced.
-async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Rej> {
+async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<Enrolled, Rej> {
     check_form(&c)?;
     let _one = oci.enrol.change.lock().await;
     let Some(h) = oci.host_config(host) else {
@@ -874,6 +945,17 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
         .hold(host, &c.node, before.is_some())
         .map_err(|why| Box::new(coded(StatusCode::CONFLICT, "update_in_progress", why)))?;
     let storages = c.storages;
+    // `check_form` let these through only all together.
+    let migrate = match (c.migrate_token_id, c.migrate_secret, c.migrate_storages) {
+        (Some(token_id), Some(secret), Some(storages)) => Some(MigrateToken {
+            host: host.to_string(),
+            token_id,
+            secret,
+            storages,
+            enrolled_at: now(),
+        }),
+        _ => None,
+    };
     let e = Enrolment {
         host: host.to_string(),
         node: c.node,
@@ -894,12 +976,18 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
     };
     let refused = |code: &str, why: String| coded(StatusCode::UNPROCESSABLE_ENTITY, code, why);
     token_is_concords(&e.token_id).map_err(|why| refused("wrong_token", why))?;
+    if let Some(m) = &migrate {
+        migrate_token_is_concords(&m.token_id).map_err(|why| refused("wrong_token", why))?;
+    }
     let checked = async {
         let updater = oci
             .updater_for(&e)
             .await
             .map_err(|why| Box::new(refused("refused", why)))?;
         verify(h, &e, &storages).await?;
+        if let Some(m) = &migrate {
+            verify_migrate(h, m).await?;
+        }
         Ok::<_, Rej>(updater)
     };
     let updater = tokio::time::timeout(VERIFY_BUDGET, checked)
@@ -908,14 +996,14 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
             refused(
                 "verify_timeout",
                 format!(
-                    "checking the update token and the agent took longer than {} s",
+                    "checking the tokens and the agent took longer than {} s",
                     VERIFY_BUDGET.as_secs()
                 ),
             )
         })??;
     // Nothing is awaited from here to the swap.
     oci.store
-        .put_enrolment(&e)
+        .put_enrolment_with_migrate(&e, migrate.as_ref())
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some(slot) = oci.slot(host) {
         *lock(&slot.state) = super::Slot {
@@ -923,7 +1011,152 @@ async fn enrol(oci: &Oci, host: &str, by: &str, c: ClaimBody) -> Result<bool, Re
             from: UpdatesFrom::Enrolled,
         };
     }
-    Ok(before.is_some())
+    Ok(Enrolled {
+        replaced: before.is_some(),
+        migration: migrate.is_some(),
+    })
+}
+
+/// What a claim that was kept did.
+struct Enrolled {
+    /// An earlier enrolment of the host was replaced.
+    replaced: bool,
+    /// The host sent a migration token, which was checked and kept.
+    migration: bool,
+}
+
+/// The migration token works from where the server runs, at the address and
+/// pin the server has for the host, and holds what `deploy.sh` grants it and
+/// nothing else.
+async fn verify_migrate(h: &HostConfig, m: &MigrateToken) -> Result<(), Rej> {
+    let refused = |code: &str, why: String| coded(StatusCode::UNPROCESSABLE_ENTITY, code, why);
+    let (user, id) =
+        ApiToken::parse_full_id(&m.token_id).map_err(|w| refused("refused", w.to_string()))?;
+    let pve = HttpPveClient::new(
+        h.api_url.clone(),
+        ApiToken::new(user, id, Secret::new(m.secret.to_string())),
+        h.fingerprint,
+        VERIFY_TIMEOUT,
+    )
+    .map_err(|w| refused("refused", w.to_string()))?;
+    let perms = pve.permissions(None).await.map_err(|w| {
+        refused(
+            "token_refused",
+            format!(
+                "the server could not use the migration token at {}: {w}",
+                h.api_url
+            ),
+        )
+    })?;
+    check_migrate_privileges(&perms, &m.storages)
+        .map_err(|(code, why)| Box::new(refused(code, why)))
+}
+
+/// Only the migration token `deploy.sh --enroll` makes is taken, as for the
+/// update token.
+fn migrate_token_is_concords(token_id: &str) -> Result<(), String> {
+    match token_id.split_once('!') {
+        Some((user, name)) if user == MIGRATE_USER && MIGRATE_TOKENS.contains(&name) => Ok(()),
+        _ => Err(format!(
+            "the token {token_id} is not the migration token deploy.sh --enroll makes ({MIGRATE_USER}!{})",
+            MIGRATE_TOKENS.join(" or !")
+        )),
+    }
+}
+
+/// The migration token's privileges, as PVE reports them for it, against
+/// what `deploy.sh` grants. Required: the guest role on `/vms`, `Sys.Audit`
+/// and `Sys.Incoming` on `/`, `Datastore.AllocateSpace` on every storage the
+/// host names, `SDN.Use` on the zone of plain bridges. Allowed, and nothing
+/// else anywhere: those, the guest role on any `/vms/N` and the network role
+/// on anything under that zone, which is where a propagating grant shows
+/// (PVE lists every path some ACL or pool names, RPCEnvironment.pm
+/// `get_effective_permissions`). In particular nothing on `/nodes` or on a
+/// storage the host did not name: the grant on `/` must not propagate, or
+/// `Sys.Audit` would open every node and every user's task logs to it.
+fn check_migrate_privileges(
+    p: &Permissions,
+    storages: &[String],
+) -> Result<(), (&'static str, String)> {
+    let mut need = vec![
+        ("/vms".to_string(), MIG_VMS_PRIVS),
+        ("/".to_string(), MIG_ROOT_PRIVS),
+        (MIG_NET_PATH.to_string(), MIG_NET_PRIVS),
+    ];
+    need.extend(
+        storages
+            .iter()
+            .map(|s| (format!("/storage/{s}"), MIG_STORE_PRIVS)),
+    );
+    let mut missing = Vec::new();
+    for (path, privs) in need {
+        missing.extend(
+            privs
+                .iter()
+                .filter(|p2| !p.has(&path, p2))
+                .map(|p2| format!("{p2} on {path}")),
+        );
+    }
+    let mut extra = Vec::new();
+    for (path, privs) in &p.0 {
+        let allowed: &[&str] = if path == "/" {
+            MIG_ROOT_PRIVS
+        } else if path == "/vms"
+            || path
+                .strip_prefix("/vms/")
+                .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n.to_string() == v))
+        {
+            MIG_VMS_PRIVS
+        } else if path == MIG_NET_PATH
+            || path
+                .strip_prefix(MIG_NET_PATH)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            MIG_NET_PRIVS
+        } else if path
+            .strip_prefix("/storage/")
+            .is_some_and(|s| storages.iter().any(|x| x == s))
+        {
+            MIG_STORE_PRIVS
+        } else {
+            &[]
+        };
+        extra.extend(
+            privs
+                .keys()
+                .filter(|p2| !allowed.contains(&p2.as_str()))
+                .map(|p2| format!("{p2} on {path}")),
+        );
+    }
+    let list = |mut v: Vec<String>| {
+        let n = v.len();
+        v.truncate(8);
+        let more = if n > 8 {
+            format!(" and {} more", n - 8)
+        } else {
+            String::new()
+        };
+        format!("{}{more}", v.join(", "))
+    };
+    if !extra.is_empty() {
+        return Err((
+            "token_too_wide",
+            format!(
+                "the migration token holds more than migrations need ({}); it comes from an ACL for {MIGRATE_USER} or a group it is in, besides the ones deploy.sh --enroll makes (on /vms, on / without propagation, on its storages and on {MIG_NET_PATH}): remove it, then enrol again",
+                list(extra)
+            ),
+        ));
+    }
+    if !missing.is_empty() {
+        return Err((
+            "token_lacks_privileges",
+            format!(
+                "the migration token lacks what migrations need ({}); rerun deploy.sh --enroll on the host",
+                list(missing)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Both credentials work from where the server runs: the update token at
@@ -1355,6 +1588,105 @@ mod tests {
 
     fn chk(g: serde_json::Value, e: &Enrolment) -> Result<(), (&'static str, String)> {
         check_privileges(&perms(g), e, &storages(), &members())
+    }
+
+    /// The captured answer the integration test's fake PVE gives too.
+    fn migrate_granted() -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/enrolled-migrate-permissions.json"
+        ))
+        .expect("fixture");
+        v["data"].clone()
+    }
+
+    fn mchk(g: serde_json::Value, storages: &[&str]) -> Result<(), (&'static str, String)> {
+        let s: Vec<String> = storages.iter().map(|s| (*s).to_string()).collect();
+        check_migrate_privileges(&perms(g), &s)
+    }
+
+    #[test]
+    fn the_migration_token_must_be_concords_with_exactly_the_migration_grants() {
+        let id = |u: &str, realm: &str, t: &str| format!("{u}@{realm}!{t}");
+        assert!(migrate_token_is_concords(&id("concord-migrate", "pve", "migrate")).is_ok());
+        assert!(migrate_token_is_concords(&id("concord-migrate", "pve", "migrate2")).is_ok());
+        for t in [
+            id("root", "pam", "migrate"),
+            id("concord-update", "pve", "update"),
+            id("concord-migrate", "pve", "other"),
+            id("concord-migrate", "pam", "migrate"),
+            "x".into(),
+        ] {
+            assert!(migrate_token_is_concords(&t).is_err(), "{t}");
+        }
+
+        // What a real PVE reported for a freshly enrolled host passes.
+        const S: &[&str] = &["concord-scratch"];
+        assert_eq!(mchk(migrate_granted(), S), Ok(()));
+
+        // Every privilege deploy.sh grants is required where it grants it.
+        let mut n = 0;
+        for (path, privs) in [
+            ("/", MIG_ROOT_PRIVS),
+            ("/vms", MIG_VMS_PRIVS),
+            ("/storage/concord-scratch", MIG_STORE_PRIVS),
+            (MIG_NET_PATH, MIG_NET_PRIVS),
+        ] {
+            for p in privs {
+                let mut g = migrate_granted();
+                assert!(g[path].as_object_mut().expect(path).remove(*p).is_some());
+                let (code, why) = mchk(g, S).expect_err(p);
+                assert_eq!(code, "token_lacks_privileges", "{p} on {path}");
+                assert!(why.contains(&format!("{p} on {path}")), "{why}");
+                n += 1;
+            }
+        }
+        assert_eq!(n, 16);
+        // A storage the host names and the token holds nothing on.
+        let (code, why) = mchk(migrate_granted(), &["concord-scratch", "tank"]).expect_err("tank");
+        assert_eq!(code, "token_lacks_privileges");
+        assert!(
+            why.contains("Datastore.AllocateSpace on /storage/tank"),
+            "{why}"
+        );
+
+        // Nothing else anywhere. Each of these is one grant too many.
+        for (path, p) in [
+            // The grant on `/` propagating shows on every node and storage.
+            ("/nodes/node1", "Sys.Audit"),
+            ("/", "Sys.Modify"),
+            ("/", "VM.Allocate"),
+            ("/vms", "VM.Console"),
+            ("/vms/9180", "VM.Snapshot"),
+            ("/vms/x", "VM.Audit"),
+            ("/vms/0120", "VM.Audit"),
+            ("/pool/pool1", "VM.Audit"),
+            ("/storage/concord-scratch", "Datastore.Allocate"),
+            ("/storage/concord-scratch", "Datastore.Audit"),
+            ("/storage/other", "Datastore.AllocateSpace"),
+            ("/sdn/zones/localnetwork", "SDN.Allocate"),
+            ("/sdn/zones/localnetwork/vmbr0", "SDN.Audit"),
+            ("/sdn/zones/localnetwork2", "SDN.Use"),
+            ("/sdn/zones/zone1/vnet1", "SDN.Use"),
+            ("/sdn", "SDN.Use"),
+            ("/access", "User.Modify"),
+        ] {
+            let mut g = migrate_granted();
+            if g.get(path).is_none() {
+                g[path] = json!({});
+            }
+            g[path][p] = json!(1);
+            let (code, why) = mchk(g, S).expect_err(path);
+            assert_eq!(code, "token_too_wide", "{p} on {path}");
+            assert!(why.contains(&format!("{p} on {path}")), "{why}");
+        }
+        // Where a propagating grant shows without widening anything: a guest
+        // and a bridge or VLAN under the zone.
+        let mut g = migrate_granted();
+        g["/vms/120"] = g["/vms"].clone();
+        g["/sdn/zones/localnetwork/vmbr1/20"] = json!({"SDN.Use": 1});
+        // A path other ACLs name, on which the token holds nothing.
+        g["/nodes/node1"] = json!({});
+        assert_eq!(mchk(g, S), Ok(()));
     }
 
     #[test]

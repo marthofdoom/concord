@@ -13,8 +13,10 @@ trap 'rm -rf -- "${T:?}" "${CONCORD_TMPFS:?}"' EXIT
 export T CONCORD_TMPFS CONCORD_LOCK_DIR=$T/lock CONCORD_AGENT_ROOT=$T/root SUDO_USER=alice
 realm=pve
 A=PVEAPI; A+=Token; export A   # the scheme, spelled so that no scanner mistakes it for a credential
-u1=concord-update u2=concord-monitor
-export UPD=$u1@$realm MON=$u2@$realm
+u1=concord-update u2=concord-monitor u3=concord-migrate
+export UPD=$u1@$realm MON=$u2@$realm MIG=$u3@$realm
+# PVE's zone for plain bridges, spelled so that no scanner takes it for an estate's name.
+Z=local; Z+=network; export NETPATH=/sdn/zones/$Z
 FP=$(printf 'AB:%.0s' {1..31})AB
 export FP
 mkdir -p "$T/bin" "$T/root/etc/pve" "$T/home/alice"
@@ -61,6 +63,8 @@ curl) url=${*: -1}
 		case ${SRV:-ok} in
 		ok) if [[ $url == */claim ]]; then echo '{"host":"pve1","updates_enabled":true,"source":"enrolled","replaced":false}'; else echo '{"host":"pve1","removed":true}'; fi >"$o"; printf 200 ;;
 		refuse) echo '{"error":"the server could not reach the host agent","code":"agent_unreachable"}' >"$o"; printf 422 ;;
+		# A server from before the migration token: it reads no claim that names one.
+		old) echo '{"error":"the request body is not what this endpoint takes (line 1, column 2)"}' >"$o"; printf 400 ;;
 		busy) echo '{"error":"the update of guest 120 is in progress","code":"update_in_progress"}' >"$o"; printf 409 ;;
 		gone) echo '{"error":"no enrolment with this key","code":"bad_key"}' >"$o"; printf 401 ;;
 		down) exit 7 ;;
@@ -73,8 +77,10 @@ curl) url=${*: -1}
 	fi
 	read -r hdr
 	case $url in
-	*:8006/api2/json/version) x=${hdr#"header = \"Authorization: $A=$UPD!"}; x=${x%\"}; n=${x%%=*}
-		[[ $x != "$hdr" && $n =~ ^[a-z0-9]+$ && -f $D/secret.$n && ${x#*=} == "$(cat "$D/secret.$n")" ]] && printf 200 || printf 401 ;;
+	*:8006/api2/json/version) x=${hdr#"header = \"Authorization: $A=$UPD!"}; pre=secret
+		[[ $x != "$hdr" ]] || { x=${hdr#"header = \"Authorization: $A=$MIG!"}; pre=msecret; }
+		x=${x%\"}; n=${x%%=*}
+		[[ $x != "$hdr" && $n =~ ^[a-z0-9]+$ && -f $D/$pre.$n && ${x#*=} == "$(cat "$D/$pre.$n")" ]] && printf 200 || printf 401 ;;
 	*:8017/v1/binds/0) x=${hdr#'header = "Authorization: Bearer '}; x=${x%\"}
 		[[ $x != "$hdr" && -n $x ]] && grep -qxF -- "$x" "$T/agenttoks" 2>/dev/null && printf 404 || printf 401 ;;
 	*) exit 7 ;;
@@ -82,6 +88,7 @@ curl) url=${*: -1}
 pvesh) case "$2" in
 	/storage) echo '[{"storage":"local"},{"storage":"local-lvm"},{"storage":"tank"}]' ;;
 	/nodes) echo '[{"node":"node1"}]' ;;
+	/nodes/node1/tasks) cat "$D/tasks" 2>/dev/null || echo '[]' ;;
 	/nodes/node1/storage) def='[{"storage":"local","content":"iso,vztmpl,backup","active":1,"enabled":1},{"storage":"local-lvm","content":"rootdir,images","active":1,"enabled":1},{"storage":"tank","content":"rootdir","active":0,"enabled":1}]'
 		echo "${STORAGES:-$def}" ;;
 	/cluster/resources) o=; while read -r v t n; do p=$(pool_of "$v"); o+=",{\"vmid\":$v,\"type\":\"$t\",\"node\":\"$n\"${p:+,\"pool\":\"$p\"}}"; done <"$D/guests"; echo "[${o#,}]" ;;
@@ -92,7 +99,8 @@ pvesh) case "$2" in
 pveum) case "$*" in
 	'user list'*) list "$D/users" userid comment ;;
 	'user add'*) [[ ! -e $D/users/$3 ]] || exit 1; echo "$5" >"$D/users/$3" ;;
-	'user delete'*) rm "$D/users/$3"; rm -f "$D"/secret.*; grep -v " $3 " "$D/acl" >"$D/acl.n" || true; mv "$D/acl.n" "$D/acl" ;;
+	'user delete'*) rm "$D/users/$3"; if [[ $3 == "$MIG" ]]; then rm -f "$D"/msecret.*; else rm -f "$D"/secret.*; fi
+		for a in acl acl0; do grep -v " $3 " "$D/$a" >"$D/acl.n" || true; mv "$D/acl.n" "$D/$a"; done ;;
 	'role list'*) list "$D/roles" roleid privs ;;
 	'role add'*) [[ ! -e $D/roles/$3 ]] || exit 1; echo "$5" >"$D/roles/$3" ;;
 	'role delete'*) rm "$D/roles/$3" ;;
@@ -104,16 +112,20 @@ pveum) case "$*" in
 	'pool modify'*) p=$3 vms=$5
 		if [[ "$*" == *'--delete 1'* ]]; then for v in ${vms//,/ }; do grep -vx "$v" "$D/members-$p" >"$D/m.n" || true; mv "$D/m.n" "$D/members-$p"; done
 		else echo "$vms" >>"$D/members-$p"; fi ;;
-	'acl modify'*) echo "$3 $5 $7" >>"$D/acl" ;;
+	'acl modify'*) echo "$3 $5 $7" >>"$D/acl"; [[ "$*" != *'--propagate 0'* ]] || echo "$3 $5 $7" >>"$D/acl0" ;;
 	'acl list'*) o=; while read -r p u r; do ty=user # real PVE: a group is type group with no "@", a token type token
+			pr=1; ! grep -qxF -- "$p $u $r" "$D/acl0" || pr=0
 			[[ $u != @* ]] || { ty=group; u=${u#@}; }; [[ $u != *'!'* ]] || ty=token
-			o+=",{\"path\":\"$p\",\"ugid\":\"$u\",\"roleid\":\"$r\",\"type\":\"$ty\"}"; done <"$D/acl"; echo "[${o#,}]" ;;
-	'user permissions'*) printf '{"%s":{}}' "$5" ;;
-	'user token add'*) [[ ! -e $D/secret.$5 ]] || exit 1; h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-		s=${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20}; echo "$s" >"$D/secret.$5"; echo "$s" >>"$T/secrets"
+			o+=",{\"path\":\"$p\",\"ugid\":\"$u\",\"roleid\":\"$r\",\"type\":\"$ty\",\"propagate\":$pr}"; done <"$D/acl"; echo "[${o#,}]" ;;
+	'user permissions'*) if [[ $3 == "$MIG" && $5 == "${STRAY:-}" ]]; then printf '{"%s":{"Sys.Audit":1}}' "$5"; else printf '{"%s":{}}' "$5"; fi ;;
+	'user token add'*) pre=secret; [[ $4 != "$MIG" ]] || pre=msecret
+		[[ ! -e $D/$pre.$5 ]] || exit 1; h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+		s=${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20}; echo "$s" >"$D/$pre.$5"; echo "$s" >>"$T/secrets"
 		echo "{\"full-tokenid\":\"$4!$5\",\"value\":\"$s\"}" ;;
-	'user token delete'*) [[ -e $D/secret.$5 ]] || exit 1; rm -f "$D/secret.$5" ;;
+	'user token delete'*) pre=secret; [[ $4 != "$MIG" ]] || pre=msecret
+		[[ -e $D/$pre.$5 ]] || exit 1; rm -f "$D/$pre.$5" ;;
 	'user token list'*) if [[ $4 == "$UPD" ]]; then o=; for f in "$D"/secret.*; do [[ -e $f ]] && o+=",{\"tokenid\":\"${f##*/secret.}\"}"; done; echo "[${o#,}]"
+		elif [[ $4 == "$MIG" ]]; then o=; for f in "$D"/msecret.*; do [[ -e $f ]] && o+=",{\"tokenid\":\"${f##*/msecret.}\"}"; done; echo "[${o#,}]"
 		elif [[ -e $D/montok ]]; then echo '[{"tokenid":"concord-0123abcd","comment":"concord-deploy install=concord run=0123456789abcdef"}]'; else echo '[]'; fi ;;
 	*) exit 1 ;;
 	esac ;;
@@ -158,18 +170,18 @@ release() { # a release directory as downloaded: no executable bits
 reset() {
 	rm -rf -- "${T:?}/db" "${T:?}/log" "${T:?}/root" "${T:?}/home/alice" "${T:?}/secrets" "${T:?}/agenttok" "${T:?}"/srv-*.json
 	mkdir -p "$T/db/users" "$T/db/roles" "$T/db/pools" "$T/root/etc/pve" "$T/home/alice"
-	: >"$T/db/acl"; printf '120 lxc node1\n121 lxc node1\n122 qemu node1\n123 lxc node1\n' >"$T/db/guests"
+	: >"$T/db/acl"; : >"$T/db/acl0"; printf '120 lxc node1\n121 lxc node1\n122 qemu node1\n123 lxc node1\n' >"$T/db/guests"
 	echo 'Sys.Audit,VM.Audit' >"$T/db/roles/PVEAuditor"
 	release
 }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok - $*"; }
 D() { : >"$T/log"; bash "$REL/deploy.sh" "$@" >"$T/out" 2>"$T/err"; }
-U=$UPD
+U=$UPD M=$MIG
 C=$T/home/alice/.config/concord
 R=$T/root
 nothing() { # what a failed, dry or undone run must leave
-	[[ ! -e $T/db/users/$U ]] || fail "user left"
+	[[ ! -e $T/db/users/$U && ! -e $T/db/users/$M ]] || fail "user left"
 	[[ $(ls "$T/db/roles") == PVEAuditor ]] || fail "roles left: $(ls "$T/db/roles")"
 	[[ ! -s $T/db/acl ]] || fail "acl left: $(cat "$T/db/acl")"
 	[[ -z $(ls "$T/db/pools") ]] || fail "pool left"
@@ -211,8 +223,13 @@ want="/pool/concord-update $U ConcordUpdate
 /storage/local-lvm $U ConcordUpdateStore
 /storage/local $U ConcordUpdateStore
 /storage/local $U ConcordUpdateTemplate
-/nodes/node1 $U ConcordUpdateNode"
+/nodes/node1 $U ConcordUpdateNode
+/vms $M ConcordMigrate
+/ $M ConcordMigrateRoot
+/storage/local-lvm $M ConcordMigrateStore
+$NETPATH $M ConcordMigrateNet"
 [[ $(cat "$T/db/acl") == "$want" ]] || fail "grants: $(cat "$T/db/acl")"
+[[ $(cat "$T/db/acl0") == "/ $M ConcordMigrateRoot" ]] || fail "what does not propagate: $(cat "$T/db/acl0")"
 [[ $(stat -c %a "$R/usr/local/sbin/concord-agent") == 755 && $(stat -c %a "$R/usr/local/bin/concordctl") == 755 ]] || fail "binaries not 0755"
 grep -q '^listen = "127.0.0.1:8017"$' "$R/etc/concord-agent/agent.toml" || fail "agent not on loopback"
 for f in node1.toml node1.update.secret node1.agent.token; do [[ $(stat -c %a "$C/$f") == 600 ]] || fail "$f not 0600"; done
@@ -288,7 +305,7 @@ grep -q 'Rerun with --rotate' "$T/err" || fail "no --rotate hint: $(cat "$T/err"
 mkdir -p "$C"; printf 'token_id = "%s!update"\n' "$U" >"$C/mine.toml"
 D --enroll || fail "hand enrolled: $(cat "$T/err")"
 grep -q 'enrolled by hand' "$T/out" && [[ ! -e $C/node1.toml ]] || fail "hand config not kept"
-! grep -Eq 'token (add|delete)' "$T/log" || fail "hand token replaced"
+! grep -Eq "token (add|delete) $U " "$T/log" || fail "hand token replaced"
 rm "$C/mine.toml"
 D --enroll --rotate || fail "rotate: $(cat "$T/err")"
 grep -q 'replaced the update token' "$T/out" && grep -q 'replaced the agent token' "$T/out" || fail "rotate output: $(cat "$T/out")"
@@ -559,6 +576,7 @@ for mode in refuse busy; do
 	SRV=$mode D --enroll "${SV[@]}" --rotate <<<"$CODE" && fail "rotated although the server refused ($mode)"
 	[[ $(cat "$T/db/secret.update") == "$old_sec" && ! -e $T/db/secret.update2 ]] || fail "$mode: the old update token was not left alone, or the new one not removed: $(ls "$T/db")"
 	[[ $(cat "$T/agenttoks") == "$old_tok" ]] || fail "$mode: the agent does not accept exactly its old token again"
+	[[ $(cat "$T/db/msecret.migrate") == "$(cat "$T/state.before/migrate.secret")" && ! -e $T/db/msecret.migrate2 ]] || fail "$mode: the old migration token was not left alone, or the new one not removed"
 	diff -r "$C" "$T/c.before" >/dev/null || fail "$mode: the client files were not put back"
 	diff -r "$R/var/lib/concord-enroll" "$T/state.before" >/dev/null || fail "$mode: the host's record of the server changed"
 	[[ $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print decode_json(<$f>)->{token_id}' "$T/srv-claim.json") == "$U!update2" ]] || fail "$mode: the new token was not what was sent"
@@ -577,7 +595,10 @@ j=$T/srv-claim.json
 grep -qxF "token_id = \"$U!update2\"" "$C/node1.toml" || fail "config does not name the new token"
 grep -q 'retired the old update token' "$T/out" && grep -q "retired the agent's old token" "$T/out" || fail "retirement not reported: $(cat "$T/out")"
 # The retire comes after the claim.
-[[ $(grep -n 'token delete' "$T/log" | cut -d: -f1) -gt $(grep -n 'enrol/claim' "$T/log" | cut -d: -f1) ]] || fail "retired before the claim"
+[[ $(grep -n "token delete $U " "$T/log" | cut -d: -f1) -gt $(grep -n 'enrol/claim' "$T/log" | cut -d: -f1) ]] || fail "retired before the claim"
+[[ $(grep -n "token delete $M " "$T/log" | cut -d: -f1) -gt $(grep -n 'enrol/claim' "$T/log" | cut -d: -f1) ]] || fail "the old migration token was retired before the claim"
+[[ $(v migrate_token_id) == "$M!migrate2" && $(v migrate_secret) == "$(cat "$T/db/msecret.migrate2")" && ! -e $T/db/msecret.migrate ]] || fail "the new migration token was not sent, or the old one not retired"
+[[ $(cat "$R/var/lib/concord-enroll/migrate.secret") == "$(cat "$T/db/msecret.migrate2")" ]] || fail "root's copy is not the new migration token's secret"
 no_secret_shown
 D --enroll "${SV[@]}" --rotate <<<"$CODE" || fail "second rotate: $(cat "$T/err")"
 [[ $(v token_id) == "$U!update" && -e $T/db/secret.update && ! -e $T/db/secret.update2 ]] || fail "a second rotation does not move back to the first name"
@@ -629,7 +650,9 @@ for how in local server; do
 	[[ $(cat "$C/node1.update.secret") == "$(cat "$T/db/secret.update2")" && $(cat "$C/node1.agent.token") == "$new_tok" ]] || fail "$how: client files not on the new tokens"
 	grep -q 'guest 120 of pool concord-update is locked (backup)' "$T/err" || fail "$how: the running update is not named: $(cat "$T/err")"
 	grep -q 'deploy.sh --retire-old' "$T/out" || fail "$how: no --retire-old step shown: $(cat "$T/out")"
-	! grep -q 'token delete' "$T/log" && ! grep -q -- '--keep-token' "$T/log" || fail "$how: retired something while an update ran"
+	! grep -q "token delete $U " "$T/log" && ! grep -q -- '--keep-token' "$T/log" || fail "$how: retired something while an update ran"
+	# The migration token waits for migrations, not updates: none runs, so its old one went.
+	[[ ! -e $T/db/msecret.migrate && -e $T/db/msecret.migrate2 ]] && ! grep -q '^retire_migrate=' "$R/var/lib/concord-enroll/state" || fail "$how: the old migration token was kept although no migration ran"
 	grep -qx 'retire_token=update' "$R/var/lib/concord-enroll/state" &&
 		grep -qx "retire_agent=$(printf '%s' "$new_tok" | sha256sum | cut -d' ' -f1)" "$R/var/lib/concord-enroll/state" || fail "$how: the pending retirement is not recorded"
 	no_secret_shown
@@ -715,5 +738,220 @@ D --enroll "${SV[@]}" <<<"$CODE" || fail "enroll: $(cat "$T/err")"
 [[ $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print join ",", @{decode_json(<$f>)->{storages}}' "$T/srv-claim.json") == local-lvm,local ]] ||
 	fail "storages not sent as a list: $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; print encode_json(decode_json(<$f>)->{storages})' "$T/srv-claim.json")"
 ok "--server: every storage the token is granted on is sent, as a list"
+
+# ---------------------------------------------------- the migration token
+ES=$R/var/lib/concord-enroll
+# The host as an --enroll from before the migration token left it.
+before_migrate() {
+	rm -f "$T/db/users/$M" "$T/db"/msecret.* "$T/db"/roles/ConcordMigrate* "$ES/migrate.secret"
+	for a in acl acl0; do grep -v " $M " "$T/db/$a" >"$T/db/acl.n" || true; mv "$T/db/acl.n" "$T/db/$a"; done
+	sed -i '/^migrate=/d' "$ES/state"
+}
+mig_acl() { grep " $M " "$T/db/acl" || true; }
+
+reset
+D --enroll --dry-run || fail "dry run: $(cat "$T/err")"
+for l in "role add ConcordMigrate --privs VM.Allocate" "role add ConcordMigrateRoot --privs Sys.Audit..Sys.Incoming\$" "role add ConcordMigrateStore --privs Datastore.AllocateSpace\$" "role add ConcordMigrateNet --privs SDN.Use\$" \
+	"acl modify /vms --users $M --roles ConcordMigrate --propagate 1" "acl modify / --users $M --roles ConcordMigrateRoot --propagate 0" \
+	"acl modify /storage/local-lvm --users $M --roles ConcordMigrateStore" "acl modify $NETPATH --users $M --roles ConcordMigrateNet --propagate 1" \
+	"user token add $M migrate --privsep 0" "write the migration token's secret to $ES/migrate.secret"; do
+	grep -q -- "DRY-RUN: .*$l" "$T/out" || fail "dry run does not show: $l: $(grep -i migr "$T/out")"
+done
+nothing
+D --enroll || fail "enroll: $(cat "$T/err")"
+[[ $(cat "$T/db/roles/ConcordMigrate") == VM.Allocate,VM.Audit,VM.Config.CDROM,VM.Config.CPU,VM.Config.Cloudinit,VM.Config.Disk,VM.Config.HWType,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.Migrate,VM.PowerMgmt ]] || fail "the guest role: $(cat "$T/db/roles/ConcordMigrate")"
+[[ $(cat "$T/db/roles/ConcordMigrateRoot") == Sys.Audit,Sys.Incoming && $(cat "$T/db/roles/ConcordMigrateStore") == Datastore.AllocateSpace && $(cat "$T/db/roles/ConcordMigrateNet") == SDN.Use ]] || fail "the other roles"
+[[ $(cat "$T/db/users/$M") =~ ^concord-deploy\ migrate\ run=[0-9a-f]{16}$ ]] || fail "the user's marker: $(cat "$T/db/users/$M")"
+[[ $(stat -c %a "$ES/migrate.secret") == 600 && $(cat "$ES/migrate.secret") == "$(cat "$T/db/msecret.migrate")" ]] || fail "the secret is not root's 0600 copy"
+grep -qx "migrate=$M!migrate" "$ES/state" || fail "state does not name the migration token"
+! grep -rqF -- "$(cat "$T/db/msecret.migrate")" "$C" || fail "the migration secret was given to the user"
+grep -q "migrate  $M!migrate on /vms, storages local-lvm" "$T/out" || fail "summary: $(cat "$T/out")"
+no_secret_shown
+ok "enrol makes the migration user, four roles, its grants (/ without propagation) and token; the secret stays root's"
+
+# The grants are what a rerun expects, each of them.
+cp "$T/db/acl" "$T/acl.good"; cp "$T/db/acl0" "$T/acl0.good"
+for bad in "/nodes/node1 $M ConcordMigrateRoot" "/vms $M PVEAdmin" "/storage/local $M ConcordMigrate"; do
+	echo "$bad" >>"$T/db/acl"
+	D --enroll && fail "accepted the extra grant: $bad"
+	grep -q 'without exactly the grants --enroll makes' "$T/err" || fail "extra grant message: $(cat "$T/err")"
+	cp "$T/acl.good" "$T/db/acl"
+done
+: >"$T/db/acl0"
+D --enroll && fail "accepted the grant on / propagating"
+grep -q 'without exactly the grants --enroll makes' "$T/err" || fail "propagation message: $(cat "$T/err")"
+cp "$T/acl0.good" "$T/db/acl0"; echo "/vms $M ConcordMigrate" >>"$T/db/acl0"
+D --enroll && fail "accepted the grant on /vms not propagating"
+cp "$T/acl0.good" "$T/db/acl0"
+for gone in "/vms $M ConcordMigrate" "/ $M ConcordMigrateRoot" "$NETPATH $M ConcordMigrateNet" "/storage/local-lvm $M ConcordMigrateStore"; do
+	grep -vxF -- "$gone" "$T/acl.good" >"$T/db/acl"
+	D --enroll && fail "accepted the migration user without: $gone"
+	grep -q 'without exactly the grants --enroll makes' "$T/err" || fail "missing grant message: $(cat "$T/err")"
+done
+cp "$T/acl.good" "$T/db/acl"
+echo 'Sys.Audit,Sys.Incoming,Sys.Modify' >"$T/db/roles/ConcordMigrateRoot"
+D --enroll && fail "accepted a migration role with other privileges"
+grep -q 'role ConcordMigrateRoot does not hold what --enroll gives it' "$T/err" || fail "role message: $(cat "$T/err")"
+echo 'Sys.Audit,Sys.Incoming' >"$T/db/roles/ConcordMigrateRoot"
+D --enroll --migrate-storage local && fail "changed the migration storages of an enrolled host"
+grep -q 'already enrolled with the migration storages local-lvm' "$T/err" || fail "storage change message: $(cat "$T/err")"
+D --enroll --migrate-storage local-lvm && grep -q '^already enrolled; nothing changed$' "$T/out" || fail "the same storages again: $(cat "$T/out" "$T/err")"
+! grep -Eq "token (add|delete) $M |acl modify|role (add|modify|delete)" "$T/log" || fail "a rerun touched the migration token"
+mv "$ES/migrate.secret" "$T/kept.secret"
+D --enroll && fail "went on without the migration token's secret"
+grep -q "secret is not in $ES/migrate.secret" "$T/err" && grep -q 'Rerun with --rotate' "$T/err" || fail "lost secret message: $(cat "$T/err")"
+echo 00000000-0000-4000-8000-000000000000 >"$ES/migrate.secret"
+D --enroll && fail "went on with a secret PVE does not accept"
+grep -q 'is not accepted by PVE; rerun with --rotate' "$T/err" || fail "stale secret message: $(cat "$T/err")"
+mv "$T/kept.secret" "$ES/migrate.secret"
+D --enroll || fail "rerun: $(cat "$T/err")"
+D --unenroll --updates || fail "unenroll: $(cat "$T/err")"
+nothing
+ok "a rerun checks every grant, propagation, role and the kept secret, and changes none; the storages change only through --unenroll"
+
+# What is not provably this script's is never taken over.
+reset; echo 'someone else' >"$T/db/users/$M"
+D --enroll && fail "took over a foreign $M"
+grep -q "$M exists and is not Concord's" "$T/err" || fail "foreign user message: $(cat "$T/err")"
+[[ $(cat "$T/db/users/$M") == 'someone else' && ! -e $T/db/users/$U ]] || fail "touched the foreign user, or enrolled anyway"
+rm "$T/db/users/$M"; nothing
+for r in ConcordMigrate ConcordMigrateRoot ConcordMigrateStore ConcordMigrateNet; do
+	reset; grep -o "MIG_[A-Z_]*PRIVS=[A-Za-z.,]*" "$REL/deploy.sh" >"$T/privs"
+	case $r in ConcordMigrate) k=MIG_PRIVS ;; ConcordMigrateRoot) k=MIG_ROOT_PRIVS ;; ConcordMigrateStore) k=MIG_STORE_PRIVS ;; *) k=MIG_NET_PRIVS ;; esac
+	sed -n "s/^$k=//p" "$T/privs" >"$T/db/roles/$r"; [[ -s $T/db/roles/$r ]] || fail "test: no privileges read for $r"
+	D --enroll && fail "adopted the existing role $r"
+	grep -q "role $r exists already and this script did not make it" "$T/err" || fail "role adoption message: $(cat "$T/err")"
+	grep -q 'failed; undoing' "$T/out" || fail "no undo"
+	rm "$T/db/roles/$r"; nothing
+	echo Sys.Modify >"$T/db/roles/$r"
+	D --enroll && fail "used the role $r although it holds something else"
+	grep -q "role $r exists with other privileges" "$T/err" || fail "other-privileges message: $(cat "$T/err")"
+	[[ $(cat "$T/db/roles/$r") == Sys.Modify ]] || fail "changed a role that is not this script's"
+	rm "$T/db/roles/$r"; nothing
+done
+for p in /nodes /access /pool; do
+	reset
+	STRAY=$p D --enroll && fail "made a token for a user with privileges on $p"
+	grep -q "$M has privileges on $p; refusing to make a token for it" "$T/err" || fail "stray privilege message: $(cat "$T/err")"
+	! grep -q "token add $M" "$T/log" || fail "the token was made first"
+	nothing
+done
+for f in "acl modify /vms" "acl modify / " "acl modify /sdn" "acl modify /storage/local-lvm --users $M" "role add ConcordMigrateNet" "token add $M"; do
+	reset
+	FAIL=$f D --enroll && fail "succeeded with $f failing"
+	grep -q 'failed; undoing' "$T/out" || fail "no undo after $f: $(cat "$T/err")"
+	nothing
+done
+ok "a foreign user or role is never adopted, a stray privilege stops the token, and a failure at any step undoes all of it"
+
+# Where guests may land: every active storage for guest volumes, or the ones named.
+reset
+two='[{"storage":"local","content":"iso,vztmpl,backup","active":1},{"storage":"local-lvm","content":"rootdir,images","active":1},{"storage":"tank","content":"images","active":1}]'
+E=(--enroll --storage local-lvm --storage local --template-storage local)
+STORAGES=$two D "${E[@]}" || fail "enroll: $(cat "$T/err")"
+[[ $(mig_acl | grep /storage/ | sort | tr '\n' ' ') == "/storage/local-lvm $M ConcordMigrateStore /storage/tank $M ConcordMigrateStore " ]] || fail "default migration storages: $(mig_acl)"
+STORAGES=$two D --unenroll --updates || fail "unenroll: $(cat "$T/err")"
+nothing
+# Not for guest volumes; not active; not enabled; unknown; not a name.
+for c in "local|$two" "tank|${two/\"images\",\"active\":1/\"images\",\"active\":0}" "tank|${two/\"images\",\"active\":1/\"images\",\"active\":1,\"enabled\":0}" "nosuch|$two" "x y|$two"; do
+	STORAGES=${c#*|} D "${E[@]}" --migrate-storage "${c%%|*}" && fail "took --migrate-storage ${c%%|*}"
+	grep -Eq "is not an active storage of this node that holds VM images|bad --migrate-storage" "$T/err" || fail "storage refusal for ${c%%|*}: $(cat "$T/err")"
+	nothing
+done
+STORAGES=$two D "${E[@]}" --migrate-storage tank || fail "enroll: $(cat "$T/err")"
+[[ $(mig_acl | grep -c /storage/) == 1 ]] && mig_acl | grep -qx "/storage/tank $M ConcordMigrateStore" || fail "named migration storage: $(mig_acl)"
+STORAGES=$two D --unenroll --updates || fail "unenroll: $(cat "$T/err")"
+nothing
+D --update-token --pool concord-update --storage local-lvm --template-storage local --migrate-storage local-lvm && fail "--migrate-storage without --enroll"
+grep -q -- '--migrate-storage goes with --enroll' "$T/err" || fail "flag message: $(cat "$T/err")"
+nothing
+ok "--migrate-storage: by default every active storage for guest volumes; a named one must be such a storage"
+
+# A host enrolled before the migration token: one rerun adds it and leaves
+# the update token, the agent and the user's files alone.
+reset
+D --enroll --add-guest 120 || fail "enroll: $(cat "$T/err")"
+before_migrate
+rm -rf "$T/c.before"; cp -a "$C" "$T/c.before"; upd=$(cat "$T/db/secret.update"); atok=$(cat "$T/agenttok")
+D --enroll || fail "upgrade: $(cat "$T/err")"
+grep -q "made the migration token $M!migrate" "$T/out" || fail "upgrade output: $(cat "$T/out")"
+[[ -e $T/db/msecret.migrate && $(cat "$ES/migrate.secret") == "$(cat "$T/db/msecret.migrate")" ]] || fail "no migration token after the rerun"
+grep -qx "migrate=$M!migrate" "$ES/state" && grep -qx 'guest=120' "$ES/state" || fail "state after the rerun: $(grep -v secret "$ES/state")"
+[[ $(cat "$T/db/secret.update") == "$upd" && $(cat "$T/agenttok") == "$atok" ]] && diff -r "$C" "$T/c.before" >/dev/null || fail "the rerun disturbed the update token, the agent or the user's files"
+! grep -Eq "token (add|delete) $U |--drop-token|--keep-token" "$T/log" || fail "the rerun touched the update or agent token"
+no_secret_shown
+D --enroll && grep -q '^already enrolled; nothing changed$' "$T/out" || fail "second rerun: $(cat "$T/out" "$T/err")"
+D --unenroll --updates || fail "unenroll: $(cat "$T/err")"
+nothing
+
+# The same for a host enrolled with a server: the server must get the token,
+# so the rerun needs --server and a code, and says so before it changes anything.
+reset
+D --enroll "${SV[@]}" <<<"$CODE" || fail "server enroll: $(cat "$T/err")"
+j=$T/srv-claim.json
+[[ $(v migrate_token_id) == "$M!migrate" && $(v migrate_secret) == "$(cat "$T/db/msecret.migrate")" ]] || fail "the migration token was not sent"
+[[ $(perl -MJSON::PP -e 'open my $f, "<", $ARGV[0]; local $/; my $d = decode_json(<$f>); print ref $d->{migrate_storages}, " ", join ",", @{$d->{migrate_storages}}' "$j") == "ARRAY local-lvm" ]] || fail "migration storages not sent as a list"
+grep -q 'runs this host.s updates and migrations as host pve1' "$T/out" || fail "summary: $(cat "$T/out")"
+no_secret_shown
+before_migrate
+rm -rf "$T/c.before"; cp -a "$C" "$T/c.before"; cp "$ES/state" "$T/mstate.before"; upd=$(cat "$T/db/secret.update"); atok=$(cat "$T/agenttok"); rm "$j"
+D --enroll </dev/null && fail "made a migration token the server would never get"
+grep -q "which has no migration token for it yet: rerun with --server $S and a new code" "$T/err" || fail "server upgrade message: $(cat "$T/err")"
+[[ ! -e $T/db/users/$M && ! -e $j ]] && cmp -s "$ES/state" "$T/mstate.before" || fail "the refused rerun changed something"
+SRV=old D --enroll "${SV[@]}" <<<"$CODE" && fail "enrolled with a server that takes no migration token"
+grep -q 'upgrade it first' "$T/err" || fail "old server hint: $(cat "$T/err")"
+[[ ! -e $T/db/users/$M && -z $(ls "$T/db/roles" | grep Migrate) && ! -e $ES/migrate.secret ]] && cmp -s "$ES/state" "$T/mstate.before" || fail "a refusal left the migration token behind"
+[[ $(cat "$T/db/secret.update") == "$upd" && $(cat "$T/agenttok") == "$atok" ]] && diff -r "$C" "$T/c.before" >/dev/null || fail "a refusal disturbed the update token, the agent or the user's files"
+no_secret_shown
+D --enroll "${SV[@]}" <<<"$CODE" || fail "server upgrade: $(cat "$T/err")"
+[[ $(v migrate_token_id) == "$M!migrate" && $(v migrate_secret) == "$(cat "$T/db/msecret.migrate")" && $(v update_secret) == "$upd" && $(v token_id) == "$U!update" && $(v agent_token) == "$atok" ]] || fail "the claim does not carry the new migration token beside the old update token"
+[[ $(cat "$T/db/secret.update") == "$upd" && $(cat "$T/agenttok") == "$atok" ]] && diff -r "$C" "$T/c.before" >/dev/null || fail "the upgrade disturbed the update token, the agent or the user's files"
+! grep -Eq "token (add|delete) $U |--drop-token|--keep-token" "$T/log" || fail "the upgrade touched the update or agent token"
+no_secret_shown
+ok "a host enrolled before the migration token gets it from one rerun, update token and agent untouched; with a server, the rerun must be the one that hands it over"
+
+# A rotation while a migration runs here: PVE on the other host holds the old
+# token until the task ends, so it is kept, and --retire-old waits too.
+for ty in qmigrate vzmigrate qmtunnel vzmtunnel; do
+	reset
+	D --enroll || fail "enroll: $(cat "$T/err")"
+	old=$(cat "$T/db/msecret.migrate")
+	echo "[{\"type\":\"vzdump\",\"id\":\"120\"},{\"type\":\"$ty\",\"id\":\"122\"}]" >"$T/db/tasks"
+	D --unenroll --updates && fail "$ty: unenrolled under a running migration"
+	grep -q 'a migration is running on this host' "$T/err" && grep -q "a migration of guest 122 is running on this host ($ty)" "$T/err" || fail "$ty: unenroll refusal: $(cat "$T/err")"
+	[[ -e $T/db/users/$M && -e $T/db/users/$U ]] || fail "$ty: the refused unenroll removed something"
+	D --enroll --rotate || fail "$ty: rotate: $(cat "$T/err")"
+	[[ $(cat "$T/db/msecret.migrate") == "$old" && -e $T/db/msecret.migrate2 && $(cat "$ES/migrate.secret") == "$(cat "$T/db/msecret.migrate2")" ]] || fail "$ty: both migration tokens must work, the new one in use"
+	grep -qx "migrate=$M!migrate2" "$ES/state" && grep -qx 'retire_migrate=migrate' "$ES/state" || fail "$ty: the pending retirement is not recorded"
+	grep -q "kept the old migration token $M!migrate working" "$T/out" && grep -q 'deploy.sh --retire-old' "$T/out" || fail "$ty: output: $(cat "$T/out")"
+	[[ ! -e $T/db/secret.update ]] || fail "$ty: the update token waited for a migration"
+	D --enroll --rotate && fail "$ty: rotated again before retiring"
+	grep -q "old migration token still works" "$T/err" || fail "$ty: second rotate refusal: $(cat "$T/err")"
+	D --retire-old && fail "$ty: retired while the migration runs"
+	grep -q 'a migration is running here' "$T/err" && [[ -e $T/db/msecret.migrate ]] || fail "$ty: retire refusal: $(cat "$T/err")"
+	echo '[{"type":"vzdump","id":"122"}]' >"$T/db/tasks"
+	D --retire-old --dry-run || fail "$ty: dry retire: $(cat "$T/err")"
+	[[ -e $T/db/msecret.migrate ]] && grep -q "DRY-RUN: pveum user token delete $M migrate" "$T/out" || fail "$ty: dry retire: $(cat "$T/out")"
+	D --retire-old || fail "$ty: retire: $(cat "$T/err")"
+	[[ ! -e $T/db/msecret.migrate && -e $T/db/msecret.migrate2 ]] && ! grep -q '^retire_' "$ES/state" || fail "$ty: not retired"
+	D --enroll && grep -q '^already enrolled; nothing changed$' "$T/out" || fail "$ty: rerun: $(cat "$T/out" "$T/err")"
+	no_secret_shown
+done
+# A rotation that was cut off left both tokens: none is guessed away.
+cp "$T/db/msecret.migrate2" "$T/db/msecret.migrate"
+D --enroll --rotate && fail "rotated over a token left by a cut-off rotation"
+grep -q "has a token migrate besides migrate2, left by a rotation that was cut off" "$T/err" || fail "cut-off rotation message: $(cat "$T/err")"
+[[ -e $T/db/msecret.migrate && -e $T/db/msecret.migrate2 ]] || fail "the refused rotation removed a token"
+rm "$T/db/msecret.migrate"
+sed -i "s/^migrate=.*/migrate=$M!migrate2/" "$ES/state"; echo 'retire_migrate=migrate2' >>"$ES/state"
+D --retire-old && fail "retired the migration token in use"
+grep -q 'is the migration token in use; not retiring it' "$T/err" && [[ -e $T/db/msecret.migrate2 ]] || fail "in-use refusal: $(cat "$T/err")"
+sed -i 's/^retire_migrate=.*/retire_migrate=update/' "$ES/state"
+D --retire-old && fail "took a token name --enroll does not make"
+sed -i '/^retire_migrate=/d' "$ES/state"
+echo '[{"type":"qmigrate","id":"122"}]' >"$T/db/tasks"
+D --unenroll --updates --force || fail "forced unenroll: $(cat "$T/err")"
+rm -f "$T/db/tasks"; nothing
+ok "a rotation or an unenrolment waits for a migration running here (all four task types); --retire-old retires the old migration token only afterwards, never the one in use"
 
 echo "all host-enroll tests passed"

@@ -1261,6 +1261,14 @@ fn the_built_endpoint_passes_the_guard_and_hides_its_secret() {
     assert_eq!(side.scope().unwrap().vmids, c.scope().unwrap().vmids);
     assert!(cfg(GOOD).unwrap().migrate_target_side().is_err());
     assert!(cfg(GOOD).unwrap().remote_endpoint().is_err());
+
+    // A target reached with another token than the harness's own there: the
+    // side uses the scratch token, the endpoint still the one configured.
+    let mut c = c;
+    let scratch = dir.path().join("side");
+    c.migrate_target.as_mut().unwrap().side_token_file = Some(scratch.clone());
+    assert_eq!(c.migrate_target_side().unwrap().token_file, scratch);
+    assert_eq!(c.remote_endpoint().unwrap().param(), endpoint());
 }
 
 #[test]

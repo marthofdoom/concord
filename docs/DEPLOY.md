@@ -266,9 +266,16 @@ That is the whole setup. The run:
    for backups, and its one for templates. Where there are several of a kind
    it refuses rather than guess: then name them with `--storage S` (repeat it
    for the root volumes' storage and the backups') and `--template-storage T`;
-3. installs the host agent on `127.0.0.1:8017` from the checked copy (a
+3. makes the migration token, which a Concord server moves guests to and
+   from this host with: its own user, roles and grants, described in [The
+   migration token](#the-migration-token). `--migrate-storage S` (repeatable)
+   names the storages guests moved here may land on; without it they are
+   every active storage of the node that holds VM images or container root
+   volumes. Its secret stays with root, in
+   `/var/lib/concord-enroll/migrate.secret`;
+4. installs the host agent on `127.0.0.1:8017` from the checked copy (a
    download needs no `chmod +x`) and `concordctl` in `/usr/local/bin`;
-4. reads the node's own certificate fingerprint and platform, picks free
+5. reads the node's own certificate fingerprint and platform, picks free
    scratch VMIDs (99990-99999, or `--scratch-vmids FIRST-LAST`), and writes a
    complete target config for `concordctl` (its `backup_storage` is the one
    granted storage that holds backups, or `--backup-storage S` where there are
@@ -277,7 +284,7 @@ That is the whole setup. The run:
    user who ran `sudo` (or `--for-user USER`), in `~/.config/concord/NODE.toml`.
    The config talks to this host's API and agent on loopback, so it is for use
    on the host itself. No secret is printed;
-5. prints what it did, the commands to adopt and update a guest, and the one
+6. prints what it did, the commands to adopt and update a guest, and the one
    command that undoes all of it.
 
 **With a Concord server** add `--server https://ADDRESS:8010` (the server's
@@ -289,7 +296,13 @@ Concord server](#through-the-concord-server).
 undoes what it made. Running it again is safe: on a host that is enrolled and
 matches, it says `already enrolled; nothing changed`. With a newer release it
 upgrades the agent (and `concordctl`, if `--enroll` installed it) and keeps
-the tokens. A host enrolled by hand with the steps below is recognised: if a
+the tokens. **A host enrolled by a release from before the migration token**
+gets it from the same rerun: the migration user, roles, grants and token are
+added, and the update token, the agent and the user's files are left as they
+are. If that host is enrolled with a Concord server, the rerun must be the one
+that hands the token over (`--server` and a new code, as in [Through the
+Concord server](#through-the-concord-server)); without them it stops before it
+changes anything and says so. A host enrolled by hand with the steps below is recognised: if a
 target config for its token is found in the user's `~/.config/concord`, all
 of it is kept as it is; if none is, the run stops, because PVE cannot give the
 secret back, and `--rotate` replaces the token (and the agent's) on request.
@@ -331,6 +344,14 @@ rotation gave it, its tokens were changed in the meantime (`install.sh
 --rotate-token` replaces them all, the rotation's old one included):
 `--retire-old` then retires nothing on the agent, says so (and how many tokens
 it still accepts), retires the old update token and forgets the rest. A further `--rotate` waits for `--retire-old`.
+
+The migration token is rotated in the same run and by the same rule, under
+the other of the names `migrate` and `migrate2`. What holds its old token up
+is not an update but a migration: the PVE of a migration's source keeps the
+target's token until its task ends, so the old one is kept while PVE's task
+list for this node shows a running `qmigrate`, `vzmigrate`, `qmtunnel` or
+`vzmtunnel` task, and `--retire-old` retires it once none does.
+`--unenroll` refuses while one runs, unless `--force`.
 
 A token made before the update role carried `Pool.Audit` (by `--update-token`
 of 0.2.x, or by hand) cannot read its pool's members, and `concordctl oci
@@ -415,8 +436,11 @@ That is all. The run does everything `--enroll` does, and also:
   (`allow` in `agent.toml`); every other connection is closed before TLS;
 - sends the server the code, the node, this host's API fingerprint, the update
   token with its secret, the pool, scratch range, storages and platform, the
+  migration token with its secret and storages, the
   agent's URL, fingerprint and token, and a new key the host keeps (root-only,
-  in `/var/lib/concord-enroll/server.key`) to remove that record later.
+  in `/var/lib/concord-enroll/server.key`) to remove that record later. A
+  server older than this release reads no claim that names a migration token
+  and answers 400: upgrade the server first, then enrol.
 
 The code works once, for 15 minutes, and only for the host it was made for.
 The server checks that the host's API certificate is the one it pins for that
@@ -441,7 +465,17 @@ looks the same as a hand grant on that guest; the refusal names both causes
 and the command that drops the guest from the pool (`pveum pool modify P
 --delete 1 --vms N`). It keeps nothing unless all of that holds; a
 refusal leaves the code usable for a corrected run, and the host's run undoes
-what it made. While a host's enrolment changes, no job starts on it (409
+what it made. The migration token is checked the same way, with itself, and
+kept with the enrolment or not at all: it must be the one `--enroll` makes
+(user `concord-migrate` in realm `pve`, token `migrate` or `migrate2`), PVE
+must accept it, and it must hold exactly what [The migration
+token](#the-migration-token) lists, where it lists it: everything there is
+required, the guest role may also show on single guests and the network role
+on bridges and VLANs under the zone (where PVE reports a propagating grant),
+and nothing else may show anywhere. In particular `Sys.Audit` on a node means
+the grant on `/` propagates, and is refused. The server then moves guests to
+and from the host with it, with no `[hosts.migrate]` section and no secret in
+its files; where the file has that section, the file wins. While a host's enrolment changes, no job starts on it (409
 `busy`), and a change is refused while one runs or an update awaits commit. It keeps the secrets in
 its state store (`concord.db`, 0600), never in an answer or a log, and turns
 the host's updates on at once: the Updates page and `GET /api/v1/oci` show the
@@ -1022,10 +1056,38 @@ Limits to know:
 
 Moving a guest, and checking that it can be moved, use a token of its own on
 each host, apart from the read-only inventory token because it holds write
-privileges. **Concord does not create it**; host setup for it will follow the
-`--enroll` pattern in a later release. Until then create it by hand, on each
-host that may be a source or a target, with a role holding the privileges
-below. Proxmox applies the incoming config on the target as the token, so the
+privileges. **`deploy.sh --enroll` makes it**, in the same single step as the
+update token ([Enable updates on a host](#enable-updates-on-a-host)), on each
+host that may be a source or a target; with `--server` the Concord server is
+handed it and uses it at once. It is the user `concord-migrate` (realm `pve`) with one
+token (`migrate`, or `migrate2` after a rotation; no privilege separation) and
+four roles, each granted in one place:
+
+| Role | Privileges | Granted on | Why there |
+|---|---|---|---|
+| `ConcordMigrate` | `VM.Allocate`, `VM.Audit`, `VM.Migrate`, `VM.PowerMgmt`, `VM.Config.CDROM`, `.CPU`, `.Cloudinit`, `.Disk`, `.HWType`, `.Memory`, `.Network`, `.Options` | `/vms`, propagating | a guest that arrives does not exist on the target before the move, so a grant per guest cannot be made in advance, and Proxmox checks an arrival on `/vms/{vmid}` only (a pool does not reach a guest that is not in it yet) |
+| `ConcordMigrateRoot` | `Sys.Audit`, `Sys.Incoming` | `/`, **not** propagating | the two checks Proxmox makes on `/` itself; without propagation they reach no node, storage or guest |
+| `ConcordMigrateStore` | `Datastore.AllocateSpace` | `/storage/S` for each migration storage | where disks of a guest moved here may land (`--migrate-storage`, or every active storage for VM images or container root volumes) |
+| `ConcordMigrateNet` | `SDN.Use` | `/sdn/zones/localnetwork`, propagating | every plain bridge of the host, with or without a VLAN tag, and those added later |
+
+What the enrolled token does **not** hold, on purpose, and so what the
+preflight refuses with it, naming the privilege and the path: `Sys.Modify` on
+`/` (a privileged container, a VM with `startup`), `Mapping.Use` (mapped
+devices, directories and CPU models), `SDN.Use` on an SDN vnet outside the
+zone of plain bridges, and any storage the host did not name. Grant one of
+those by hand on a host only where a guest needs it and you accept what it
+opens (`Sys.Modify` on `/` is the right to change the host's own
+configuration); the Concord server then refuses the host's next enrolment
+until the token again holds exactly the set above, so such a host is better
+configured with `[hosts.migrate]` and a token of your own, as below.
+
+To change the migration storages, `--unenroll --updates`, then `--enroll`
+again with the new `--migrate-storage` list. `--unenroll --updates` removes
+the user, its token and grants and the four roles.
+
+**By hand (reference).** A token made by hand works too: give it a role
+holding the privileges below and name it in the server's file (end of this
+section). Proxmox applies the incoming config on the target as the token, so the
 set is the one that *setting each of the guest's config keys by hand* needs;
 the preflight derives it from the guest's own keys and names what is missing
 and where. (The set below is read from the PVE source. The migration engine's
@@ -1068,8 +1130,9 @@ Stopping a migration needs no privilege of its own: Proxmox lets the token
 that started a task stop it (`API2/Tasks.pm` 292-331).
 
 **Where to grant the `/vms/{vmid}` rows on a target.** Grant them on `/vms`
-(propagating), or on a pool the guests arrive into, not per VMID: the guest
-does not exist on the target before the move, and Proxmox deletes a guest's
+(propagating), not per VMID and not on a pool: the guest
+does not exist on the target before the move, so it is in no pool when
+Proxmox checks the token, and Proxmox deletes a guest's
 own `/vms/{vmid}` ACL when the guest is destroyed, so a per-VMID grant is used
 up by the first rollback. `Sys.Audit` and `Sys.Incoming` go on `/` with
 propagation off, so they reach nothing below it. The nested test estate does
@@ -1080,8 +1143,11 @@ the guest's keys need, so a plain VM or container needs a subset (most need
 CPU, Memory, Disk, Network and Options); a role with the whole row set is
 always enough. Nothing in this table is a way round the root-only keys above.
 
-Add the token to the
-configuration and its secret to the secrets file:
+A host enrolled with `--server` needs nothing more. For a token made by hand,
+or a host enrolled without `--server` (its token's id is in the run's output,
+its secret in `/var/lib/concord-enroll/migrate.secret` on the host), add the
+token to the configuration and its secret to the secrets file; a host with
+this section uses it, whatever it enrolled with:
 
 ```toml
 [[hosts]]
@@ -1096,7 +1162,7 @@ token_id = "user3@pve!token-3"
 "pve1/migrate" = "the token's secret"       # or CONCORD_MIGRATE_TOKEN_PVE1
 ```
 
-A host without it is still checked; its token check fails and names this
+A host with neither is still checked; its token check fails and names this
 section. The target's host agent (for CPU flags) is the
 one `[hosts.updates]` configures; a host without one is checked without it.
 
