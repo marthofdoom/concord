@@ -25,7 +25,7 @@ concord-core = { path = "../concord-core" }
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 clap = { version = "4", features = ["derive"] }
-getrandom = "0.2"
+getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 libc = "0.2"
