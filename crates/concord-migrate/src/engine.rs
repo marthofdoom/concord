@@ -17,8 +17,10 @@
 //!   settled by asking Proxmox what happened (its task list and the two
 //!   guests), never by sending the request again.
 //! - **The engine destroys only what this move made**, and only when the
-//!   source can run again. Everything it cannot prove is left as found and
-//!   reported as `needs_attention` with what was seen on each side.
+//!   source can run again; it does not even stop the copy that arrived
+//!   unless it can make the source's the guest again. Everything it cannot
+//!   prove is left as found and reported as `needs_attention` with what was
+//!   seen on each side.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -61,8 +63,8 @@ pub trait GuestLeases: Send + Sync {
 
 /// Makes the source's copy (stopped, locked `migrate`) the guest again:
 /// unlock it and, with `start`, start it. Only root on the source can, so
-/// this is the host agent's; an engine without one stops a rollback short
-/// and says what is left to do.
+/// this is the host agent's; an engine without one rolls nothing back: it
+/// leaves the copy that arrived as it is and says what is left to do.
 #[async_trait]
 pub trait SourceCopy: Send + Sync {
     async fn restore(
@@ -101,7 +103,8 @@ pub enum Outcome {
     Refused,
     /// The move did not happen and both hosts are as they were.
     Failed,
-    /// Stopped on request; both hosts are as they were.
+    /// Stopped on request, or because the guest's lease was lost; both hosts
+    /// are as they were.
     Cancelled,
     /// The guest arrived but failed verification; it runs on the source again
     /// and the target's copy is gone.
@@ -129,10 +132,19 @@ impl Outcome {
 pub struct Tuning {
     /// Between two looks at the task.
     pub poll: Duration,
+    /// For a task to show in the source's task list after a request to
+    /// start the move that got no definite answer. Proxmox asks the target
+    /// for its `/cluster/status` before it forks the task
+    /// (`remote_migrate_vm`, `remote_migrate`), through a client that gives
+    /// up only after 60 s without a byte, on the connect and again on the
+    /// answer; a request Concord stopped waiting for can therefore still
+    /// become a task that much later. Must stay longer than that.
+    pub start_wait: Duration,
     /// For Proxmox's own cleanup to show on both hosts after a task that
     /// failed or was stopped, and for a stopped task to end.
     pub settle: Duration,
-    /// For the arrived guest to be unlocked and in its state.
+    /// For the arrived guest to be unlocked and in its state. One that is
+    /// not by then is reported, not rolled back.
     pub verify_wait: Duration,
     /// For a stop or destroy of the target's copy during a rollback.
     pub task_wait: Duration,
@@ -146,6 +158,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Tuning {
             poll: Duration::from_secs(2),
+            start_wait: Duration::from_secs(150),
             settle: Duration::from_secs(120),
             verify_wait: Duration::from_secs(60),
             task_wait: Duration::from_secs(300),
@@ -253,6 +266,18 @@ struct Ctx<'a> {
     maps: Maps,
     /// When the journal was opened: no task of this move is older.
     started: u64,
+    /// The guest's lease, when this run holds it (a resumed move may not).
+    lease: Option<&'a dyn Held>,
+}
+
+/// Whether, and why, the engine stopped the source's task.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    No,
+    /// A cancel was asked for.
+    Asked,
+    /// The guest's lease was broken or taken while the move ran.
+    LeaseLost,
 }
 
 /// How the source's task ended, as far as the engine could follow it.
@@ -406,7 +431,7 @@ impl Engine {
             user: mv.user.to_string(),
         })?;
 
-        let _lease = match self.leases.acquire(&from.host, g.vmid, id) {
+        let lease = match self.leases.acquire(&from.host, g.vmid, id) {
             Ok(l) => l,
             Err(why) => return self.finish(id, Outcome::Refused, &why, None),
         };
@@ -488,6 +513,7 @@ impl Engine {
             was_running: state.running,
             maps,
             started,
+            lease: Some(lease.as_ref()),
         };
         if self.cancel_asked(id) {
             return self.finish(
@@ -496,6 +522,11 @@ impl Engine {
                 "cancelled before anything was sent to Proxmox",
                 None,
             );
+        }
+        // The lease is what keeps every other job off the guest; without it
+        // the move has no claim to start.
+        if !lease.is_held() {
+            return refuse("the guest's lease was lost while the move was prepared (broken, or taken by another holder); nothing was sent".into());
         }
         let api = match &from.migrate {
             Ok(a) => a.clone(),
@@ -541,9 +572,15 @@ impl Engine {
         drop(endpoint);
         let upid = match answer {
             Ok(Value::String(u)) if u.parse::<Upid>().is_ok() => Some(u),
-            // Proxmox answered and it was a no: nothing runs.
+            // A definite no: the request never left (the guard, a malformed
+            // request), or Proxmox itself rejected it (4xx: a parameter, a
+            // permission). Nothing runs.
             Err(
-                e @ (PveError::Http { .. } | PveError::Refused(_) | PveError::InvalidRequest(_)),
+                e @ (PveError::Http {
+                    status: 400..=499, ..
+                }
+                | PveError::Refused(_)
+                | PveError::InvalidRequest(_)),
             ) => {
                 let why = format!(
                     "Proxmox refused the migration: {}",
@@ -551,20 +588,28 @@ impl Engine {
                 );
                 return self.settle_failure(&ctx, &why, false).await;
             }
-            // Anything else leaves it open whether a task exists.
+            // Anything else leaves it open whether a task exists, or will:
+            // a timeout or a dropped connection says nothing, and a 5xx can
+            // be the proxy in front of the daemon giving up on it (596)
+            // while the daemon still waits for the target and then forks.
             other => {
                 let why = match other {
                     Err(e) => ctx.token.scrub(&e.to_string()),
                     Ok(_) => "the answer was not a task id".into(),
                 };
-                match self.find_task(&ctx, api.as_ref()).await {
+                let what =
+                    format!("the request to start the migration got no definite answer ({why})");
+                match self.await_task(&ctx, api.as_ref(), &what).await {
                     Ok(Some(u)) => Some(u),
                     Ok(None) => {
-                        let why = format!("the request to start the migration failed and Proxmox lists no task for it: {why}");
+                        let why = format!(
+                            "{what}, and after {} s Proxmox lists no task for it",
+                            self.tuning.start_wait.as_secs()
+                        );
                         return self.settle_failure(&ctx, &why, false).await;
                     }
                     Err(e) => {
-                        return self.attention(&ctx, &format!("the request to start the migration failed ({why}) and the source's task list could not be read ({e}), so it is not known whether a migration runs")).await;
+                        return self.attention(&ctx, &format!("{what} and the source's task list could not be read ({e}), so it is not known whether a migration runs")).await;
                     }
                 }
             }
@@ -607,13 +652,16 @@ impl Engine {
         api: &dyn PveApi,
         upid: &str,
     ) -> Result<Migration, EngineError> {
-        let (end, cancelled) = self.follow(ctx, api, upid).await;
+        let (end, stopped) = self.follow(ctx, api, upid).await;
         match end {
             TaskEnd::Done => self.verify(ctx, None).await,
             TaskEnd::Failed(exit) => {
                 let tail = self.failure_lines(ctx, api, upid).await;
-                let why = format!("the migration task ended with `{exit}`{tail}");
-                self.settle_failure(ctx, &why, cancelled).await
+                let mut why = format!("the migration task ended with `{exit}`{tail}");
+                if stopped == Stopped::LeaseLost {
+                    why = format!("the guest's lease was lost while the move ran (broken, or taken by another holder), so the migration task was stopped; {why}");
+                }
+                self.settle_failure(ctx, &why, stopped != Stopped::No).await
             }
             TaskEnd::GaveUp(why) => self.attention(ctx, &why).await,
         }
@@ -644,40 +692,26 @@ impl Engine {
     }
 
     /// Follows the source's task until it ends, stopping it when a cancel is
-    /// asked for. Returns how it ended and whether this engine stopped it.
-    async fn follow(&self, ctx: &Ctx<'_>, api: &dyn PveApi, upid: &str) -> (TaskEnd, bool) {
+    /// asked for or the guest's lease is lost. Returns how it ended and, if
+    /// a stop of this engine's was accepted while it ran, why that was sent:
+    /// a task that had already failed by itself is not called stopped.
+    async fn follow(&self, ctx: &Ctx<'_>, api: &dyn PveApi, upid: &str) -> (TaskEnd, Stopped) {
         let t = &self.tuning;
         let begun = Instant::now();
         let node = &ctx.from.node;
         let mut failures = 0u32;
         let mut next_line = 0u64;
-        let mut stop_asked: Option<Instant> = None;
+        let mut stop: Option<(Instant, Stopped)> = None;
+        let mut accepted = Stopped::No;
         loop {
-            if stop_asked.is_none() && self.cancel_asked(ctx.id) {
-                // Journaled first; the stop is sent again on every pass
-                // until the task is gone, which is all a stop can ask for.
-                if let Err(e) =
-                    self.step(ctx.id, "cancelling", "stopping the source's migration task")
-                {
-                    tracing::error!(migration = ctx.id, error = %e, "cannot journal the cancel; the task is not stopped");
-                } else {
-                    stop_asked = Some(Instant::now());
-                }
-            }
-            if stop_asked.is_some() {
-                if let Err(e) = api.stop_task(node, upid).await {
-                    tracing::warn!(migration = ctx.id, error = %e, "the stop was not accepted; asking again");
-                }
-            }
+            // The task is looked at before a stop is sent: one that ended
+            // meanwhile ended by itself.
             match wait_for_task(api, node, upid, t.poll, Duration::ZERO).await {
                 Ok(TaskOutcome::Ok | TaskOutcome::Warnings(_)) => {
-                    return (TaskEnd::Done, false);
+                    return (TaskEnd::Done, Stopped::No);
                 }
                 Ok(TaskOutcome::Failed(exit)) => {
-                    return (
-                        TaskEnd::Failed(ctx.token.scrub(&exit)),
-                        stop_asked.is_some(),
-                    );
+                    return (TaskEnd::Failed(ctx.token.scrub(&exit)), accepted);
                 }
                 Ok(TaskOutcome::TimedOut) => {
                     failures = 0;
@@ -688,14 +722,43 @@ impl Engine {
                     tracing::warn!(migration = ctx.id, error = %e, failures, "cannot read the migration task; trying again");
                 }
             }
-            if let Some(at) = stop_asked {
+            if stop.is_none() {
+                let why = if self.cancel_asked(ctx.id) {
+                    Some((Stopped::Asked, "stopping the source's migration task"))
+                } else if ctx.lease.is_some_and(|l| !l.is_held()) {
+                    // Another job may act on the guest now; the move gives
+                    // way the only way it can, as for a cancel.
+                    Some((
+                        Stopped::LeaseLost,
+                        "the guest's lease was lost: stopping the source's migration task",
+                    ))
+                } else {
+                    None
+                };
+                if let Some((why, detail)) = why {
+                    // Journaled first; the stop is sent again on every pass
+                    // until the task is gone, which is all a stop can ask for.
+                    if let Err(e) = self.step(ctx.id, "cancelling", detail) {
+                        tracing::error!(migration = ctx.id, error = %e, "cannot journal the stop; the task is not stopped");
+                    } else {
+                        stop = Some((Instant::now(), why));
+                    }
+                }
+            }
+            if let Some((at, why)) = stop {
+                match api.stop_task(node, upid).await {
+                    Ok(()) => accepted = why,
+                    Err(e) => {
+                        tracing::warn!(migration = ctx.id, error = %e, "the stop was not accepted; asking again");
+                    }
+                }
                 if at.elapsed() > t.settle {
                     return (
                         TaskEnd::GaveUp(format!(
                             "the source's migration task {upid} was asked to stop and still runs after {} s",
                             t.settle.as_secs()
                         )),
-                        true,
+                        why,
                     );
                 }
             }
@@ -705,7 +768,7 @@ impl Engine {
                         "the source's migration task {upid} did not end within {} s and is no longer followed; it was not stopped",
                         t.max_duration.as_secs()
                     )),
-                    false,
+                    Stopped::No,
                 );
             }
             // An unreachable source is asked less and less often, never
@@ -756,6 +819,37 @@ impl Engine {
             if let Err(e) = self.step(ctx.id, "transferring", &n) {
                 tracing::warn!(migration = ctx.id, error = %e, "cannot journal a stall");
             }
+        }
+    }
+
+    /// Looks for this move's task until one shows or `start_wait` is over,
+    /// after a request to start that may or may not have reached Proxmox.
+    /// One look is not enough: Proxmox forks the task only after the target
+    /// answered its `/cluster/status`, which can be long after Concord
+    /// stopped waiting for the request. `Ok(None)`: the last look, past the
+    /// wait, listed no such task. The caller keeps the guest's lease
+    /// throughout. `what` says, for the journal, why the task is looked for.
+    async fn await_task(
+        &self,
+        ctx: &Ctx<'_>,
+        api: &dyn PveApi,
+        what: &str,
+    ) -> Result<Option<String>, String> {
+        let wait = self.tuning.start_wait;
+        if let Err(e) = self.step(
+            ctx.id,
+            "starting",
+            &format!("{what}; watching the source's task list for up to {} s before concluding that nothing was started", wait.as_secs()),
+        ) {
+            tracing::warn!(migration = ctx.id, error = %e, "cannot journal the wait for the migration task");
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let found = self.find_task(ctx, api).await;
+            if matches!(found, Ok(Some(_))) || Instant::now() >= deadline {
+                return found;
+            }
+            tokio::time::sleep(self.tuning.poll).await;
         }
     }
 
@@ -966,14 +1060,27 @@ impl Engine {
                 self.attention(ctx, &format!("the migration task ended well, but the arrival could not be verified: {why}"))
                     .await
             }
-            Verdict::Fail { reasons, .. } => self.rollback(ctx, &reasons.join("; ")).await,
+            Verdict::Fail {
+                reasons,
+                final_: true,
+            } => self.rollback(ctx, &reasons.join("; ")).await,
+            // Wrong still, but of the kind that time changes (a lock Proxmox
+            // has yet to clear, a start under way): the guest is on the
+            // target, and undoing a move that may be about to come right
+            // would take a working guest down. Left as it is, and said.
+            Verdict::Fail { reasons, .. } => {
+                self.attention(ctx, &format!("the migration task ended well and the guest is on the target, but {} s later {}. That may still change, so the move was not undone and nothing was stopped", self.tuning.verify_wait.as_secs(), reasons.join("; ")))
+                    .await
+            }
         }
     }
 
     /// Undoes an arrival that failed verification: stop the target's copy,
     /// make the source's copy the guest again, then remove the target's.
-    /// Every part looks before it acts, so running it again after a crash
-    /// repeats nothing that is already done.
+    /// Nothing is stopped unless the source's copy can be made the guest
+    /// again: a rollback that could not finish must not leave the guest
+    /// down on both hosts. Every part looks before it acts, so running it
+    /// again after a crash repeats nothing that is already done.
     async fn rollback(&self, ctx: &Ctx<'_>, why: &str) -> Result<Migration, EngineError> {
         let why = format!("verification failed ({why})");
         let api = match &ctx.to.migrate {
@@ -1000,6 +1107,29 @@ impl Engine {
         };
         let base = ["nodes", &ctx.to.node, segment(ctx.kind)];
         let vmid = ctx.vmid.to_string();
+        // Whether the source's copy must be made the guest again, and who
+        // does it. With no one to do it, nothing below runs.
+        let restorer = match (
+            src.lock.is_some() || src.running != ctx.was_running,
+            &self.restorer,
+        ) {
+            (false, _) => None,
+            (true, Some(r)) => Some(r),
+            (true, None) => {
+                let c = cli(ctx.kind);
+                let (left, back) = match tgt {
+                    Some(t) => (
+                        format!("the target's copy was left as it is ({})", run_word(t.running)),
+                        format!("stop the target's copy, run `{c} unlock {vmid}` on the source and start the guest there, then remove the target's copy; to keep the move, leave the target's copy as it is"),
+                    ),
+                    None => (
+                        "the target has no copy".to_string(),
+                        format!("run `{c} unlock {vmid}` on the source and start the guest there"),
+                    ),
+                };
+                return self.attention(ctx, &format!("{why}. Nothing was stopped or removed: {left}. The source's copy is intact, and making it the guest again needs root on the source, which this Concord has no agent call for yet. To go back: {back}")).await;
+            }
+        };
         if tgt.as_ref().is_some_and(|t| t.running) {
             self.step(
                 ctx.id,
@@ -1023,10 +1153,7 @@ impl Engine {
         }
         // The source's copy must be the guest again before anything of the
         // target's is removed.
-        if src.lock.is_some() || src.running != ctx.was_running {
-            let Some(restorer) = &self.restorer else {
-                return self.attention(ctx, &format!("{why}. The target's copy was stopped and kept. The source's copy is intact but locked, and unlocking it needs root on the source, which this Concord has no agent call for yet: to go back, run `{} unlock {vmid}` on the source and start the guest, then remove the target's copy; to keep the move, start the target's copy", cli(ctx.kind))).await;
-            };
+        if let Some(restorer) = restorer {
             self.step(ctx.id, "rolling_back", "restoring the source's copy")?;
             if let Err(e) = restorer
                 .restore(&ctx.from.host, ctx.kind, ctx.vmid, ctx.was_running)
@@ -1130,7 +1257,7 @@ impl Engine {
         // Under the same job id this renews the previous run's lease. A
         // guest someone else took meanwhile is still followed: the move is
         // under way whatever the lease says.
-        let _lease = match self.leases.acquire(&m.host, m.vmid, id) {
+        let lease = match self.leases.acquire(&m.host, m.vmid, id) {
             Ok(l) => Some(l),
             Err(why) => {
                 tracing::warn!(migration = id, %why, "resuming a migration without its lease");
@@ -1147,6 +1274,7 @@ impl Engine {
             was_running: m.was_running,
             maps: Maps::from_json(&m.mapping_json),
             started: m.started,
+            lease: lease.as_deref(),
         };
         tracing::warn!(migration = id, state = %m.state, "resuming a migration a previous run left in flight");
         match m.state.as_str() {
@@ -1163,10 +1291,12 @@ impl Engine {
                 };
                 match &m.upid {
                     Some(upid) => self.after_task(&ctx, api.as_ref(), upid).await,
-                    None => match self.find_task(&ctx, api.as_ref()).await {
+                    // The request may have gone out the moment before the
+                    // crash, and Proxmox may not have forked its task yet.
+                    None => match self.await_task(&ctx, api.as_ref(), "Concord stopped while the move was being sent").await {
                         Ok(Some(upid)) => self.transfer(&ctx, api.as_ref(), &upid).await,
                         Ok(None) => {
-                            self.settle_failure(&ctx, "Concord stopped while the move was being sent, and Proxmox lists no task for it", false)
+                            self.settle_failure(&ctx, &format!("Concord stopped while the move was being sent, and {} s after its restart Proxmox lists no task for it", self.tuning.start_wait.as_secs()), false)
                                 .await
                         }
                         Err(e) => self.attention(&ctx, &format!("Concord stopped while the move was being sent, and the source's task list could not be read ({e}), so it is not known whether a migration runs")).await,

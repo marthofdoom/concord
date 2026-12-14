@@ -134,13 +134,15 @@ struct Leases {
     /// `acquire host/vmid job` and `release host/vmid`, in order.
     log: Arc<Mutex<Vec<String>>>,
     held_by_other: Option<String>,
+    /// Set by a test to break every lease handed out.
+    lost: Arc<AtomicBool>,
 }
 
-struct Hold(Arc<Mutex<Vec<String>>>, String);
+struct Hold(Arc<Mutex<Vec<String>>>, String, Arc<AtomicBool>);
 
 impl Held for Hold {
     fn is_held(&self) -> bool {
-        true
+        !self.2.load(Ordering::SeqCst)
     }
 }
 
@@ -160,7 +162,7 @@ impl GuestLeases for Leases {
             .lock()
             .unwrap()
             .push(format!("acquire {key} {job}"));
-        Ok(Box::new(Hold(self.log.clone(), key)))
+        Ok(Box::new(Hold(self.log.clone(), key, self.lost.clone())))
     }
 }
 
@@ -255,6 +257,7 @@ fn taken() -> Answer {
 fn tuning() -> Tuning {
     Tuning {
         poll: Duration::from_millis(5),
+        start_wait: Duration::from_millis(150),
         settle: Duration::from_millis(400),
         verify_wait: Duration::from_millis(400),
         task_wait: Duration::from_secs(2),
@@ -270,6 +273,7 @@ struct World {
     b: Endpoint,
     store: Arc<Store>,
     leases: Arc<Mutex<Vec<String>>>,
+    lost: Arc<AtomicBool>,
     remote: Remote,
     upid: String,
 }
@@ -300,6 +304,7 @@ fn world() -> World {
         b,
         store: Arc::new(Store::in_memory().unwrap()),
         leases: Arc::default(),
+        lost: Arc::default(),
         remote: Remote {
             token: ApiToken::new("user3@pve", "token-3", Secret::new(SECRET)),
             fingerprint: ["AB"; 32].join(":").parse().unwrap(),
@@ -335,6 +340,7 @@ impl World {
         let leases = Leases {
             log: self.leases.clone(),
             held_by_other: None,
+            lost: self.lost.clone(),
         };
         Engine::new(self.store.clone(), Arc::new(leases), restorer, t)
     }
@@ -504,6 +510,7 @@ async fn a_failing_preflight_or_a_held_lease_refuses_and_sends_nothing() {
         Arc::new(Leases {
             log: w.leases.clone(),
             held_by_other: Some("guest a/101 is held by oci-update".into()),
+            lost: Arc::default(),
         }),
         None,
         tuning(),
@@ -535,7 +542,7 @@ async fn a_refusal_by_proxmox_fails_clean_and_is_not_sent_again() {
         Method::Post,
         MIGRATE,
         Err(PveError::Http {
-            status: 500,
+            status: 403,
             message: format!("target said no to {SECRET}"),
             errors: None,
         }),
@@ -552,6 +559,202 @@ async fn a_refusal_by_proxmox_fails_clean_and_is_not_sent_again() {
     assert_eq!(w.src.count(Method::Post, MIGRATE), 1);
     // A definite no needs no look at the task list.
     assert_eq!(w.src.count(Method::Get, TASKS), 0);
+}
+
+/// The task list answers `[]` until it has been read `after` times, then
+/// lists the world's task. `held` records whether the guest's lease was
+/// still held at that moment.
+fn task_shows_late(w: &World, after: usize) -> Arc<AtomicBool> {
+    let held = Arc::new(AtomicBool::new(false));
+    let (reads, leases, upid, h) = (
+        Arc::new(Mutex::new(0)),
+        w.leases.clone(),
+        w.upid.clone(),
+        held.clone(),
+    );
+    w.src.hook(Method::Get, TASKS, move |s| {
+        let mut n = reads.lock().unwrap();
+        *n += 1;
+        if *n == after {
+            let released = leases
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("release"));
+            h.store(!released, Ordering::SeqCst);
+            s.get(TASKS, json!([{"upid": upid}]));
+        }
+    });
+    held
+}
+
+#[tokio::test]
+async fn a_task_proxmox_forks_long_after_the_request_was_given_up_is_still_followed() {
+    // The target is slow to answer the source's `/cluster/status`: Concord's
+    // request times out, and the task shows in the list only later. The
+    // same when the proxy in front of the daemon gives up first (596).
+    let answers = [
+        PveError::Timeout,
+        PveError::Http {
+            status: 596,
+            message: format!("Connection timed out, said {SECRET}"),
+            errors: None,
+        },
+        PveError::Transport("connection reset".into()),
+    ];
+    for (i, lost) in answers.into_iter().enumerate() {
+        let w = world();
+        w.src.set(Method::Post, MIGRATE, Err(lost));
+        let held = task_shows_late(&w, 4);
+        let tgt = w.tgt.clone();
+        w.task_ends("OK", move |s| arrive(s, &tgt));
+        let id = format!("m{i}");
+        let m = w.run(&w.engine(), &id).await.unwrap();
+        assert_eq!(m.outcome.as_deref(), Some("completed"), "{}", reason(&m));
+        assert_eq!(m.upid.as_deref(), Some(w.upid.as_str()));
+        assert!(held.load(Ordering::SeqCst), "the lease was given up early");
+        assert_eq!(w.src.count(Method::Get, TASKS), 4);
+        assert_eq!(w.src.count(Method::Post, MIGRATE), 1);
+        // The wait is in the journal, without the secret.
+        let j = w.journal(&id);
+        assert!(
+            j.contains("got no definite answer") && !j.contains(SECRET),
+            "{j}"
+        );
+    }
+
+    // A 5xx that nothing follows is a failure only once the wait is over,
+    // and is not called a refusal.
+    let w = world();
+    w.src.set(
+        Method::Post,
+        MIGRATE,
+        Err(PveError::Http {
+            status: 500,
+            message: "remote: failed to query cluster status".into(),
+            errors: None,
+        }),
+    );
+    let begun = std::time::Instant::now();
+    let m = w.run(&w.engine(), "m9").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("failed"));
+    assert!(begun.elapsed() >= tuning().start_wait);
+    assert!(w.src.count(Method::Get, TASKS) > 2);
+    let why = reason(&m);
+    assert!(
+        why.contains("got no definite answer") && why.contains("Proxmox lists no task for it"),
+        "{why}"
+    );
+    assert!(!why.contains("refused"), "{why}");
+
+    // The task list is unreadable at first: asked again, not given up on.
+    let w = world();
+    w.src.set(Method::Post, MIGRATE, Err(PveError::Timeout));
+    w.src.set(Method::Get, TASKS, Err(PveError::Timeout));
+    task_shows_late(&w, 3);
+    let tgt = w.tgt.clone();
+    w.task_ends("OK", move |s| arrive(s, &tgt));
+    let m = w.run(&w.engine(), "m10").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("completed"), "{}", reason(&m));
+}
+
+#[tokio::test]
+async fn a_restart_in_starting_waits_for_a_task_proxmox_has_yet_to_fork() {
+    let w = world();
+    left(&w, "m1", "starting", None);
+    let held = task_shows_late(&w, 4);
+    let tgt = w.tgt.clone();
+    w.task_ends("OK", move |s| arrive(s, &tgt));
+    let m = w.resume("m1").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("completed"), "{}", reason(&m));
+    assert_eq!(m.upid.as_deref(), Some(w.upid.as_str()));
+    assert!(held.load(Ordering::SeqCst), "the lease was given up early");
+    assert_eq!(w.src.count(Method::Post, MIGRATE), 0);
+
+    // No task ever shows: not concluded before the wait is over.
+    let w = world();
+    left(&w, "m2", "starting", None);
+    let begun = std::time::Instant::now();
+    let m = w.resume("m2").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("failed"));
+    assert!(begun.elapsed() >= tuning().start_wait);
+    assert!(w.src.count(Method::Get, TASKS) > 2);
+}
+
+#[tokio::test]
+async fn a_lost_lease_refuses_before_the_send_and_stops_the_task_after_it() {
+    // Lost while the preflight ran: nothing is sent.
+    let w = world();
+    let lost = w.lost.clone();
+    w.tgt.hook(Method::Get, NEXTID, move |_| {
+        lost.store(true, Ordering::SeqCst);
+    });
+    let m = w.run(&w.engine(), "m1").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("refused"));
+    assert!(reason(&m).contains("lease was lost"), "{}", reason(&m));
+    assert!(w.src.writes().is_empty());
+
+    // Lost mid-transfer: the task is stopped as for a cancel, and the
+    // reason says why.
+    let w = Arc::new(world());
+    let engine = Arc::new(w.engine());
+    let (st, _, task) = task_paths(&w.upid);
+    w.src.set(Method::Delete, &task, Ok(Value::Null));
+    w.src.hook(Method::Delete, &task, move |s| {
+        s.get(&st, ended("migration aborted"));
+    });
+    let (e, w2) = (engine.clone(), w.clone());
+    let run = tokio::spawn(async move { w2.run(&e, "m2").await });
+    w.until("m2", "transferring").await;
+    assert_eq!(w.src.count(Method::Delete, &task), 0);
+    w.lost.store(true, Ordering::SeqCst);
+    let m = run.await.unwrap().unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("cancelled"), "{}", reason(&m));
+    assert!(
+        reason(&m).contains("the guest's lease was lost while the move ran"),
+        "{}",
+        reason(&m)
+    );
+    assert_eq!(w.src.count(Method::Delete, &task), 1);
+    assert!(w.states("m2").contains(&"cancelling".to_string()));
+    assert!(w.tgt.writes().is_empty());
+}
+
+#[tokio::test]
+async fn a_task_that_failed_by_itself_is_failed_even_if_a_cancel_was_asked() {
+    // The cancel is in the journal, but the task had already ended: no
+    // stop is sent and the move is not called cancelled.
+    let w = world();
+    left(&w, "m1", "transferring", Some(&w.upid));
+    w.store.migration_request_cancel("m1").unwrap();
+    let (st, _, task) = task_paths(&w.upid);
+    w.src.set(Method::Delete, &task, Ok(Value::Null));
+    w.src.get(&st, ended("migration aborted"));
+    let m = w.resume("m1").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("failed"), "{}", reason(&m));
+    assert!(reason(&m).starts_with("failed: "), "{}", reason(&m));
+    assert_eq!(w.src.count(Method::Delete, &task), 0);
+    assert!(!w.states("m1").contains(&"cancelling".to_string()));
+
+    // The stop is never accepted and the task then fails: its own failure.
+    let w = Arc::new(world());
+    let engine = Arc::new(w.engine());
+    let (st, _, task) = task_paths(&w.upid);
+    w.src.set(Method::Delete, &task, Err(PveError::Timeout));
+    let (n, path) = (Arc::new(Mutex::new(0)), st.clone());
+    w.src.hook(Method::Delete, &task, move |s| {
+        let mut n = n.lock().unwrap();
+        *n += 1;
+        if *n == 2 {
+            s.get(&path, ended("migration aborted"));
+        }
+    });
+    let (e, w2) = (engine.clone(), w.clone());
+    let run = tokio::spawn(async move { w2.run(&e, "m2").await });
+    w.until("m2", "transferring").await;
+    engine.cancel("m2").unwrap();
+    let m = run.await.unwrap().unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("failed"), "{}", reason(&m));
 }
 
 #[tokio::test]
@@ -855,12 +1058,13 @@ async fn two_running_copies_are_rolled_back_by_removing_the_arrival() {
     );
 }
 
-/// An arrival that fails verification: the target's copy does not run.
+/// An arrival that fails verification for good: the guest runs on the
+/// target, and the target's storage lists none of its disks.
 fn bad_arrival(w: &World) {
     let tgt = w.tgt.clone();
     w.task_ends("OK", move |s| {
         arrive(s, &tgt);
-        tgt.get(STATUS, status(false, None));
+        tgt.get(CONTENT, json!([]));
     });
 }
 
@@ -883,24 +1087,99 @@ async fn a_rollback_restores_the_source_before_it_removes_anything() {
         .unwrap();
     assert_eq!(m.outcome.as_deref(), Some("rolled_back"), "{}", reason(&m));
     assert!(in_order.load(Ordering::SeqCst));
-    assert!(reason(&m).contains("the target's copy is stopped and the guest was running"));
-    assert_eq!(w.tgt.writes(), [(Method::Delete, GUEST.to_string())]);
+    assert!(reason(&m).contains("its storage does not list it"));
+    assert_eq!(
+        w.tgt.writes(),
+        [
+            (Method::Post, STOP.to_string()),
+            (Method::Delete, GUEST.to_string())
+        ]
+    );
 
-    // Without one, or when it fails: the target's copy is kept.
-    for fail in [None, Some(true)] {
+    // When the restore fails, the target's copy is kept.
+    let w = world();
+    bad_arrival(&w);
+    target_obeys(&w);
+    let r = Restorer::new(&w.src, true);
+    let m = w
+        .run(&w.engine_with(Some(r), tuning()), "m1")
+        .await
+        .unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+    assert!(
+        reason(&m).contains("The target's copy was stopped and kept"),
+        "{}",
+        reason(&m)
+    );
+    assert_eq!(w.tgt.writes(), [(Method::Post, STOP.to_string())]);
+    assert_eq!(m.source_copy.as_deref(), Some(SOURCE_LOCKED));
+}
+
+#[tokio::test]
+async fn without_a_restorer_a_failed_arrival_is_left_running_on_the_target() {
+    // The source's copy is locked and nothing here can unlock it: stopping
+    // the target's would leave the guest down on both hosts.
+    let w = world();
+    bad_arrival(&w);
+    target_obeys(&w);
+    let m = w.run(&w.engine(), "m1").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+    let why = reason(&m);
+    assert!(
+        why.contains("its storage does not list it")
+            && why.contains(
+                "Nothing was stopped or removed: the target's copy was left as it is (running)"
+            )
+            && why.contains("run `qm unlock 101` on the source")
+            && why.contains("target copy: running, not locked"),
+        "{why}"
+    );
+    assert!(w.tgt.writes().is_empty(), "{:?}", w.tgt.writes());
+    assert_eq!(w.src.writes(), [(Method::Post, MIGRATE.to_string())]);
+    assert_eq!(m.source_copy.as_deref(), Some(SOURCE_LOCKED));
+    assert!(!w.states("m1").contains(&"rolling_back".to_string()));
+
+    // The same after a restart that finds the journal in `rolling_back`.
+    let w = world();
+    left(&w, "m2", "rolling_back", Some(&w.upid));
+    arrive(&w.src, &w.tgt);
+    target_obeys(&w);
+    let m = w.resume("m2").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+    assert!(w.tgt.writes().is_empty(), "{:?}", w.tgt.writes());
+}
+
+#[tokio::test]
+async fn an_arrival_still_settling_at_the_deadline_is_not_rolled_back() {
+    // Still locked, or not yet started, when the wait is over: wrong, but
+    // not for good. Even an engine that could restore the source leaves it.
+    for (i, late) in [status(true, Some("migrate")), status(false, None)]
+        .into_iter()
+        .enumerate()
+    {
         let w = world();
-        bad_arrival(&w);
+        let tgt = w.tgt.clone();
+        w.task_ends("OK", move |s| {
+            arrive(s, &tgt);
+            tgt.get(STATUS, late.clone());
+        });
         target_obeys(&w);
-        let r = fail.map(|f| Restorer::new(&w.src, f) as Arc<dyn SourceCopy>);
-        let m = w.run(&w.engine_with(r, tuning()), "m1").await.unwrap();
+        let r = Restorer::new(&w.src, false);
+        let m = w
+            .run(&w.engine_with(Some(r.clone()), tuning()), &format!("m{i}"))
+            .await
+            .unwrap();
         assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+        let why = reason(&m);
         assert!(
-            reason(&m).contains("The target's copy was stopped and kept"),
-            "{}",
-            reason(&m)
+            why.contains("That may still change, so the move was not undone"),
+            "{why}"
         );
         assert!(w.tgt.writes().is_empty(), "{:?}", w.tgt.writes());
+        assert!(!r.called.load(Ordering::SeqCst));
         assert_eq!(m.source_copy.as_deref(), Some(SOURCE_LOCKED));
+        // It was asked more than once before the engine gave up waiting.
+        assert!(w.tgt.count(Method::Get, STATUS) > 2);
     }
 }
 
@@ -911,7 +1190,7 @@ async fn a_rollback_removes_only_a_copy_shown_to_be_this_moves() {
     let tgt = w.tgt.clone();
     w.task_ends("OK", move |s| {
         arrive(s, &tgt);
-        tgt.get(STATUS, status(false, None));
+        tgt.get(CONTENT, json!([]));
         let mut other = cfg();
         other["smbios1"] = json!("uuid=22222222-2222-4222-8222-222222222222");
         tgt.get(CONFIG, other);
@@ -929,7 +1208,8 @@ async fn a_rollback_removes_only_a_copy_shown_to_be_this_moves() {
         "{}",
         reason(&m)
     );
-    assert!(w.tgt.writes().is_empty());
+    // Stopped for the restore, and not removed.
+    assert_eq!(w.tgt.writes(), [(Method::Post, STOP.to_string())]);
 }
 
 #[tokio::test]
