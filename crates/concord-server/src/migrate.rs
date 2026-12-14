@@ -16,11 +16,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use concord_config::{migrate_env_var, Config, ConfigError, Secrets};
-use concord_core::agent::{HostFacts, PathCheck};
+use concord_core::agent::{
+    HostFacts, MountLine, MountVerdict, MoveExpect, MoveRecord, PathCheck, RestoreSource,
+    RetireSource,
+};
 use concord_core::HostKind;
 use concord_inventory::{EstateSnapshot, Guest, InventoryHandle};
 use concord_migrate::{AgentFault, Endpoint, HostAgent, Remote, Request};
-use concord_oci::update::HttpAgent;
+use concord_oci::update::{AgentCallError, HttpAgent};
 use concord_placement::{ArchFit, Occupancy, Rule, Source};
 use concord_pve::{ApiToken, Fingerprint, HttpPveClient, PveApi, Secret};
 use concord_store::Store;
@@ -34,6 +37,8 @@ use crate::{error, not_supported, placement};
 /// can wait on the host's own storage.
 const PVE_TIMEOUT: Duration = Duration::from_secs(15);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per step of a move: the agent gives each of its own tools ten minutes.
+const AGENT_STEP_TIMEOUT: Duration = Duration::from_secs(660);
 
 /// What a preflight needs of one host; the node name comes from the inventory
 /// at request time.
@@ -146,24 +151,104 @@ impl EnrolledMigrate {
     }
 }
 
-/// The agent as a preflight asks it: only the two read-only routes.
-struct HttpHostAgent(Arc<HttpAgent>);
+/// The agent as a preflight and a move ask it.
+struct HttpHostAgent {
+    /// For the reads: a preflight does not wait long for an agent.
+    quick: Arc<HttpAgent>,
+    /// For a move's steps, which wait on a guest's stop, start or destroy.
+    slow: Arc<HttpAgent>,
+}
+
+fn fault(e: AgentCallError) -> AgentFault {
+    match e.status {
+        Some(422) => AgentFault::NotUsable(e.message),
+        Some(404) => AgentFault::Unknown(e.message),
+        Some(409) => AgentFault::Conflict(e.message),
+        _ => AgentFault::Failed(e.message),
+    }
+}
+
+impl HttpHostAgent {
+    async fn step<B: serde::Serialize>(
+        &self,
+        id: &str,
+        step: &str,
+        body: Option<&B>,
+    ) -> Result<String, AgentFault> {
+        let body = match body {
+            Some(b) => Some(serde_json::to_vec(b).map_err(|e| AgentFault::Failed(e.to_string()))?),
+            None => None,
+        };
+        self.slow
+            .move_step(id, step, body)
+            .await
+            .map(|d| d.done)
+            .map_err(fault)
+    }
+}
+
+/// A host's agent as a move uses it, for a caller that holds the agent's
+/// address itself (the live suite); the server looks its own up per request.
+pub fn host_agent(
+    url: &str,
+    fingerprint: concord_pve::Fingerprint,
+    token: &str,
+) -> Result<Arc<dyn HostAgent>, String> {
+    let one = |timeout| {
+        HttpAgent::new(url, fingerprint, token.to_string(), timeout)
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    };
+    Ok(Arc::new(HttpHostAgent {
+        quick: one(AGENT_TIMEOUT)?,
+        slow: one(AGENT_STEP_TIMEOUT)?,
+    }))
+}
 
 #[async_trait]
 impl HostAgent for HttpHostAgent {
     async fn host_report(&self) -> Result<HostFacts, String> {
-        self.0.host_report().await.map_err(|e| e.to_string())
+        self.quick.host_report().await.map_err(|e| e.to_string())
     }
 
     async fn path_check(&self, vmid: u32, index: u16) -> Result<PathCheck, AgentFault> {
-        self.0
-            .path_check(vmid, index)
+        self.quick.path_check(vmid, index).await.map_err(fault)
+    }
+
+    async fn mounts_check(&self, mounts: &[MountLine]) -> Result<Vec<MountVerdict>, AgentFault> {
+        self.quick.mounts_check(mounts).await.map_err(fault)
+    }
+
+    async fn announce(&self, id: &str, e: &MoveExpect) -> Result<MoveRecord, AgentFault> {
+        self.quick.move_announce(id, e).await.map_err(fault)
+    }
+
+    async fn detach(&self, id: &str) -> Result<String, AgentFault> {
+        self.step::<()>(id, "detach", None).await
+    }
+
+    async fn attach(&self, id: &str) -> Result<String, AgentFault> {
+        self.step::<()>(id, "attach", None).await
+    }
+
+    async fn restore(&self, id: &str, start: bool) -> Result<String, AgentFault> {
+        self.step(id, "restore", Some(&RestoreSource { start }))
             .await
-            .map_err(|e| match e.status {
-                Some(422) => AgentFault::NotUsable(e.message),
-                Some(404) => AgentFault::Unknown(e.message),
-                _ => AgentFault::Failed(e.message),
-            })
+    }
+
+    async fn retire(&self, id: &str, digest: &str) -> Result<String, AgentFault> {
+        let body = RetireSource {
+            digest: digest.to_string(),
+        };
+        self.step(id, "retire", Some(&body)).await
+    }
+
+    async fn remove_arrival(&self, id: &str) -> Result<String, AgentFault> {
+        self.step::<()>(id, "remove-arrival", None).await
+    }
+
+    async fn forget(&self, id: &str) -> Result<(), AgentFault> {
+        self.quick.move_forget(id).await.map_err(fault)
     }
 }
 
@@ -311,8 +396,10 @@ pub(crate) fn endpoint(
     // The agent is the one OCI updates use, configured or enrolled; a host without
     // one is checked without it.
     let agent = m.agent.clone().or_else(|| {
-        let a = m.agents.as_ref()?.agent(name, AGENT_TIMEOUT).ok()?;
-        Some(Arc::new(HttpHostAgent(a)) as Arc<dyn HostAgent>)
+        let agents = m.agents.as_ref()?;
+        let quick = agents.agent(name, AGENT_TIMEOUT).ok()?;
+        let slow = agents.agent(name, AGENT_STEP_TIMEOUT).ok()?;
+        Some(Arc::new(HttpHostAgent { quick, slow }) as Arc<dyn HostAgent>)
     });
     Ok(Endpoint {
         host: name.to_string(),

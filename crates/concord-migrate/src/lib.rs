@@ -34,8 +34,8 @@ mod volumes;
 
 pub use checks::MIN_PVE;
 pub use engine::{
-    Engine, EngineError, GuestLeases, Held, Move, Outcome, Progress, Remote, SourceCopy, Tuning,
-    SOURCE_LOCKED,
+    Engine, EngineError, GuestLeases, Held, Move, Outcome, Progress, Remote, Tuning, SOURCE_LOCKED,
+    SOURCE_RETIRED,
 };
 pub use gather::{AgentFault, Endpoint, HostAgent, Read};
 pub use placement::PlacementInput;

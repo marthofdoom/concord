@@ -2,6 +2,7 @@
 //! would run if none failed. Plain data, so the API, `concordctl` and the
 //! console all show the same thing.
 
+use concord_core::agent::MountLine;
 use concord_core::GuestKind;
 use serde::{Deserialize, Serialize};
 
@@ -129,6 +130,11 @@ pub struct Plan {
     pub mode: Option<Mode>,
     /// Why that mode.
     pub mode_reason: String,
+    /// A container's shared bind mounts (`mpN` and its value). Proxmox's
+    /// target would refuse them, so the host agents take them off before the
+    /// move and add them on the target before the container starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_mounts: Vec<MountLine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

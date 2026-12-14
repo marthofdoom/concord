@@ -160,3 +160,33 @@ fn the_journal_and_the_history_are_bounded() {
     assert!(s.migration("a").unwrap().is_none());
     assert!(s.migration_steps("a").unwrap().is_empty());
 }
+
+#[test]
+fn the_source_copy_of_an_ended_move_changes_only_from_the_state_named() {
+    let s = Store::in_memory().unwrap();
+    s.migration_create(&m("a", "h1", 120, 10)).unwrap();
+    // Not while the move is in flight.
+    assert!(!s
+        .migration_source_copy("a", 11, "locked-migrate", "retired", "x")
+        .unwrap());
+    s.migration_finish("a", 20, "completed", "ok", Some("locked-migrate"))
+        .unwrap();
+    assert!(!s
+        .migration_source_copy("a", 21, "something-else", "retired", "x")
+        .unwrap());
+    assert!(s
+        .migration_source_copy("a", 22, "locked-migrate", "retired", "destroyed")
+        .unwrap());
+    // Once only.
+    assert!(!s
+        .migration_source_copy("a", 23, "locked-migrate", "retired", "again")
+        .unwrap());
+    let row = s.migration("a").unwrap().unwrap();
+    assert_eq!(row.source_copy.as_deref(), Some("retired"));
+    assert_eq!(row.outcome.as_deref(), Some("completed"));
+    let last = s.migration_steps("a").unwrap().pop().unwrap();
+    assert_eq!(
+        (last.state.as_str(), last.detail.as_str()),
+        ("retired", "destroyed")
+    );
+}

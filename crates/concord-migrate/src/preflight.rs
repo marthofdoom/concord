@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use concord_core::agent::{MountLine, MountVerdict};
 use concord_core::GuestKind;
 use concord_inventory::{filter_config, Guest};
 use concord_placement::{arch_refusal, ArchFit, Occupancy, Rule};
@@ -7,7 +8,7 @@ use concord_pve::{Permissions, PveApi};
 use serde_json::{Map, Value};
 
 use crate::checks::{self, Need, StateReads};
-use crate::gather::{self, Endpoint, GuestState, Read};
+use crate::gather::{self, AgentFault, Endpoint, GuestState, Read};
 use crate::perms;
 use crate::placement::{self, PlacementInput};
 use crate::route;
@@ -205,7 +206,7 @@ pub async fn preflight(r: &Request<'_>) -> Report {
     plan.volumes = st.volumes;
     plan.storage_param = storage_param(&st.pairs);
     plan.storage_map = st.pairs;
-    binds(&layout, &mut checks);
+    plan.shared_mounts = binds(r, &layout, &mut checks).await;
     let br = checks::bridges(&layout.nics, &src, &tgt, src.firewall, tgt.firewall);
     checks.extend(br.checks);
     plan.bridge_param = bridge_param(&br.pairs);
@@ -240,11 +241,17 @@ pub async fn preflight(r: &Request<'_>) -> Report {
             .with_fix(fix),
         );
     }
-    privileges(r, &layout, &plan, &tgt, &required, &mut checks).await;
+    // A running container with shared mounts is stopped and started by
+    // Concord itself, with the migration tokens.
+    let power = running && !plan.shared_mounts.is_empty();
+    privileges(r, &layout, &plan, &tgt, &required, power, &mut checks).await;
     checks.extend(tags(r, &cfg).await);
 
     // Mode.
-    let (mode, why, check) = mode(kind, &state, &offline);
+    let (mode, mut why, check) = mode(kind, &state, &offline);
+    if power {
+        why.push_str(". Its shared bind mounts cannot travel with it, so Concord shuts it down itself, moves it stopped, and starts it on the target once the mounts are back");
+    }
     plan.mode = mode;
     plan.mode_reason = why;
     checks.push(check);
@@ -329,29 +336,148 @@ fn mode(
 /// the migration token, which may not set a bind or device mount point
 /// (`check_ct_modify_config_perm` raises "mount point type ... is only allowed
 /// for root@pam"), and `shared=1` only makes the source side skip the mount
-/// point. Concord's answer is its root agent, which detaches the binds before
-/// the move and re-attaches them on the target; that path is not built yet,
-/// so the guest fails here until it is.
-fn binds(layout: &Layout, checks: &mut Vec<Check>) {
+/// point. So a bind never travels with the config: a `shared=1` one is taken
+/// off by the source's agent before the move and added by the target's agent
+/// before the container starts, when the target's agent finds the same path
+/// there. One that is not shared holds data only this host has, and stays
+/// refused. Returns the mounts the agents will carry, empty unless every
+/// bind passed.
+async fn binds(r: &Request<'_>, layout: &Layout, checks: &mut Vec<Check>) -> Vec<MountLine> {
+    if layout.binds.is_empty() {
+        return Vec::new();
+    }
+    let mut ok = true;
+    let mut lines = Vec::new();
     for b in &layout.binds {
-        let shared = if b.shared {
-            "it is marked shared=1, which only lets PVE's source side skip it"
+        let name = format!("bind:{}", b.key);
+        if b.source.starts_with("/dev/") || b.source == "/dev" {
+            ok = false;
+            checks.push(
+                Check::fail(
+                    name,
+                    format!(
+                        "{} is a device of the host ({}): PVE lets only root@pam set a device mount point, and a device is not on another host",
+                        b.key, b.source
+                    ),
+                )
+                .with_fix(format!("this container is tied to its host by {}", b.key)),
+            );
+        } else if !b.shared {
+            ok = false;
+            checks.push(
+                Check::fail(
+                    name,
+                    format!(
+                        "{} mounts the host path {}, which is not marked shared=1: its data is on this host only, and Concord does not copy bind data yet",
+                        b.key, b.source
+                    ),
+                )
+                .with_fix(format!(
+                    "if the same data is at {} on every host (a share mounted on each), mark the mount shared: `pct set {} --{} {},shared=1`; otherwise the container stays on its host until Concord replicates bind data",
+                    b.source, r.guest.vmid, b.key, b.value
+                )),
+            );
         } else {
-            "it is not marked shared=1, which PVE's source side refuses first"
+            lines.push(MountLine {
+                key: b.key.clone(),
+                value: b.value.clone(),
+            });
+        }
+    }
+    if !ok {
+        return Vec::new();
+    }
+    let (Some(src), Some(tgt)) = (&r.source.agent, &r.target.agent) else {
+        let which = match (&r.source.agent, &r.target.agent) {
+            (None, None) => "neither host has",
+            (None, _) => "the source has no",
+            _ => "the target has no",
         };
-        checks.push(
-            Check::fail(
-                format!("bind:{}", b.key),
-                format!(
-                    "{} mounts the host path {}: {shared}, and PVE sets a mount point on the target as the migration token, which may not set a bind or device mount point. Concord moves such containers through its root agent, which detaches the bind before the move and re-attaches it on the target (from the replica for a local bind, or from the target's mount of the same share for a bind on shared storage); that path is not built yet",
-                    b.key, b.source
-                ),
-            )
-            .with_fix(format!(
-                "this container cannot move until Concord's agent re-bind path exists; keep {} as it is",
-                b.key
-            )),
-        );
+        for l in &lines {
+            checks.push(
+                Check::fail(
+                    format!("bind:{}", l.key),
+                    format!(
+                        "{} is a shared bind mount, which only root can set: the source's host agent takes it off before the move and the target's adds it before the container starts, and {which} host agent Concord can reach",
+                        l.key
+                    ),
+                )
+                .with_fix("enrol both hosts (`deploy.sh --enroll`), which installs the host agent"),
+            );
+        }
+        return Vec::new();
+    };
+    let verdicts = tgt.mounts_check(&lines).await;
+    for (l, b) in lines.iter().zip(&layout.binds) {
+        let name = format!("bind:{}", l.key);
+        let v = match &verdicts {
+            Ok(v) => v.iter().find(|v| v.key == l.key),
+            Err(e) => {
+                ok = false;
+                let why = match e {
+                    AgentFault::Unknown(_) => {
+                        "the target's host agent is older than this check; upgrade it".to_string()
+                    }
+                    other => format!("the target's host agent could not be asked ({other})"),
+                };
+                checks.push(Check::fail(
+                    name,
+                    format!("{} is a shared bind mount of {}, and whether that path is on the target is not known: {why}", l.key, b.source),
+                ));
+                continue;
+            }
+        };
+        match v {
+            Some(MountVerdict {
+                refusal: None,
+                fs_type,
+                ..
+            }) => {
+                let there = fs_type.as_deref().unwrap_or("an unnamed filesystem");
+                // The same share shows as the same kind of filesystem on both
+                // hosts; a different kind suggests a local directory that
+                // only has the share's name.
+                let here = match src.path_check(r.guest.vmid, b.index).await {
+                    Ok(p) => p.fs_type,
+                    Err(_) => None,
+                };
+                let what = format!(
+                    "{} is a shared bind mount of {}, which is on the target too ({there}); the host agents take it off before the move and add it on the target before the container starts",
+                    l.key, b.source
+                );
+                match (here, fs_type) {
+                    (Some(h), Some(t)) if h != *t => checks.push(Check::warn(
+                        name,
+                        format!("{what}. The path is on {h} on the source and on {t} on the target: make sure it is the same share on both, not a local directory of the same name"),
+                    )),
+                    _ => checks.push(Check::pass(name, what)),
+                }
+            }
+            Some(MountVerdict {
+                refusal: Some(why), ..
+            }) => {
+                ok = false;
+                checks.push(
+                    Check::fail(
+                        name,
+                        format!("{} is a shared bind mount of {}, and the target's host agent would not add it there: {why}", l.key, b.source),
+                    )
+                    .with_fix(format!("mount the share at {} on the target as it is on the source", b.source)),
+                );
+            }
+            None => {
+                ok = false;
+                checks.push(Check::fail(
+                    name,
+                    format!("the target's host agent did not answer for {}", l.key),
+                ));
+            }
+        }
+    }
+    if ok {
+        lines
+    } else {
+        Vec::new()
     }
 }
 
@@ -664,6 +790,7 @@ async fn privileges(
     plan: &Plan,
     tgt: &gather::Side,
     required: &perms::Required,
+    power: bool,
     checks: &mut Vec<Check>,
 ) {
     let vmid = r.guest.vmid;
@@ -671,18 +798,24 @@ async fn privileges(
     // Source.
     match &r.source.migrate {
         Ok(api) => {
-            let h = Held {
+            let mut held = Held {
                 api: api.as_ref(),
                 cache: BTreeMap::new(),
-            }
-            .any(&vm_path, "VM.Migrate")
-            .await;
-            let needs = vec![Need {
+            };
+            let mut needs = vec![Need {
                 path: vm_path.clone(),
                 privilege: "VM.Migrate".into(),
                 what: "start the move".into(),
-                held: h,
+                held: held.any(&vm_path, "VM.Migrate").await,
             }];
+            if power {
+                needs.push(Need {
+                    path: vm_path.clone(),
+                    privilege: "VM.PowerMgmt".into(),
+                    what: "shut the container down before its shared mounts are taken off".into(),
+                    held: held.any(&vm_path, "VM.PowerMgmt").await,
+                });
+            }
             checks.push(checks::privileges(
                 "token:source",
                 "source",
@@ -725,6 +858,13 @@ async fn privileges(
             "create the guest".into(),
         ),
     ];
+    if power {
+        specs.push((
+            vm_path.clone(),
+            "VM.PowerMgmt".into(),
+            "start the container once its shared mounts are back".into(),
+        ));
+    }
     let targets: BTreeSet<&str> = plan
         .storage_map
         .iter()

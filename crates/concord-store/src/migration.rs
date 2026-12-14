@@ -250,6 +250,31 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Records what became of the copy an ended move left on its source
+    /// (`from` → `to`), with a journal line. `false` when the move has not
+    /// ended or its copy is not recorded as `from`.
+    pub fn migration_source_copy(
+        &self,
+        id: &str,
+        t: u64,
+        from: &str,
+        to: &str,
+        detail: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE migration SET source_copy = ?3
+             WHERE id = ?1 AND ended IS NOT NULL AND source_copy = ?2",
+            params![id, from, to],
+        )?;
+        if n == 1 {
+            add_step(&tx, id, t, to, detail)?;
+        }
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
     /// Notes that a cancel was asked for. `false`: the move has ended, or
     /// there is none.
     pub fn migration_request_cancel(&self, id: &str) -> Result<bool, StoreError> {
