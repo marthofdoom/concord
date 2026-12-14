@@ -445,6 +445,7 @@ async fn the_api_wants_the_token() {
         store: Arc::new(store_with(&host, t.path())),
         auth: Arc::new(Auth::new(hash_token("tok"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     });
     let call = |uri: &str, auth: Option<&str>| {
         let mut r = Request::get(uri);
@@ -1537,6 +1538,7 @@ async fn the_api_reports_a_casefold_tree_as_refused() {
         store: Arc::new(s),
         auth: Arc::new(Auth::new(hash_token("tok"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     });
     let call = |r: axum::http::request::Builder, body: Body| {
         let mut r = r.header("authorization", "Bearer tok").body(body).unwrap();
@@ -1904,6 +1906,7 @@ async fn the_new_routes_are_gated_and_strict() {
         store: Arc::new(store_with(&host, &base.join("store"))),
         auth: Arc::new(Auth::new(hash_token("tok"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     });
     let call = |uri: &str, auth: Option<&str>| {
         let mut r = Request::get(uri);
@@ -1962,6 +1965,7 @@ fn config_app(base: &Path, host: &FakeHost) -> axum::Router {
         store: Arc::new(store_with(host, &base.join("store"))),
         auth: Arc::new(Auth::new(hash_token("tok"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     })
 }
 

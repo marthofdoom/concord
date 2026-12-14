@@ -155,6 +155,10 @@ if ((remove)); then
 			say "$store is not a store this script made (no $MARK, or not a path it manages); left in place"
 		else
 			[[ -e $R$store/snapshots ]] && act rm -rf -- "$R$store/snapshots"
+			# What the agent recorded of migrations announced to it. Without a
+			# record no agent retires or restores a copy a move left behind:
+			# that is then root's (qm/pct unlock, then start or destroy).
+			[[ -e $R$store/migrations ]] && act rm -rf -- "$R$store/migrations"
 			act rm -f -- "$R$store/$MARK"
 			if ((!dry)) && ! rmdir -- "$R$store" 2>/dev/null; then
 				say "$store holds files the agent did not make; left in place"

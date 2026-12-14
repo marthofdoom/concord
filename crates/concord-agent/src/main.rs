@@ -29,6 +29,7 @@ use concord_agent::config::{Config, Role, DEFAULT_PATH};
 use concord_agent::guest::PveHost;
 use concord_agent::hostfacts::HostFactsSource;
 use concord_agent::http::{router, serve, Admit, App};
+use concord_agent::migration::{Migrations, PveTools};
 use concord_agent::runner::{CommandRunner, SystemRunner};
 use concord_agent::setup::{
     cert_sha256, colon_hex, ensure_certificate, fingerprint, write_hashes, write_new,
@@ -372,10 +373,15 @@ async fn run_pve(c: Config) -> anyhow::Result<()> {
         Box::new(PveHost::new(c.lxc_config_dir.clone(), c.pct.clone())),
     );
     store.recover_locks();
+    let moves = Migrations::new(
+        store_dir.clone(),
+        Box::new(PveTools::new(c.lxc_config_dir.clone(), c.pct.clone())),
+    );
     let app = router(App {
         store: Arc::new(store),
         auth: Arc::new(auth),
         facts: Arc::new(HostFactsSource::new(c.required_modules.clone())),
+        moves: Some(Arc::new(moves)),
     });
     let listener = tokio::net::TcpListener::bind(c.listen).await?;
     tracing::info!(version = concord_core::VERSION, listen = %c.listen, store = %store_dir.display(), allow = ?c.allow, "concord-agent serving");

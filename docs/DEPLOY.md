@@ -1176,8 +1176,15 @@ host it tracked.
 ## Installing the host agent
 
 The agent runs on the PVE host itself, never in a guest, and only when you
-install it, **per host**, as root. It is needed only for OCI containers whose
-configuration lives in bind mounts (ARCHITECTURE section 7).
+install it, **per host**, as root. It is needed for OCI containers whose
+configuration lives in bind mounts (ARCHITECTURE section 7), and it is the
+root half of a migration: on the source it retires or restores the copy
+Proxmox leaves locked there, on the target it removes what a cancelled
+migration left and adds a container's shared bind mounts. A host without it
+can still be a source or a target; a move then reports what only root can do
+instead of doing it (a failed arrival is not rolled back, a cancel's leftover
+stays on the target with the command that removes it), and a container with
+shared bind mounts is refused.
 [`deploy.sh --enroll`](#enable-updates-on-a-host) installs it, with its token
 stored for `concordctl`; what follows is the installer on its own.
 
@@ -1248,7 +1255,10 @@ it left behind.
 `--store` must be a new or empty directory of its own (not a system or PVE
 path); the installer marks it. Remove the agent with `concord-agent-install.sh
 --remove` (or `deploy/agent/install.sh --remove`), which refuses while the store holds bind snapshots unless `--force`.
-It deletes only what it made: the store's `snapshots/` and marker, then the
+It deletes only what it made: the store's `snapshots/`, its `migrations/`
+(the agent's record of each move announced to it; without a record the agent
+retires or restores nothing, so a copy a move left locked is then yours:
+`qm unlock`/`pct unlock`, then start or destroy it) and marker, then the
 store directory if nothing else is in it. Copies that restores set aside beside
 the binds are listed, never deleted.
 

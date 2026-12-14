@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_core::agent::{
-    ApiError, GuestBinds, GuestConfigView, HostFacts, PathCheck, SnapshotInfo, SnapshotRequest,
+    ApiError, GuestBinds, GuestConfigView, HostFacts, MountLine, MountVerdict, MountsCheck,
+    MoveDone, MoveExpect, MoveRecord, PathCheck, SnapshotInfo, SnapshotRequest,
 };
 use concord_pve::{pinned_client_config, Fingerprint};
 use serde::de::DeserializeOwned;
@@ -153,6 +154,64 @@ impl HttpAgent {
             reqwest::Method::GET,
             &format!("/v1/paths/{vmid}/mp{index}"),
             None,
+        )
+        .await
+    }
+}
+
+/// The migration calls (`/v1/migrations/{id}`), and the read-only mount check.
+impl HttpAgent {
+    /// `POST /v1/mounts/check`.
+    pub async fn mounts_check(
+        &self,
+        mounts: &[MountLine],
+    ) -> Result<Vec<MountVerdict>, AgentCallError> {
+        let body = serde_json::to_vec(&MountsCheck {
+            mounts: mounts.to_vec(),
+        })
+        .map_err(|e| err(e.to_string()))?;
+        self.need(reqwest::Method::POST, "/v1/mounts/check", Some(body))
+            .await
+    }
+
+    /// `PUT /v1/migrations/{id}`.
+    pub async fn move_announce(
+        &self,
+        id: &str,
+        e: &MoveExpect,
+    ) -> Result<MoveRecord, AgentCallError> {
+        let body = serde_json::to_vec(e).map_err(|e| err(e.to_string()))?;
+        self.need(
+            reqwest::Method::PUT,
+            &format!("/v1/migrations/{id}"),
+            Some(body),
+        )
+        .await
+    }
+
+    /// `DELETE /v1/migrations/{id}`.
+    pub async fn move_forget(&self, id: &str) -> Result<(), AgentCallError> {
+        self.call::<serde_json::Value>(
+            reqwest::Method::DELETE,
+            &format!("/v1/migrations/{id}"),
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `POST /v1/migrations/{id}/{step}`: `detach`, `attach`,
+    /// `remove-arrival`, or `restore` and `retire` with their bodies.
+    pub async fn move_step(
+        &self,
+        id: &str,
+        step: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<MoveDone, AgentCallError> {
+        self.need(
+            reqwest::Method::POST,
+            &format!("/v1/migrations/{id}/{step}"),
+            body,
         )
         .await
     }

@@ -77,7 +77,7 @@ fn now() -> u64 {
 
 /// Written to a sibling, fsynced and renamed over, so a crash leaves the old
 /// file or the new one.
-fn write_atomic(p: &Path, data: &[u8]) -> Result<(), AgentError> {
+pub(crate) fn write_atomic(p: &Path, data: &[u8]) -> Result<(), AgentError> {
     let tmp = p.with_extension("tmp");
     let err = |e: std::io::Error| Internal(format!("{}: {e}", p.display()));
     let mut f = fs::OpenOptions::new()

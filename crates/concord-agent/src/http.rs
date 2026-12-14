@@ -8,9 +8,12 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use concord_core::agent::{ApiError, Health, HostFacts, SnapshotRequest};
+use concord_core::agent::{
+    ApiError, Health, HostFacts, MountsCheck, MoveExpect, RestoreSource, RetireSource,
+    SnapshotRequest,
+};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
@@ -21,6 +24,7 @@ use tower::ServiceExt;
 
 use crate::auth::{Auth, Verdict};
 use crate::hostfacts::HostFactsSource;
+use crate::migration::Migrations;
 use crate::store::{AgentError, Store};
 
 #[derive(Clone)]
@@ -28,6 +32,8 @@ pub struct App {
     pub store: Arc<Store>,
     pub auth: Arc<Auth>,
     pub facts: Arc<HostFactsSource>,
+    /// The migration calls; `None` leaves them unserved (501).
+    pub moves: Option<Arc<Migrations>>,
 }
 
 /// The address a request came from, put on it by [`serve`].
@@ -185,6 +191,84 @@ async fn guest_config(State(app): State<App>, Path(vmid): Path<u32>) -> Response
     }
 }
 
+/// Runs one migration call off the async threads: a destroy or a start
+/// takes as long as the guest and its storage do.
+async fn moved<T: serde::Serialize + Send + 'static>(
+    app: &App,
+    what: &'static str,
+    id: &str,
+    f: impl FnOnce(&Migrations) -> Result<T, AgentError> + Send + 'static,
+) -> Response {
+    let Some(m) = app.moves.clone() else {
+        return fail(
+            StatusCode::NOT_IMPLEMENTED,
+            "this agent does not serve the migration calls",
+        );
+    };
+    tracing::info!(id, what, "migration call");
+    match blocking(move || f(&m)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            tracing::warn!(id, what, error = %e, "migration call refused");
+            e.into_response()
+        }
+    }
+}
+
+async fn move_expect(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<MoveExpect>,
+) -> Response {
+    let i = id.clone();
+    moved(&app, "announce", &id, move |m| m.expect(&i, &req)).await
+}
+
+async fn move_forget(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let i = id.clone();
+    moved(&app, "forget", &id, move |m| m.forget(&i)).await
+}
+
+async fn move_detach(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let i = id.clone();
+    moved(&app, "detach", &id, move |m| m.detach(&i)).await
+}
+
+async fn move_attach(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let i = id.clone();
+    moved(&app, "attach", &id, move |m| m.attach(&i)).await
+}
+
+async fn move_restore(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<RestoreSource>,
+) -> Response {
+    let i = id.clone();
+    moved(&app, "restore", &id, move |m| m.restore(&i, req.start)).await
+}
+
+async fn move_retire(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<RetireSource>,
+) -> Response {
+    let i = id.clone();
+    moved(&app, "retire", &id, move |m| m.retire(&i, &req.digest)).await
+}
+
+async fn move_remove_arrival(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let i = id.clone();
+    moved(&app, "remove-arrival", &id, move |m| m.remove_arrival(&i)).await
+}
+
+async fn mounts_check(State(app): State<App>, Json(req): Json<MountsCheck>) -> Response {
+    moved(&app, "mounts-check", "-", move |m| {
+        m.check_mounts(&req.mounts)
+    })
+    .await
+}
+
 async fn health() -> Json<serde_json::Value> {
     let h = Health {
         ok: true,
@@ -211,6 +295,16 @@ pub fn router(app: App) -> Router {
         .route("/v1/host/report", get(host_report))
         .route("/v1/paths/{vmid}/{mp}", get(path_check))
         .route("/v1/config/{vmid}", get(guest_config))
+        .route("/v1/mounts/check", post(mounts_check))
+        .route("/v1/migrations/{id}", put(move_expect).delete(move_forget))
+        .route("/v1/migrations/{id}/detach", post(move_detach))
+        .route("/v1/migrations/{id}/attach", post(move_attach))
+        .route("/v1/migrations/{id}/restore", post(move_restore))
+        .route("/v1/migrations/{id}/retire", post(move_retire))
+        .route(
+            "/v1/migrations/{id}/remove-arrival",
+            post(move_remove_arrival),
+        )
         .route("/v1/appliance", axum::routing::any(not_this_role))
         .route("/v1/appliance/{*rest}", axum::routing::any(not_this_role))
         .route_layer(middleware::from_fn_with_state(app.clone(), gate));

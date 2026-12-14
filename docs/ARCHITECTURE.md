@@ -109,7 +109,8 @@ because host paths cannot be read through the API. Its shape:
   `GET /v1/config/{vmid}` (a container's config, for the guests PVE refuses to
   the read-only token), takes only a guest id (100 to 999999999); see
   "Configs PVE refuses" under §1.
-- **It never takes a path from the caller.** The caller names binds by `mpN`
+- **It never takes a path from the caller**, with one exception that is named
+  below (the shared mounts a migration target adds). The caller names binds by `mpN`
   index and the source it expects; the agent reads `/etc/pve/lxc/{vmid}.conf`
   itself (current section only), and refuses a mismatch, a volume or device
   mount, a path that is not absolute and canonical, reached through any symlink,
@@ -174,6 +175,86 @@ because host paths cannot be read through the API. Its shape:
   parent is another filesystem. Snapshot ids are chosen by the caller and
   recorded before the request, so a crashed caller can find what it asked for.
 - One operation at a time, each logged with vmid, id, mount, source and size.
+
+**Update (CON-12): what only root can do for a migration.** Proxmox leaves a
+moved guest on its source stopped and locked `migrate`, leaves an unfinished
+copy on the target when a migration task is stopped, and lets only `root@pam`
+set a bind mount point; no API token can undo, remove or set any of the three
+(`skiplock` is root's: `API2/Qemu.pm` 2875-2877; `pct destroy` has no
+`skiplock` at all, `API2/LXC.pm` 815-935; `check_ct_modify_config_perm`,
+`PVE/LXC.pm` 1633-1638: a mount point that is not a volume "is only allowed
+for root@pam"; qemu-server 9.2.15, pve-container 6.1.20). On a PVE host the agent
+therefore has seven more routes, all behind the token:
+
+- `PUT /v1/migrations/{id}` **announces a move, before anything is sent to
+  Proxmox**, with the guest, its kind, whether this host is its source or
+  target, the other host's name, and for a target the storages the move will
+  write to and the shared mounts it will need. The agent looks at its own host
+  and keeps a record under the id (`<store>/migrations/{id}.json`). As a
+  source: the guest must be there and not locked, and the agent reads the
+  container's shared bind mounts from the config itself. As a target: the VMID
+  must be free in both guest kinds, and none of the named storages may hold a
+  volume of it. A repeated announcement with the same body answers the
+  record; any other use of an id is refused. A newer announcement for the same
+  guest ends an older record that was never ended. At most 1024 records; ended
+  ones are dropped after 30 days.
+- `POST /v1/migrations/{id}/retire` (source) destroys the copy a completed
+  move left: only if the agent reads `lock: migrate` in the config now, the
+  guest is stopped, no task of it runs on the node, and the config's digest
+  (PVE's own: SHA-1 of the file) is the one the caller presents, so nothing
+  that changed since the caller verified the move is removed. A VM is
+  destroyed with `qm destroy --skiplock`; a container is unlocked (only if the
+  lock is still `migrate`) and destroyed, and locked again if the destroy
+  fails. Neither purges the guest from backup jobs or frees volumes its config
+  does not name: that is what PVE's own `delete` does after a migration
+  (`LXC/Migrate.pm` 543-551).
+- `POST /v1/migrations/{id}/restore` (source) makes the copy the guest again:
+  clears `lock: migrate`, puts back the mounts `detach` took off, and starts
+  it when asked. A guest locked by anything else, or one that is locked and
+  has a running process, is not touched.
+- `POST /v1/migrations/{id}/remove-arrival` (target) removes what a stopped
+  migration left: a config locked `migrate` (a VM) or `create` (a container),
+  stopped or, for a VM, with only the QEMU process that waits for the guest
+  (`qmpstatus: inmigrate`), which is ended first; then the volumes of that
+  VMID still on the announced storages, which a container's unfinished config
+  does not name. A running guest, an unlocked one, a guest of the other kind,
+  and a guest with a task running are refused (the last with 409, so the
+  caller may ask again).
+- `POST /v1/migrations/{id}/detach` (source) and `.../attach` (target) carry a
+  container's shared bind mounts across: off the stopped, unlocked container
+  before the move (exactly the `mpN` lines the record holds; a config that
+  shows any other bind is refused), and onto the arrived container, stopped
+  and unlocked, before it starts. Both read the config back afterwards.
+- `DELETE /v1/migrations/{id}` ends the record; nothing more is done under it.
+- `POST /v1/mounts/check` is read-only: whether this agent would add the given
+  mount lines to a container (the preflight asks the target's agent).
+
+**How the agent knows a call is Concord's own move** is that record: its own
+observation of the host, made before the move, which no later call can supply.
+A source copy is retired or restored only for a guest the agent saw unlocked
+when the move was announced and reads locked `migrate` now; a copy is removed
+from a target only where the agent saw the VMID free and the storages empty of
+it, so whatever holds the VMID now arrived since. A signature from the server
+was considered and adds nothing: the bearer token already says the caller is
+the server, and the agent holds no other key to check one against. What the
+record does not defend against is a caller that holds the token and announces
+a move it then does not make; such a caller could, for example, have a
+stopped guest started through `restore`. The token is the trust boundary, as
+it is for the bind snapshots.
+
+**The one path a caller supplies.** The mount lines a target adds come from
+the caller, because they are in the config of a guest on another host and
+there is no channel between two hosts that root on one vouches for (Proxmox
+applies the migrated config as the migration token, which may not set a bind
+mount; any config key that token may set, anyone holding its privileges may
+set too). The target's agent fixes the lines in its record when the move is
+announced and holds each to its own rules, then and again before adding it:
+`shared=1`, only the properties a mount point has, a mount path, and a source
+that passes every check a bind source passes above (absolute, canonical, no
+symlink on the way, an existing directory, outside the system trees and the
+agent's store), never a device. It cannot tell a share that every host mounts
+from a local directory that happens to have the same path: `shared=1` is the
+operator's statement that it is the former, exactly as it is to Proxmox.
 
 Its original job, starting the container Concord runs in (CON-23), is still to
 come.
