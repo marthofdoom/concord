@@ -245,7 +245,10 @@ async fn move_restore(
     Json(req): Json<RestoreSource>,
 ) -> Response {
     let i = id.clone();
-    moved(&app, "restore", &id, move |m| m.restore(&i, req.start)).await
+    moved(&app, "restore", &id, move |m| {
+        m.restore(&i, req.start, &req.proof)
+    })
+    .await
 }
 
 async fn move_retire(
@@ -255,6 +258,11 @@ async fn move_retire(
 ) -> Response {
     let i = id.clone();
     moved(&app, "retire", &id, move |m| m.retire(&i, &req.digest)).await
+}
+
+async fn move_release(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let i = id.clone();
+    moved(&app, "release", &id, move |m| m.release(&i)).await
 }
 
 async fn move_remove_arrival(State(app): State<App>, Path(id): Path<String>) -> Response {
@@ -301,6 +309,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/migrations/{id}/attach", post(move_attach))
         .route("/v1/migrations/{id}/restore", post(move_restore))
         .route("/v1/migrations/{id}/retire", post(move_retire))
+        .route("/v1/migrations/{id}/release", post(move_release))
         .route(
             "/v1/migrations/{id}/remove-arrival",
             post(move_remove_arrival),

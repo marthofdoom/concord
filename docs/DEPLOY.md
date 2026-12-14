@@ -1216,6 +1216,29 @@ new token and replaces every old one, and is also the repair for a token hash
 file the agent cannot read (it then refuses every token): it is the one
 operation that does not read that file. `--remove` uninstalls it (below).
 
+Two keys of `agent.toml` are for migrations, and neither is written by the
+installer (add them by hand, then `systemctl restart concord-agent`):
+
+- `shared_roots = ["/srv/shared", ...]` (default: none). When a container
+  with shared bind mounts (`mpN: /host/path,mp=...,shared=1`) arrives, the
+  agent adds a mount only if it finds the host path on a network filesystem
+  itself (NFS, CIFS/SMB3, CephFS, or sshfs, GlusterFS, ceph-fuse, rclone or
+  s3fs over FUSE; nothing under `/mnt/pve`), whatever the line says. A
+  directory that is shared some other way (a replicated local filesystem, a
+  cluster filesystem, a storage under `/mnt/pve`) must be under a root listed
+  here. Listing a root is your statement that every directory under it may be
+  handed to a container and holds the same data on every host. A root is an
+  absolute path without a trailing slash, not a system tree and not all of
+  `/srv`, `/mnt` or `/home`. With the key set, the agent refuses to start
+  unless `agent.toml` is owned by root and writable by nobody else (it is, as
+  installed).
+- `move_record_ttl_secs = 259200` (default: 72 h; 3600 to 2592000). How long
+  after a move is announced the agent still acts for it. After that the copy
+  a move left locked on its source is no longer retired or restored by the
+  agent, and what a stopped move left on the target is no longer removed:
+  both are then yours (`qm unlock`/`pct unlock`, then start or destroy). Keep
+  it well above the 24 h the server follows one transfer for.
+
 To upgrade the agent, rerun the new release's installer the same way (or
 `deploy.sh --enroll` from the new release). It replaces the binary and restarts the service, and
 keeps the rest: the token (not shown again; the token file you stored stays

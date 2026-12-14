@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_core::agent::{
     ApiError, GuestBinds, GuestConfigView, HostFacts, MountLine, MountVerdict, MountsCheck,
-    MoveDone, MoveExpect, MoveRecord, PathCheck, SnapshotInfo, SnapshotRequest,
+    MoveDone, MoveExpect, MoveRecord, MoveReleased, PathCheck, SnapshotInfo, SnapshotRequest,
 };
 use concord_pve::{pinned_client_config, Fingerprint};
 use serde::de::DeserializeOwned;
@@ -198,6 +198,16 @@ impl HttpAgent {
         )
         .await
         .map(drop)
+    }
+
+    /// `POST /v1/migrations/{id}/release`.
+    pub async fn move_release(&self, id: &str) -> Result<MoveReleased, AgentCallError> {
+        self.need(
+            reqwest::Method::POST,
+            &format!("/v1/migrations/{id}/release"),
+            None,
+        )
+        .await
     }
 
     /// `POST /v1/migrations/{id}/{step}`: `detach`, `attach`,

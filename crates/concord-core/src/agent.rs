@@ -261,10 +261,18 @@ pub struct MoveExpect {
     /// Target only: the storages the move's volumes land on.
     #[serde(default)]
     pub storages: Vec<String>,
-    /// Target only: the shared bind mounts to add once the container has
-    /// arrived. A source reads its own from the guest's config.
+    /// The container's shared bind mounts. The target keeps them to add
+    /// once the container has arrived. The source reads its own in the
+    /// guest's config and refuses the move if these are not the same.
     #[serde(default)]
     pub mounts: Vec<MountLine>,
+    /// Source only: the `proof_hash` of the target agent's record of this
+    /// move. The source's agent restores its copy only for the proof that
+    /// hashes to it, which the target's agent gives out once no copy of the
+    /// guest can run there (`release`). Without it the source's agent
+    /// restores nothing for the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_hash: Option<String>,
 }
 
 /// An agent's record of a move, as it answers `PUT /v1/migrations/{id}`.
@@ -281,6 +289,10 @@ pub struct MoveRecord {
     /// Source: the shared bind mounts the agent read in the guest's config
     /// when the move was announced. Target: the ones it was given.
     pub mounts: Vec<MountLine>,
+    /// Hex SHA-256 of the proof the target's agent gives out with `release`.
+    /// Target: of its own proof. Source: the one it was announced with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_hash: Option<String>,
 }
 
 /// `POST /v1/migrations/{id}/restore`.
@@ -288,6 +300,9 @@ pub struct MoveRecord {
 pub struct RestoreSource {
     /// Start the guest once it is unlocked and has its mounts back.
     pub start: bool,
+    /// What the target's agent answered to `release`: its word that no copy
+    /// of the guest can run on the target.
+    pub proof: String,
 }
 
 /// `POST /v1/migrations/{id}/retire`.
@@ -302,6 +317,15 @@ pub struct RetireSource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveDone {
     pub done: String,
+}
+
+/// The answer to `POST /v1/migrations/{id}/release`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveReleased {
+    pub done: String,
+    /// What the source's agent wants before it restores its copy. Not for a
+    /// log or a journal.
+    pub proof: String,
 }
 
 /// `POST /v1/mounts/check`: whether these shared bind mounts could be added

@@ -21,6 +21,28 @@
 //!   move was announced, so whatever holds it now arrived since, and only
 //!   while it still carries the lock an unfinished arrival carries.
 //!
+//! **A record's claim ends.** Once the target's agent has seen the guest
+//! there unlocked, the guest has arrived: the record says so from then on,
+//! and a lock the guest carries later (Proxmox's own migration of it to a
+//! third host leaves it stopped and locked `migrate`, exactly as an
+//! unfinished arrival looks) is not this move's. The agent looks on every
+//! call for the move and on a timer ([`Migrations::observe`]). And every
+//! record ends by itself [`Limits::record_ttl`] after its announcement, so
+//! one that nobody closed (a move that needed attention, a forget that was
+//! lost) permits nothing for longer than that.
+//!
+//! **A source copy is restored only when the target says it holds no
+//! running copy.** Two running copies of one guest are two writers on its
+//! shared mounts. The two agents share no key and no channel, so the target's
+//! agent makes a random proof when the move is announced and gives out only
+//! its hash; the caller hands that hash to the source's agent with its own
+//! announcement. `release` on the target answers with the proof once the
+//! agent itself finds that no copy of the guest can run there: none is
+//! there, or an unfinished one that only root can start, or the arrived one
+//! stopped, which the agent then locks so that no token can start it.
+//! `restore` on the source does nothing without the proof that hashes to
+//! what it was announced with, and ends the record when it is done.
+//!
 //! A signature from the server would add nothing: the bearer token already
 //! says the caller is the server, and the agent has no other key to check
 //! one against. What the record adds is the agent's own observation, made
@@ -31,12 +53,33 @@
 //! of a guest on another host, and there is no channel between two hosts
 //! that root on one of them vouches for (Proxmox applies a migrated config as
 //! the migration token, which may not set a bind mount, and any key the token
-//! may set, anyone with that privilege may set). So the target's agent takes
-//! the lines when the move is announced, fixes them in its record, and holds
-//! each to its own rules, then and again before it adds them: `shared=1`,
-//! only the keys a mount point has, and a source that passes every check a
-//! bind source passes elsewhere in the agent (absolute, plain, no symlink on
-//! the way, a directory, outside the system trees and the agent's store).
+//! may set, anyone with that privilege may set). The caller's text is
+//! therefore not what makes a directory one the agent will hand to a
+//! container; the agent's own look at this host is. A line is taken only if
+//!
+//! - its source passes every check a bind source passes elsewhere in the
+//!   agent (absolute, plain, no symlink on the way, a directory, outside the
+//!   system trees and the agent's store), and
+//! - the agent finds the directory on a network filesystem (the mount table
+//!   and `statfs` must both say so), outside `/mnt/pve` where Proxmox mounts
+//!   the storages that hold other guests' disks and backups; or under a
+//!   directory root named in `shared_roots` in the agent's own config file,
+//!   which is empty unless root on this host filled it. `shared=1` in the
+//!   line is required and proves nothing, and
+//! - it is an `mpN` line with a host path, a mount path, and no property
+//!   outside [`BIND_KEYS`].
+//!
+//! The lines are fixed in the record when the move is announced and judged
+//! then and again before they are added, and they are added only to a
+//! container that is unprivileged with Proxmox's own id mapping: root in a
+//! privileged container is root on the host's files. The source's agent is
+//! given the same lines and refuses the move unless they are the shared
+//! mounts it reads in the guest's config itself.
+//!
+//! What remains: whoever holds the agent's token and a Proxmox token that may
+//! create containers can have a directory of a network share this host
+//! mounts, or of a `shared_roots` tree, bound into an unprivileged container
+//! of their own, and reads there what the share lets an unmapped user read.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -46,7 +89,7 @@ use std::time::Duration;
 
 use concord_core::agent::{
     bind_source, valid_snapshot_id, MountLine, MountVerdict, MoveDone, MoveExpect, MoveRecord,
-    MoveRole,
+    MoveReleased, MoveRole,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +107,38 @@ pub const MAX_RECORDS: usize = 1024;
 const KEEP_CLOSED_SECS: u64 = 30 * 24 * 3600;
 const MAX_MOUNTS: usize = 32;
 const MAX_STORAGES: usize = 16;
+/// Where Proxmox mounts its network storages (`/mnt/pve/<storage>`): other
+/// guests' disk images and backups.
+const PVE_STORAGE_MOUNTS: &str = "/mnt/pve";
+
+/// How often the agent looks at the guests of its open records
+/// ([`Migrations::observe`]): reads of local files, so often enough that an
+/// arrival is on record long before Proxmox could move the guest on.
+pub const OBSERVE_EVERY: Duration = Duration::from_secs(20);
+
+/// What root on this host set for the migration calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Directory trees a mount source may be under without being on a
+    /// network filesystem (`shared_roots` of the agent's config).
+    pub shared_roots: Vec<PathBuf>,
+    /// How long after its announcement a record permits anything
+    /// (`move_record_ttl_secs`).
+    pub record_ttl: Duration,
+}
+
+/// Three days: three times the longest the engine follows one transfer
+/// (24 h), and long enough for a copy to be retired after its grace period.
+pub const DEFAULT_RECORD_TTL_SECS: u64 = 72 * 3600;
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            shared_roots: Vec::new(),
+            record_ttl: Duration::from_secs(DEFAULT_RECORD_TTL_SECS),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -128,6 +203,9 @@ pub trait MoveHost: Send + Sync {
     /// The volumes `storage` holds for the guest.
     fn volumes(&self, storage: &str, vmid: u32) -> Result<Vec<String>, String>;
     fn free_volume(&self, volid: &str) -> Result<(), String>;
+    /// The network filesystem the directory is on, as the mount table names
+    /// it, or why it is on none. The path is absolute and canonical.
+    fn network_fs(&self, dir: &Path) -> Result<String, String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +227,26 @@ struct Rec {
     /// can tell "already gone" from "never there".
     #[serde(default)]
     removing: bool,
+    /// Target: when the agent first saw the guest here unlocked. From then on
+    /// it is not an unfinished arrival, whatever locks it later.
+    #[serde(default)]
+    arrived: Option<u64>,
+    /// Target: [`fingerprint`] of the arrived guest's config when it was
+    /// first seen. A guest with another is not the one that arrived.
+    #[serde(default)]
+    arrived_as: Option<String>,
+    /// Target: the agent found that no copy can run here and gave its proof
+    /// out, so the source's copy may be the guest again. Nothing is added to
+    /// a copy here after that.
+    #[serde(default)]
+    released: bool,
+    /// Target: the proof `release` answers with. Never logged.
+    #[serde(default)]
+    proof: Option<String>,
+    /// Target: the hash of `proof`. Source: the hash a restore's proof must
+    /// have, `None` when the move was announced without one.
+    #[serde(default)]
+    proof_hash: Option<String>,
     /// What ended the record, and when; a closed record permits nothing.
     #[serde(default)]
     closed: Option<String>,
@@ -167,6 +265,7 @@ impl Rec {
             created: self.created,
             storages: self.storages.clone(),
             mounts: self.mounts.clone(),
+            proof_hash: self.proof_hash.clone(),
         }
     }
 }
@@ -176,6 +275,7 @@ pub struct Migrations {
     /// The agent's store, which no mount may overlap.
     store_root: PathBuf,
     host: Box<dyn MoveHost>,
+    limits: Limits,
     /// One call at a time: they are rare, and each reads before it writes.
     lock: Mutex<()>,
 }
@@ -246,6 +346,64 @@ const MP_KEYS: &[&str] = &[
     "shared",
     "size",
 ];
+
+/// What a bind mount's line may carry for this agent to add it: its source
+/// (`volume`) and mount path (`mp`), `shared`, which Proxmox wants on a bind
+/// that migrates, and the properties that only narrow what the container
+/// gets or mean nothing for a bind: `ro`, the `nodev`/`noexec`/`nosuid`
+/// family in `mountoptions`, and the booleans `acl`, `backup` and
+/// `replicate`. `quota` and `size` belong to volumes: a line with them is
+/// not a bind as Proxmox writes one.
+pub const BIND_KEYS: &[&str] = &[
+    "volume",
+    "mp",
+    "shared",
+    "ro",
+    "acl",
+    "backup",
+    "replicate",
+    "mountoptions",
+];
+
+/// `mountoptions` as Proxmox takes it (`PVE::LXC::Config`,
+/// `$valid_mount_option_re`).
+const MOUNT_OPTIONS: &[&str] = &[
+    "discard", "lazytime", "noatime", "nodev", "noexec", "nosuid",
+];
+
+fn boolean(v: &str) -> bool {
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        "1" | "on" | "yes" | "true" | "0" | "off" | "no" | "false"
+    )
+}
+
+/// Why a property of a bind mount's line is not one this agent adds.
+fn bind_prop(key: &str, value: &str) -> Result<(), String> {
+    let ok = match key {
+        "volume" => true,
+        // Inside the container: absolute and plain. Proxmox checks the rest.
+        "mp" => {
+            value.starts_with('/')
+                && value != "/"
+                && !Path::new(value)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        }
+        "shared" | "ro" | "acl" | "backup" | "replicate" => boolean(value),
+        "mountoptions" => value.split(';').all(|o| MOUNT_OPTIONS.contains(&o)),
+        _ => {
+            return Err(format!(
+                "`{key}` is not a property the agent sets on a bind mount"
+            ))
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("`{key}={value}` is not a value the agent sets"))
+    }
+}
 
 /// A mount point value as its properties, the bare first item being
 /// `volume`. `None` when it is not a property string of a mount point.
@@ -322,6 +480,73 @@ fn bind_lines(conf: &str) -> Vec<(MountLine, bool)> {
     out
 }
 
+/// The same shared mounts, in whatever order each side lists them.
+fn same_lines(a: &[MountLine], b: &[MountLine]) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|x| {
+            b.iter()
+                .any(|y| x.key == y.key && same_mount(&x.value, &y.value))
+        })
+}
+
+/// Whether the container is unprivileged with Proxmox's own id mapping:
+/// `unprivileged: 1`, which no API call can change after creation
+/// (`PVE::LXC::Config`, "read-only option"), and no `lxc.idmap` of root's.
+fn unprivileged(conf: &str) -> bool {
+    let values = |key: &'static str| {
+        conf.lines()
+            .take_while(|l| !l.starts_with('['))
+            .filter_map(|l| l.split_once(':'))
+            .filter(move |(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim())
+    };
+    values("unprivileged").eq(["1"]) && values("lxc.idmap").next().is_none()
+}
+
+fn lines_text(m: &[MountLine]) -> String {
+    if m.is_empty() {
+        return "none".into();
+    }
+    m.iter()
+        .map(|m| format!("{}: {}", m.key, m.value))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// What tells one guest's config from another's on the same VMID: SHA-256
+/// of its current section's lines, sorted, without the lock, the comments
+/// and the mount points in `own` (the ones this move adds itself).
+fn fingerprint(conf: &str, own: &[MountLine]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut lines: Vec<&str> = conf
+        .lines()
+        .take_while(|l| !l.starts_with('['))
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| {
+            l.split_once(':').is_none_or(|(k, _)| {
+                let k = k.trim();
+                k != "lock" && !own.iter().any(|m| m.key == k)
+            })
+        })
+        .collect();
+    lines.sort_unstable();
+    let mut h = Sha256::new();
+    for l in lines {
+        h.update(l.as_bytes());
+        h.update(b"\n");
+    }
+    crate::auth::hex(&h.finalize())
+}
+
+fn proof_hash(proof: &str) -> String {
+    crate::auth::hex(&crate::auth::hash_token(proof))
+}
+
+fn hash_shaped(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn conf_lock(conf: &str) -> Option<&str> {
     conf.lines()
         .take_while(|l| !l.starts_with('['))
@@ -330,11 +555,12 @@ fn conf_lock(conf: &str) -> Option<&str> {
 }
 
 impl Migrations {
-    pub fn new(store_root: PathBuf, host: Box<dyn MoveHost>) -> Self {
+    pub fn new(store_root: PathBuf, host: Box<dyn MoveHost>, limits: Limits) -> Self {
         Migrations {
             dir: store_root.join("migrations"),
             store_root,
             host,
+            limits,
             lock: Mutex::new(()),
         }
     }
@@ -398,12 +624,80 @@ impl Migrations {
         Ok(out)
     }
 
-    /// The open record `id` in `role`, or why there is none.
+    /// Ends an open record whose time is up. Returns whether it did.
+    fn expire(&self, r: &mut Rec) -> Result<bool, AgentError> {
+        let ttl = self.limits.record_ttl.as_secs();
+        if r.closed.is_some() || now().saturating_sub(r.created) <= ttl {
+            return Ok(false);
+        }
+        self.close(r, &format!("expired {ttl} s after it was announced"))?;
+        tracing::info!(id = %r.id, vmid = r.vmid, "move record expired");
+        Ok(true)
+    }
+
+    /// Marks a target's record once the guest is seen here unlocked: it has
+    /// arrived. Returns whether the record changed.
+    ///
+    /// Not while a task of the guest runs here, and only if the config reads
+    /// the same after that was asked: the incoming migration's own task
+    /// writes the config in steps, and between two of them the file carries
+    /// no lock (`API2/LXC.pm`, `mtunnel`, the `config` command).
+    fn note_arrival(&self, r: &mut Rec, conf: &str) -> Result<bool, AgentError> {
+        if r.role != MoveRole::Target || r.arrived.is_some() || conf_lock(conf).is_some() {
+            return Ok(false);
+        }
+        if !self.host.active_tasks(r.vmid).map_err(Internal)?.is_empty()
+            || self.conf(r.kind, r.vmid)?.as_deref() != Some(conf)
+        {
+            return Ok(false);
+        }
+        r.arrived = Some(now());
+        r.arrived_as = Some(fingerprint(conf, &r.mounts));
+        tracing::info!(id = %r.id, vmid = r.vmid, "the move's guest has arrived");
+        Ok(true)
+    }
+
+    /// Whether the guest whose config is `conf` is the one this record saw
+    /// arrive.
+    fn as_arrived(r: &Rec, conf: &str) -> Result<(), AgentError> {
+        if r.arrived_as.as_deref() == Some(fingerprint(conf, &r.mounts).as_str()) {
+            Ok(())
+        } else {
+            Err(Conflict(format!(
+                "guest {}'s config is not the one that arrived with move {}; it was changed or is another guest, and is not touched",
+                r.vmid, r.id
+            )))
+        }
+    }
+
+    /// What a timer runs: ends the records whose time is up, and looks at
+    /// every open target's guest so that an arrival is on record soon after
+    /// it happened, whether or not the caller ever asks again.
+    pub fn observe(&self) -> Result<(), AgentError> {
+        let _g = self.guard();
+        for mut r in self.all()? {
+            if r.closed.is_some() || self.expire(&mut r)? {
+                continue;
+            }
+            if r.role == MoveRole::Target && r.arrived.is_none() {
+                if let Some(conf) = self.conf(r.kind, r.vmid)? {
+                    if self.note_arrival(&mut r, &conf)? {
+                        self.save(&r)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The record `id` in `role`, or why there is none. One whose time is up
+    /// is ended first.
     fn open(&self, id: &str, role: MoveRole) -> Result<Rec, AgentError> {
         valid_id(id)?;
-        let r = self
+        let mut r = self
             .load(id)?
             .ok_or_else(|| NotFound(format!("no move {id} was announced to this agent")))?;
+        self.expire(&mut r)?;
         if r.role != role {
             return Err(Conflict(format!(
                 "this host is not the {} of move {id}",
@@ -446,6 +740,9 @@ impl Migrations {
         }
         let p = mp_props(&m.value)
             .ok_or_else(|| format!("{}: not a mount point's property string", m.key))?;
+        for (k, v) in &p {
+            bind_prop(k, v).map_err(|e| format!("{}: {e}", m.key))?;
+        }
         let src = p
             .get("volume")
             .ok_or_else(|| format!("{}: no source", m.key))?;
@@ -458,10 +755,37 @@ impl Migrations {
         if !on(p.get("shared")) {
             return Err(format!("{}: not marked shared=1", m.key));
         }
-        if !p.get("mp").is_some_and(|t| t.starts_with('/')) {
+        if !p.contains_key("mp") {
             return Err(format!("{}: no mount path (mp=)", m.key));
         }
-        fsops::check_bind_dir(src, &self.store_root)
+        let dir = fsops::check_bind_dir(src, &self.store_root)?;
+        self.shared_here(&dir)
+            .map_err(|e| format!("{}: {e}", m.key))?;
+        Ok(dir)
+    }
+
+    /// Whether this host itself makes `dir` a directory a container may be
+    /// handed: under a root named in the agent's config, or on a network
+    /// filesystem. The caller's `shared=1` is not asked.
+    fn shared_here(&self, dir: &Path) -> Result<(), String> {
+        let listed = self.limits.shared_roots.iter().any(|r| {
+            // A root that is not there, or is behind a symlink, names nothing.
+            fs::canonicalize(r).is_ok_and(|c| c == *r && dir.starts_with(&c))
+        });
+        if listed {
+            return Ok(());
+        }
+        let how = "the agent adds a mount only from a network filesystem, or from under a directory named in `shared_roots` in its own config";
+        if dir.starts_with(PVE_STORAGE_MOUNTS) {
+            return Err(format!(
+                "{} is under {PVE_STORAGE_MOUNTS}, where Proxmox mounts storages that hold other guests' disks and backups; {how}",
+                dir.display()
+            ));
+        }
+        self.host
+            .network_fs(dir)
+            .map(drop)
+            .map_err(|e| format!("{e}; {how}"))
     }
 
     /// `POST /v1/mounts/check`: read-only.
@@ -486,10 +810,15 @@ impl Migrations {
             .collect())
     }
 
-    /// Drops closed records past their keep time, then the oldest closed
-    /// ones while there are too many.
+    /// Ends the open records whose time is up, drops closed records past
+    /// their keep time, then the oldest closed ones while there are too many.
     fn prune(&self, all: &mut Vec<Rec>) {
         let t = now();
+        for r in all.iter_mut() {
+            if let Err(e) = self.expire(r) {
+                tracing::warn!(id = %r.id, error = %e, "cannot end an expired move record");
+            }
+        }
         all.sort_by_key(|r| r.closed_at.unwrap_or(u64::MAX));
         let mut kept = Vec::new();
         let mut over = all.len().saturating_sub(MAX_RECORDS - 1);
@@ -521,10 +850,17 @@ impl Migrations {
         if e.mounts.len() > MAX_MOUNTS {
             return Err(BadRequest(format!("more than {MAX_MOUNTS} mounts")));
         }
-        if e.role == MoveRole::Source && !(e.mounts.is_empty() && e.storages.is_empty()) {
-            return Err(BadRequest(
-                "a source reads its mounts itself and has no storages to name".into(),
-            ));
+        if e.role == MoveRole::Source && !e.storages.is_empty() {
+            return Err(BadRequest("a source has no storages to name".into()));
+        }
+        match (e.role, &e.proof_hash) {
+            (MoveRole::Target, Some(_)) => {
+                return Err(BadRequest("a target makes its proof itself".into()))
+            }
+            (MoveRole::Source, Some(h)) if !hash_shaped(h) => {
+                return Err(BadRequest("proof_hash is 64 hex digits".into()))
+            }
+            _ => {}
         }
         if !e.mounts.is_empty() && kind != Kind::Lxc {
             return Err(BadRequest("only a container has mount points".into()));
@@ -537,7 +873,12 @@ impl Migrations {
                 && r.role == e.role
                 && r.peer == e.peer
                 && r.storages == e.storages
-                && (e.role == MoveRole::Source || r.mounts == e.mounts);
+                && match e.role {
+                    MoveRole::Source => {
+                        same_lines(&r.mounts, &e.mounts) && r.proof_hash == e.proof_hash
+                    }
+                    MoveRole::Target => r.mounts == e.mounts,
+                };
             return if same {
                 Ok(r.public())
             } else {
@@ -554,6 +895,7 @@ impl Migrations {
             )));
         }
         let mut mounts = e.mounts.clone();
+        let (mut proof, mut hash) = (None, e.proof_hash.clone());
         match e.role {
             MoveRole::Source => {
                 let conf = self.conf(kind, e.vmid)?.ok_or_else(|| {
@@ -563,11 +905,23 @@ impl Migrations {
                     return Err(Conflict(format!("guest {} is locked ({l})", e.vmid)));
                 }
                 if kind == Kind::Lxc {
-                    mounts = bind_lines(&conf)
+                    // The agent's own reading is what it keeps; the caller's
+                    // lines are only held against it, so a move planned with
+                    // other mounts than the guest has does not start.
+                    let own: Vec<MountLine> = bind_lines(&conf)
                         .into_iter()
                         .filter(|(_, shared)| *shared)
                         .map(|(m, _)| m)
                         .collect();
+                    if !same_lines(&own, &mounts) {
+                        return Err(Conflict(format!(
+                            "container {}'s config holds other shared bind mounts ({}) than the move was announced with ({})",
+                            e.vmid,
+                            lines_text(&own),
+                            lines_text(&mounts)
+                        )));
+                    }
+                    mounts = own;
                 }
             }
             MoveRole::Target => {
@@ -599,6 +953,9 @@ impl Migrations {
                 if keys.len() != mounts.len() {
                     return Err(BadRequest("a mount point key is named twice".into()));
                 }
+                let p = crate::auth::new_token().map_err(|e| Internal(e.to_string()))?;
+                hash = Some(proof_hash(&p));
+                proof = Some(p);
             }
         }
         // A move announced earlier for this guest and never ended has lost
@@ -620,6 +977,11 @@ impl Migrations {
             mounts,
             detached: false,
             removing: false,
+            arrived: None,
+            arrived_as: None,
+            released: false,
+            proof,
+            proof_hash: hash,
             closed: None,
             closed_at: None,
         };
@@ -748,12 +1110,17 @@ impl Migrations {
     /// to the container that arrived, before it is started.
     pub fn attach(&self, id: &str) -> Result<MoveDone, AgentError> {
         let _g = self.guard();
-        let r = self.open(id, MoveRole::Target)?;
+        let mut r = self.open(id, MoveRole::Target)?;
         Self::not_closed(&r)?;
         if r.mounts.is_empty() {
             return Ok(MoveDone {
                 done: "the move has no mounts to add".into(),
             });
+        }
+        if r.released {
+            return Err(Conflict(format!(
+                "move {id} gave its copy here up for the source's to be restored; nothing is added to it"
+            )));
         }
         let vmid = r.vmid;
         let conf = self
@@ -768,6 +1135,16 @@ impl Migrations {
             )));
         }
         self.idle(vmid)?;
+        if self.note_arrival(&mut r, &conf)? {
+            self.save(&r)?;
+        }
+        Self::as_arrived(&r, &conf)?;
+        // Root in a privileged container is root on the directory.
+        if !unprivileged(&conf) {
+            return Err(Refused(format!(
+                "container {vmid} is privileged, or has an id mapping of its own; the agent adds a host directory only to an unprivileged container"
+            )));
+        }
         // Again, now: the directory may have gone since the move was announced.
         for m in &r.mounts {
             self.vet_mount(m).map_err(Refused)?;
@@ -786,10 +1163,31 @@ impl Migrations {
     /// `POST /v1/migrations/{id}/restore`: makes the source's copy the guest
     /// again: unlocks it if the move left it locked `migrate`, puts back the
     /// mounts the move took off, and starts it when asked.
-    pub fn restore(&self, id: &str, start: bool) -> Result<MoveDone, AgentError> {
+    ///
+    /// Only with the target agent's proof that no copy can run there (see the
+    /// module's head): a restore asked for again later, when the guest runs
+    /// on the target, has no such proof to bring. A restore that is done
+    /// ends the record, so its proof is good once.
+    pub fn restore(&self, id: &str, start: bool, proof: &str) -> Result<MoveDone, AgentError> {
+        use subtle::ConstantTimeEq;
         let _g = self.guard();
-        let r = self.open(id, MoveRole::Source)?;
+        let mut r = self.open(id, MoveRole::Source)?;
+        if r.closed.as_deref() == Some("restored") {
+            return Ok(MoveDone {
+                done: "the copy was already restored".into(),
+            });
+        }
         Self::not_closed(&r)?;
+        let Some(want) = &r.proof_hash else {
+            return Err(Conflict(format!(
+                "move {id} was announced here without the target agent's proof hash, so nothing can show this agent that no copy runs on the target; only root restores this copy (unlock, then start)"
+            )));
+        };
+        if !bool::from(proof_hash(proof).as_bytes().ct_eq(want.as_bytes())) {
+            return Err(Refused(format!(
+                "that is not the target agent's proof for move {id}: the target has not said that no copy can run there (`release`)"
+            )));
+        }
         let (kind, vmid) = (r.kind, r.vmid);
         let conf = self
             .conf(kind, vmid)?
@@ -852,6 +1250,7 @@ impl Migrations {
             }
             did.push("started it".to_string());
         }
+        self.close(&mut r, "restored")?;
         tracing::info!(
             id,
             vmid,
@@ -980,9 +1379,29 @@ impl Migrations {
                 other.as_str()
             )));
         }
+        let conf = self.conf(kind, vmid)?;
+        if let Some(c) = &conf {
+            if self.note_arrival(&mut r, c)? {
+                self.save(&r)?;
+            }
+        }
+        // A guest that arrived is the move's unfinished copy no longer: a
+        // lock it carries now, or volumes of its VMID, are someone else's
+        // (Proxmox's own migration of it leaves it stopped and locked
+        // `migrate`). Unless this agent locked it itself, in `release`.
+        if r.arrived.is_some() {
+            if !r.released {
+                return Err(Conflict(format!(
+                    "guest {vmid} arrived here with move {id} and has been seen unlocked: it is not an unfinished arrival, and nothing of it is removed"
+                )));
+            }
+            if let Some(c) = &conf {
+                Self::as_arrived(&r, c)?;
+            }
+        }
         self.idle(vmid)?;
         let mut did = Vec::new();
-        if let Some(conf) = self.conf(kind, vmid)? {
+        if let Some(conf) = conf {
             // What Proxmox leaves when a migration is stopped: a VM's config
             // locked `migrate`, a container's locked `create`
             // (`API2/Qemu.pm` and `API2/LXC.pm`, `mtunnel`). An arrival that
@@ -1064,6 +1483,111 @@ impl Migrations {
                 did.join(", ")
             },
         })
+    }
+
+    /// `POST /v1/migrations/{id}/release`: answers with the proof the
+    /// source's agent wants before it restores its copy, once this agent
+    /// itself finds that no copy of the guest can run on this host:
+    ///
+    /// - there is none; or
+    /// - there is an unfinished arrival, locked as Proxmox leaves one, with
+    ///   no guest running in it (only root starts a locked guest); or
+    /// - the guest that arrived is stopped: the agent then locks it
+    ///   `migrate`, so that no token starts it again, and `remove-arrival`
+    ///   may destroy it. Only root unlocks it (`qm unlock`, `pct unlock`).
+    ///
+    /// The record keeps that the copy was given up; nothing is attached to
+    /// it afterwards.
+    pub fn release(&self, id: &str) -> Result<MoveReleased, AgentError> {
+        let _g = self.guard();
+        let mut r = self.open(id, MoveRole::Target)?;
+        Self::not_closed(&r)?;
+        let (kind, vmid) = (r.kind, r.vmid);
+        let proof = r
+            .proof
+            .clone()
+            .ok_or_else(|| Internal(format!("the record of move {id} holds no proof")))?;
+        let other = match kind {
+            Kind::Qemu => Kind::Lxc,
+            Kind::Lxc => Kind::Qemu,
+        };
+        if self.conf(other, vmid)?.is_some() {
+            return Err(Conflict(format!(
+                "VMID {vmid} is a {} guest here, which this move did not bring",
+                other.as_str()
+            )));
+        }
+        self.idle(vmid)?;
+        let done = match self.conf(kind, vmid)? {
+            None => "no copy of the guest is on this host".to_string(),
+            Some(conf) => {
+                let noted = self.note_arrival(&mut r, &conf)?;
+                let lock = conf_lock(&conf).map(str::to_string);
+                let run = self.run(kind, vmid)?;
+                match (lock.as_deref(), r.arrived.is_some()) {
+                    (None, _) => {
+                        Self::as_arrived(&r, &conf)?;
+                        if run != Run::Stopped {
+                            if noted {
+                                self.save(&r)?;
+                            }
+                            return Err(Conflict(format!(
+                                "guest {vmid} is running here; the source's copy is not restored beside it"
+                            )));
+                        }
+                        // The record first: a crash after the lock must find
+                        // whose lock it is.
+                        r.released = true;
+                        self.save(&r)?;
+                        self.host
+                            .set_lock(kind, vmid, "migrate")
+                            .map_err(|e| Internal(format!("locking guest {vmid}: {e}")))?;
+                        let after = self.conf(kind, vmid)?.unwrap_or_default();
+                        if conf_lock(&after) != Some("migrate") {
+                            return Err(Internal(format!(
+                                "guest {vmid} is not locked after its lock was set"
+                            )));
+                        }
+                        "the arrived copy is stopped and was locked `migrate`".to_string()
+                    }
+                    // Locked after it arrived: this agent's own lock, or it
+                    // is not this move's to give up.
+                    (Some("migrate"), true) if r.released => {
+                        Self::as_arrived(&r, &conf)?;
+                        if run != Run::Stopped {
+                            return Err(Conflict(format!(
+                                "guest {vmid} is locked and has a running process; not touched"
+                            )));
+                        }
+                        "the arrived copy is stopped and locked `migrate`".to_string()
+                    }
+                    (Some(l), true) => {
+                        return Err(Conflict(format!(
+                            "guest {vmid} arrived here with move {id} and was locked `{l}` since, not by this agent: it is not this move's to give up"
+                        )))
+                    }
+                    (Some(l @ ("migrate" | "create")), false) => {
+                        if run == Run::Running {
+                            return Err(Conflict(format!(
+                                "guest {vmid} is locked `{l}` and running here"
+                            )));
+                        }
+                        format!("the unfinished copy is locked `{l}` and runs no guest")
+                    }
+                    (Some(l), false) => {
+                        return Err(Conflict(format!(
+                            "guest {vmid} is locked `{l}`, which no migration leaves"
+                        )))
+                    }
+                }
+            }
+        };
+        if !r.released {
+            r.released = true;
+            self.save(&r)?;
+        }
+        tracing::info!(id, vmid, kind = kind.as_str(), done, "target copy released");
+        Ok(MoveReleased { done, proof })
     }
 
     /// `DELETE /v1/migrations/{id}`: the move is over; nothing more may be
@@ -1342,6 +1866,10 @@ impl MoveHost for PveTools {
 
     fn free_volume(&self, volid: &str) -> Result<(), String> {
         self.tool(&self.pvesm, &["free", volid], SLOW).map(drop)
+    }
+
+    fn network_fs(&self, dir: &Path) -> Result<String, String> {
+        fsops::network_fs_of(dir)
     }
 }
 

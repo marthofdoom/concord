@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use concord_core::agent::{MountLine, MoveExpect, MoveRole};
 
+use std::path::Path;
+
 use super::*;
 
 #[derive(Default)]
@@ -14,6 +16,10 @@ struct State {
     calls: Vec<String>,
     /// Calls whose name is here fail.
     fail: Vec<&'static str>,
+    /// A config that is written while the tasks are being read.
+    meanwhile: Option<(Kind, u32, String)>,
+    /// Directory trees that are on a network filesystem.
+    network: Vec<std::path::PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -63,10 +69,17 @@ impl MoveHost for Fake {
         Ok(self.st().run.get(&vmid).copied().unwrap_or(Run::Stopped))
     }
     fn active_tasks(&self, _: u32) -> Result<Vec<String>, String> {
-        Ok(self.st().tasks.clone())
+        let mut s = self.st();
+        if let Some((kind, vmid, text)) = s.meanwhile.take() {
+            s.confs.insert((kind, vmid), text);
+        }
+        Ok(s.tasks.clone())
     }
     fn set_lock(&self, kind: Kind, vmid: u32, lock: &str) -> Result<(), String> {
         self.call("set_lock", format!("lock {vmid} {lock}"))?;
+        if self.st().fail.contains(&"lock_kept") {
+            return Ok(());
+        }
         let c = self.get(kind, vmid).ok_or("gone")?;
         self.conf(kind, vmid, &format!("lock: {lock}\n{c}"));
         Ok(())
@@ -132,28 +145,56 @@ impl MoveHost for Fake {
         }
         Ok(())
     }
+    fn network_fs(&self, dir: &Path) -> Result<String, String> {
+        if self.st().network.iter().any(|n| dir.starts_with(n)) {
+            Ok("nfs4".into())
+        } else {
+            Err(format!("{}: on a local filesystem (ext4)", dir.display()))
+        }
+    }
 }
 
 struct Env {
     _t: tempfile::TempDir,
+    root: std::path::PathBuf,
     host: Fake,
     m: Migrations,
-    /// A directory a bind mount may name.
+    /// A directory a bind mount may name: the fake host has it on a network
+    /// filesystem.
     share: String,
 }
 
 fn env() -> Env {
+    env_with(Limits::default())
+}
+
+fn env_with(limits: Limits) -> Env {
     let t = tempfile::tempdir().unwrap();
     // The temp directory may sit behind a symlink (`/tmp` on some hosts).
     let root = std::fs::canonicalize(t.path()).unwrap();
     let share = root.join("share");
     std::fs::create_dir(&share).unwrap();
     let host = Fake::default();
+    host.st().network.push(share.clone());
     Env {
-        m: Migrations::new(root.join("store"), Box::new(host.clone())),
+        m: Migrations::new(root.join("store"), Box::new(host.clone()), limits),
         host,
         share: share.to_string_lossy().into_owned(),
+        root,
         _t: t,
+    }
+}
+
+impl Env {
+    /// Announces a target and returns the proof its `release` would give.
+    fn hash_of(&self, id: &str) -> String {
+        self.m.load(id).unwrap().unwrap().proof_hash.unwrap()
+    }
+    /// Sets a record's announcement back by `secs`.
+    fn age(&self, id: &str, secs: u64) {
+        let mut r = self.m.load(id).unwrap().unwrap();
+        r.created -= secs;
+        self.m.save(&r).unwrap();
     }
 }
 
@@ -165,6 +206,7 @@ fn expect(vmid: u32, kind: &str, role: MoveRole) -> MoveExpect {
         peer: "other".into(),
         storages: Vec::new(),
         mounts: Vec::new(),
+        proof_hash: None,
     }
 }
 
@@ -173,6 +215,19 @@ fn target(vmid: u32, kind: &str, storages: &[&str], mounts: &[MountLine]) -> Mov
         storages: storages.iter().map(|s| s.to_string()).collect(),
         mounts: mounts.to_vec(),
         ..expect(vmid, kind, MoveRole::Target)
+    }
+}
+
+/// What the target's agent would answer to `release`, for a source that is
+/// tested alone.
+const PROOF: &str = "the-target-agents-proof";
+
+/// A source announced with the hash of [`PROOF`].
+fn source(vmid: u32, kind: &str, mounts: &[MountLine]) -> MoveExpect {
+    MoveExpect {
+        mounts: mounts.to_vec(),
+        proof_hash: Some(proof_hash(PROOF)),
+        ..expect(vmid, kind, MoveRole::Source)
     }
 }
 
@@ -185,6 +240,10 @@ fn mp(key: &str, value: String) -> MountLine {
 
 const VM: &str = "cores: 1\nsmbios1: uuid=1\n";
 const CT: &str = "arch: amd64\nhostname: c\nrootfs: local:181/vm-181-disk-0.raw,size=1G\n";
+
+/// A container as it arrives: unprivileged, without its bind mounts.
+const UCT: &str =
+    "arch: amd64\nhostname: c\nrootfs: local:181/vm-181-disk-0.raw,size=1G\nunprivileged: 1\n";
 
 fn is_conflict(r: Result<impl std::fmt::Debug, AgentError>) -> String {
     match r {
@@ -364,7 +423,7 @@ fn shared_source(e: &Env) -> MountLine {
         ),
     );
     let r =
-        e.m.expect("m1", &expect(181, "lxc", MoveRole::Source))
+        e.m.expect("m1", &source(181, "lxc", std::slice::from_ref(&line)))
             .unwrap();
     assert_eq!(r.mounts, vec![line.clone()]);
     line
@@ -423,14 +482,19 @@ fn restore_unlocks_puts_the_mounts_back_and_starts() {
     // What a completed move leaves: stopped, locked `migrate`, no mounts.
     let c = e.host.get(Kind::Lxc, 181).unwrap();
     e.host.conf(Kind::Lxc, 181, &format!("lock: migrate\n{c}"));
-    e.m.restore("m1", true).unwrap();
+    e.m.restore("m1", true, PROOF).unwrap();
     let c = e.host.get(Kind::Lxc, 181).unwrap();
     assert!(conf_lock(&c).is_none(), "{c}");
     assert!(c.contains(&format!("mp0: {}", line.value)), "{c}");
     assert_eq!(e.host.st().run[&181], Run::Running);
     // Asked again after a lost answer: already done.
     let n = e.host.calls().len();
-    assert!(e.m.restore("m1", true).unwrap().done.contains("already"));
+    assert!(e
+        .m
+        .restore("m1", true, PROOF)
+        .unwrap()
+        .done
+        .contains("already"));
     assert_eq!(e.host.calls().len(), n);
 }
 
@@ -438,28 +502,35 @@ fn restore_unlocks_puts_the_mounts_back_and_starts() {
 fn restore_touches_only_a_copy_a_migration_left() {
     let e = env();
     e.host.conf(Kind::Qemu, 181, VM);
-    e.m.expect("m1", &expect(181, "qemu", MoveRole::Source))
-        .unwrap();
+    e.m.expect("m1", &source(181, "qemu", &[])).unwrap();
     // Another lock is not a migration's.
     e.host.conf(Kind::Qemu, 181, &format!("lock: backup\n{VM}"));
-    is_conflict(e.m.restore("m1", true));
+    is_conflict(e.m.restore("m1", true, PROOF));
     // Locked `migrate` with a process: a migration still under way.
     e.host
         .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
     e.host.st().run.insert(181, Run::Running);
-    is_conflict(e.m.restore("m1", true));
+    is_conflict(e.m.restore("m1", true, PROOF));
     e.host.st().run.insert(181, Run::Stopped);
     e.host.st().tasks.push("UPID:x".into());
-    is_conflict(e.m.restore("m1", true));
+    is_conflict(e.m.restore("m1", true, PROOF));
     assert!(e.host.calls().is_empty());
     e.host.st().tasks.clear();
     // Without `start` it is unlocked and left stopped.
-    e.m.restore("m1", false).unwrap();
+    e.m.restore("m1", false, PROOF).unwrap();
     assert_eq!(e.host.calls(), ["unlock 181 migrate"]);
     // A forgotten move permits nothing more.
-    e.m.forget("m1").unwrap();
-    is_conflict(e.m.restore("m1", true));
-    assert!(matches!(e.m.restore("nope", true), Err(NotFound(_))));
+    e.host
+        .conf(Kind::Qemu, 182, &format!("lock: migrate\n{VM}"));
+    e.m.expect("m2", &source(182, "qemu", &[])).unwrap_err();
+    e.host.conf(Kind::Qemu, 182, VM);
+    e.m.expect("m2", &source(182, "qemu", &[])).unwrap();
+    e.host
+        .conf(Kind::Qemu, 182, &format!("lock: migrate\n{VM}"));
+    e.m.forget("m2").unwrap();
+    is_conflict(e.m.restore("m2", true, PROOF));
+    assert_eq!(e.host.calls(), ["unlock 181 migrate"]);
+    assert!(matches!(e.m.restore("nope", true, PROOF), Err(NotFound(_))));
 }
 
 /// A VM announced as the source of `m1`, then left as a completed move
@@ -584,11 +655,9 @@ fn only_an_unfinished_arrival_of_the_announced_move_is_removed() {
     let e = env();
     e.m.expect("m1", &target(181, "qemu", &["local"], &[]))
         .unwrap();
-    // An arrival that finished is unlocked.
-    e.host.conf(Kind::Qemu, 181, VM);
-    is_conflict(e.m.remove_arrival("m1"));
     e.host.conf(Kind::Qemu, 181, &format!("lock: backup\n{VM}"));
-    is_conflict(e.m.remove_arrival("m1"));
+    let why = is_conflict(e.m.remove_arrival("m1"));
+    assert!(why.contains("locked `backup`"), "{why}");
     // Locked `migrate` but really running: the guest, not a waiting process.
     e.host
         .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
@@ -625,6 +694,449 @@ fn only_an_unfinished_arrival_of_the_announced_move_is_removed() {
 }
 
 #[test]
+fn a_guest_seen_unlocked_has_arrived_and_is_never_removed_as_unfinished() {
+    // Seen by the removal call itself, by the timer's look, or by attach.
+    for seen_by in ["call", "timer"] {
+        let e = env();
+        e.m.expect("m1", &target(181, "qemu", &["local"], &[]))
+            .unwrap();
+        e.host.conf(Kind::Qemu, 181, VM);
+        match seen_by {
+            "call" => {
+                let why = is_conflict(e.m.remove_arrival("m1"));
+                assert!(why.contains("arrived"), "{why}");
+            }
+            _ => e.m.observe().unwrap(),
+        }
+        assert!(e.m.load("m1").unwrap().unwrap().arrived.is_some());
+        // Later Proxmox itself migrates the guest on and leaves its copy
+        // here stopped and locked `migrate`, with a disk on the storage:
+        // exactly what an unfinished arrival looks like.
+        e.host
+            .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+        e.host
+            .st()
+            .volumes
+            .insert("local".into(), vec!["local:181/vm-181-disk-0.raw".into()]);
+        let why = is_conflict(e.m.remove_arrival("m1"));
+        assert!(why.contains("arrived"), "{seen_by}: {why}");
+        // Nor after the guest is gone: the volumes are not this move's.
+        e.host.st().confs.clear();
+        is_conflict(e.m.remove_arrival("m1"));
+        assert!(e.host.calls().is_empty(), "{seen_by}");
+        // And the target does not give such a copy up for a restore.
+        e.host
+            .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+        let why = is_conflict(e.m.release("m1"));
+        assert!(why.contains("not by this agent"), "{why}");
+        assert!(e.host.calls().is_empty());
+    }
+    // The incoming migration's own task writes the config in steps, and it
+    // carries no lock between two of them: that is not an arrival.
+    let e = env();
+    e.m.expect("m1", &target(181, "lxc", &[], &[])).unwrap();
+    e.host
+        .conf(Kind::Lxc, 181, "arch: amd64\nunprivileged: 1\n");
+    e.host.st().tasks.push("UPID:vzmtunnel".into());
+    e.m.observe().unwrap();
+    is_conflict(e.m.remove_arrival("m1"));
+    assert!(e.m.load("m1").unwrap().unwrap().arrived.is_none());
+    e.host.st().tasks.clear();
+    // Nor is a config that the task finished writing while it was asked for.
+    e.host.st().meanwhile = Some((Kind::Lxc, 181, format!("lock: migrate\n{UCT}")));
+    e.m.observe().unwrap();
+    assert!(e.m.load("m1").unwrap().unwrap().arrived.is_none());
+    e.m.remove_arrival("m1").unwrap();
+    // A guest never seen unlocked is still an unfinished arrival.
+    let e = env();
+    e.m.expect("m1", &target(181, "qemu", &[], &[])).unwrap();
+    e.host
+        .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+    e.m.observe().unwrap();
+    assert!(e.m.load("m1").unwrap().unwrap().arrived.is_none());
+    e.m.remove_arrival("m1").unwrap();
+}
+
+#[test]
+fn a_record_permits_nothing_after_its_time() {
+    let ttl = Limits {
+        record_ttl: Duration::from_secs(3600),
+        ..Limits::default()
+    };
+    // The target: an unfinished copy is not removed, nor given up.
+    let e = env_with(ttl.clone());
+    e.m.expect("m1", &target(181, "qemu", &["local"], &[]))
+        .unwrap();
+    e.host
+        .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+    e.age("m1", 3599);
+    e.m.observe().unwrap();
+    assert!(e.m.load("m1").unwrap().unwrap().closed.is_none());
+    e.age("m1", 2);
+    let why = is_conflict(e.m.remove_arrival("m1"));
+    assert!(why.contains("expired"), "{why}");
+    is_conflict(e.m.release("m1"));
+    is_conflict(e.m.attach("m1"));
+    assert!(e.host.calls().is_empty());
+    // The timer ends it too, without a call.
+    let e = env_with(ttl.clone());
+    e.m.expect("m1", &target(181, "qemu", &[], &[])).unwrap();
+    e.age("m1", 3601);
+    e.m.observe().unwrap();
+    let r = e.m.load("m1").unwrap().unwrap();
+    assert!(r.closed.unwrap().contains("expired"));
+    // The source: neither retired nor restored.
+    let e = env_with(ttl);
+    e.host.conf(Kind::Qemu, 181, VM);
+    e.m.expect("m1", &source(181, "qemu", &[])).unwrap();
+    e.host
+        .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+    let d = e.host.digest(Kind::Qemu, 181).unwrap();
+    e.age("m1", 3601);
+    is_conflict(e.m.retire("m1", &d));
+    is_conflict(e.m.restore("m1", true, PROOF));
+    is_conflict(e.m.detach("m1"));
+    assert!(e.host.calls().is_empty());
+    // An expired record no longer counts against the bound on open ones.
+    assert!(e.m.all().unwrap().iter().all(|r| r.closed.is_some()));
+}
+
+#[test]
+fn a_mount_source_is_one_this_host_itself_shares() {
+    let e = env();
+    // A local directory that passes every path rule: `/root/.ssh` is one.
+    let local = e.root.join("local");
+    std::fs::create_dir(&local).unwrap();
+    let line = |dir: &Path| mp("mp0", format!("{},mp=/x,shared=1", dir.display()));
+    let verdict = |m: &Migrations, l: &MountLine| {
+        m.check_mounts(std::slice::from_ref(l))
+            .unwrap()
+            .remove(0)
+            .refusal
+    };
+    let why = verdict(&e.m, &line(&local)).unwrap();
+    assert!(
+        why.contains("local filesystem") && why.contains("shared_roots"),
+        "{why}"
+    );
+    assert!(matches!(
+        e.m.expect("m1", &target(181, "lxc", &[], &[line(&local)])),
+        Err(Refused(_))
+    ));
+    // The same directory on a network filesystem is taken.
+    assert_eq!(verdict(&e.m, &line(Path::new(&e.share))), None);
+    // Or under a root this host's own config names; a sibling is not.
+    let listed = env_with(Limits {
+        shared_roots: vec![e.root.join("local")],
+        ..Limits::default()
+    });
+    let sub = local.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    assert_eq!(verdict(&listed.m, &line(&local)), None);
+    assert_eq!(verdict(&listed.m, &line(&sub)), None);
+    let beside = e.root.join("local2");
+    std::fs::create_dir(&beside).unwrap();
+    assert!(verdict(&listed.m, &line(&beside)).is_some());
+    // A root behind a symlink names nothing.
+    let link = e.root.join("link");
+    std::os::unix::fs::symlink(&local, &link).unwrap();
+    let linked = env_with(Limits {
+        shared_roots: vec![link],
+        ..Limits::default()
+    });
+    assert!(verdict(&linked.m, &line(&local)).is_some());
+    // Proxmox's storage mounts are network filesystems, and hold other
+    // guests' disks: only a listed root opens one.
+    let nas = Path::new("/mnt/pve/nas/share");
+    e.host.st().network.push("/mnt/pve".into());
+    let why = e.m.shared_here(nas).unwrap_err();
+    assert!(why.contains("/mnt/pve"), "{why}");
+    let opened = env_with(Limits {
+        shared_roots: vec!["/mnt/pve/nas/share".into()],
+        ..Limits::default()
+    });
+    // (The root does not exist here, so it still names nothing.)
+    assert!(opened.m.shared_here(nas).is_err());
+    // The line was vetted when the move was announced; a directory that is
+    // local by the time the container arrives is not added.
+    e.m.expect("m2", &target(181, "lxc", &[], &[line(Path::new(&e.share))]))
+        .unwrap();
+    e.host.conf(Kind::Lxc, 181, UCT);
+    e.host.st().network.clear();
+    assert!(matches!(e.m.attach("m2"), Err(Refused(_))));
+    assert!(e.host.calls().is_empty());
+}
+
+#[test]
+fn a_mount_line_carries_only_what_a_shared_bind_needs() {
+    let e = env();
+    let v = |rest: &str| {
+        e.m.check_mounts(&[mp("mp0", format!("{},{rest}", e.share))])
+            .unwrap()
+            .remove(0)
+            .refusal
+    };
+    for ok in [
+        "mp=/data,shared=1",
+        "mp=/data,shared=1,ro=1",
+        "mp=/data,shared=on,backup=0,replicate=0,acl=1",
+        "mp=/data,shared=1,mountoptions=nosuid;nodev;noexec",
+    ] {
+        assert_eq!(v(ok), None, "{ok}");
+    }
+    for (bad, why) in [
+        ("mp=/data,shared=1,quota=1", "`quota`"),
+        ("mp=/data,shared=1,size=8G", "`size`"),
+        ("mp=/data,shared=1,mountoptions=suid", "mountoptions"),
+        ("mp=/data,shared=1,mountoptions=nosuid;", "mountoptions"),
+        ("mp=/data,shared=1,ro=maybe", "`ro=maybe`"),
+        ("mp=/,shared=1", "`mp=/`"),
+        ("mp=data,shared=1", "`mp=data`"),
+        ("mp=/data/../etc,shared=1", "`mp=/data/../etc`"),
+    ] {
+        let got = v(bad).unwrap_or_else(|| panic!("{bad} was accepted"));
+        assert!(got.contains(why), "{bad}: {got}");
+    }
+}
+
+#[test]
+fn mounts_are_added_only_to_an_unprivileged_arrival() {
+    for (conf, ok) in [
+        (UCT.to_string(), true),
+        // Privileged: no `unprivileged` line, or 0.
+        (CT.to_string(), false),
+        (format!("{CT}unprivileged: 0\n"), false),
+        // Root's own id mapping may map the container's root to the host's.
+        (format!("{UCT}lxc.idmap: u 0 0 65536\n"), false),
+        // A snapshot's section does not speak for the container.
+        (format!("{CT}\n[snap]\nunprivileged: 1\n"), false),
+    ] {
+        let e = env();
+        let line = mp("mp0", format!("{},mp=/data,shared=1", e.share));
+        e.m.expect("m1", &target(181, "lxc", &[], &[line])).unwrap();
+        e.host.conf(Kind::Lxc, 181, &conf);
+        match (e.m.attach("m1"), ok) {
+            (Ok(_), true) => assert_eq!(e.host.calls(), ["set 181 1"]),
+            (Err(Refused(why)), false) => {
+                assert!(why.contains("unprivileged"), "{why}");
+                assert!(e.host.calls().is_empty());
+            }
+            (other, _) => panic!("{conf:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_source_refuses_a_move_planned_with_other_mounts_than_it_reads() {
+    let e = env();
+    let line = mp("mp0", format!("{},mp=/data,shared=1", e.share));
+    e.host
+        .conf(Kind::Lxc, 181, &format!("{CT}mp0: {}\n", line.value));
+    let ask = |mounts: &[MountLine]| e.m.expect("m1", &source(181, "lxc", mounts));
+    // None named, another path, another option, one more: all differ.
+    let why = is_conflict(ask(&[]));
+    assert!(why.contains("other shared bind mounts"), "{why}");
+    is_conflict(ask(&[mp("mp0", "/root/.ssh,mp=/data,shared=1".into())]));
+    is_conflict(ask(&[mp("mp0", format!("{},ro=1", line.value))]));
+    is_conflict(ask(&[mp("mp1", line.value.clone())]));
+    is_conflict(ask(&[
+        line.clone(),
+        mp("mp1", "/root/.ssh,mp=/x,shared=1".into()),
+    ]));
+    assert!(e.m.all().unwrap().is_empty());
+    // The same lines, as the API renders them or with a trailing slash.
+    let r = ask(&[mp("mp0", format!("{}/,mp=/data,shared=1", e.share))]).unwrap();
+    assert_eq!(r.mounts, vec![line]);
+    // A container without shared mounts is announced with none.
+    e.host.conf(Kind::Lxc, 182, CT);
+    is_conflict(e.m.expect(
+        "m2",
+        &source(182, "lxc", &[mp("mp0", "/root/.ssh,mp=/x,shared=1".into())]),
+    ));
+    e.m.expect("m2", &source(182, "lxc", &[])).unwrap();
+}
+
+/// A target that took move `m1` of VM 181, and a source announced with the
+/// target's proof hash and left as a migration leaves it.
+fn both_ends() -> (Env, Env) {
+    let (src, tgt) = (env(), env());
+    let t = tgt
+        .m
+        .expect("m1", &target(181, "qemu", &["local"], &[]))
+        .unwrap();
+    assert_eq!(t.proof_hash, Some(tgt.hash_of("m1")));
+    src.host.conf(Kind::Qemu, 181, VM);
+    src.m
+        .expect(
+            "m1",
+            &MoveExpect {
+                proof_hash: t.proof_hash,
+                ..expect(181, "qemu", MoveRole::Source)
+            },
+        )
+        .unwrap();
+    src.host
+        .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+    (src, tgt)
+}
+
+#[test]
+fn a_source_is_restored_only_with_the_targets_word_that_no_copy_runs_there() {
+    // The guest went over and runs on the target: no proof, no restore.
+    let (src, tgt) = both_ends();
+    tgt.host.conf(Kind::Qemu, 181, VM);
+    tgt.host.st().run.insert(181, Run::Running);
+    let why = is_conflict(tgt.m.release("m1"));
+    assert!(why.contains("running here"), "{why}");
+    for guess in ["", "x", &tgt.hash_of("m1")] {
+        assert!(matches!(src.m.restore("m1", true, guess), Err(Refused(_))));
+    }
+    assert!(src.host.calls().is_empty() && tgt.host.calls().is_empty());
+    // Stopped, the target locks its copy before it answers.
+    tgt.host.st().run.insert(181, Run::Stopped);
+    let got = tgt.m.release("m1").unwrap();
+    assert_eq!(tgt.host.calls(), ["lock 181 migrate"]);
+    assert_eq!(
+        conf_lock(&tgt.host.get(Kind::Qemu, 181).unwrap()),
+        Some("migrate")
+    );
+    // Asked again: the same proof, nothing done twice.
+    assert_eq!(tgt.m.release("m1").unwrap().proof, got.proof);
+    assert_eq!(tgt.host.calls().len(), 1);
+    src.m.restore("m1", true, &got.proof).unwrap();
+    assert_eq!(src.host.calls(), ["unlock 181 migrate", "start 181"]);
+    // The copy that was given up can now be removed, though it had arrived.
+    tgt.m.remove_arrival("m1").unwrap();
+    assert!(tgt.host.get(Kind::Qemu, 181).is_none());
+    // (Not if it is another guest by then, locked `migrate` or not.)
+    let (_, other) = both_ends();
+    other.host.conf(Kind::Qemu, 181, VM);
+    other.m.release("m1").unwrap();
+    other.host.conf(
+        Kind::Qemu,
+        181,
+        "lock: migrate\ncores: 8\nsmbios1: uuid=2\n",
+    );
+    let why = is_conflict(other.m.remove_arrival("m1"));
+    assert!(why.contains("not the one that arrived"), "{why}");
+    assert_eq!(other.host.calls(), ["lock 181 migrate"]);
+    // The restore is done and its record ended: Proxmox later moves the
+    // guest away itself, and a replay of the restore, proof and all, does
+    // not start the copy that leaves behind.
+    src.host
+        .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+    src.host.st().run.insert(181, Run::Stopped);
+    let n = src.host.calls().len();
+    assert!(src
+        .m
+        .restore("m1", true, &got.proof)
+        .unwrap()
+        .done
+        .contains("already restored"));
+    assert_eq!(src.host.calls().len(), n);
+}
+
+#[test]
+fn a_target_gives_up_only_a_copy_that_cannot_run() {
+    // Nothing there: the proof, and nothing done.
+    let (src, tgt) = both_ends();
+    let got = tgt.m.release("m1").unwrap();
+    assert!(got.done.contains("no copy"), "{}", got.done);
+    assert!(tgt.host.calls().is_empty());
+    src.m.restore("m1", false, &got.proof).unwrap();
+    // An unfinished arrival, stopped or a VM waiting for its guest.
+    for run in [Run::Stopped, Run::Incoming] {
+        let (_, tgt) = both_ends();
+        tgt.host
+            .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+        tgt.host.st().run.insert(181, run);
+        tgt.m.release("m1").unwrap();
+        assert!(tgt.host.calls().is_empty());
+    }
+    // Locked and really running, another lock, a task, the other kind.
+    let (_, tgt) = both_ends();
+    tgt.host
+        .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+    tgt.host.st().run.insert(181, Run::Running);
+    is_conflict(tgt.m.release("m1"));
+    tgt.host.st().run.insert(181, Run::Stopped);
+    tgt.host
+        .conf(Kind::Qemu, 181, &format!("lock: backup\n{VM}"));
+    is_conflict(tgt.m.release("m1"));
+    tgt.host
+        .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+    tgt.host.st().tasks.push("UPID:x".into());
+    is_conflict(tgt.m.release("m1"));
+    tgt.host.st().tasks.clear();
+    tgt.host.conf(Kind::Lxc, 181, CT);
+    is_conflict(tgt.m.release("m1"));
+    assert!(tgt.host.calls().is_empty());
+    assert!(!tgt.m.load("m1").unwrap().unwrap().released);
+    // An arrived guest whose config is another's by now is not locked.
+    let (_, tgt) = both_ends();
+    tgt.host.conf(Kind::Qemu, 181, VM);
+    tgt.m.observe().unwrap();
+    tgt.host
+        .conf(Kind::Qemu, 181, "cores: 8\nsmbios1: uuid=2\n");
+    let why = is_conflict(tgt.m.release("m1"));
+    assert!(why.contains("not the one that arrived"), "{why}");
+    assert!(tgt.host.calls().is_empty());
+    // A description or a lock is not a change of guest.
+    tgt.host.conf(Kind::Qemu, 181, &format!("#note\n{VM}"));
+    tgt.m.release("m1").unwrap();
+    // The lock could not be set: no proof.
+    let (_, tgt) = both_ends();
+    tgt.host.conf(Kind::Qemu, 181, VM);
+    tgt.host.st().fail.push("set_lock");
+    assert!(matches!(tgt.m.release("m1"), Err(Internal(_))));
+    // Nor when the tool said yes and the config shows no lock.
+    let (_, tgt) = both_ends();
+    tgt.host.conf(Kind::Qemu, 181, VM);
+    tgt.host.st().fail.push("lock_kept");
+    assert!(matches!(tgt.m.release("m1"), Err(Internal(_))));
+    // A source's record gives nothing up, and a released copy gets no mounts.
+    let (src, _) = both_ends();
+    is_conflict(src.m.release("m1"));
+    let e = env();
+    let line = mp("mp0", format!("{},mp=/data,shared=1", e.share));
+    e.m.expect("m1", &target(181, "lxc", &[], &[line])).unwrap();
+    e.host.conf(Kind::Lxc, 181, UCT);
+    e.m.release("m1").unwrap();
+    let why = is_conflict(e.m.attach("m1"));
+    assert!(why.contains("gave its copy here up"), "{why}");
+}
+
+#[test]
+fn a_source_announced_without_a_proof_hash_is_not_restored() {
+    let e = env();
+    e.host.conf(Kind::Qemu, 181, VM);
+    e.m.expect("m1", &expect(181, "qemu", MoveRole::Source))
+        .unwrap();
+    e.host
+        .conf(Kind::Qemu, 181, &format!("lock: migrate\n{VM}"));
+    let why = is_conflict(e.m.restore("m1", true, ""));
+    assert!(why.contains("without the target agent's proof"), "{why}");
+    assert!(e.host.calls().is_empty());
+    // The hash is the source's to be given and the target's to make.
+    let bad = |h: &str, role| MoveExpect {
+        proof_hash: Some(h.into()),
+        ..expect(182, "qemu", role)
+    };
+    for e2 in [
+        bad("abc", MoveRole::Source),
+        bad(&"G".repeat(64), MoveRole::Source),
+        bad(&"a".repeat(64), MoveRole::Target),
+    ] {
+        assert!(matches!(e.m.expect("m2", &e2), Err(BadRequest(_))));
+    }
+    // The proof is in no answer but `release`'s.
+    let t = e.m.expect("t1", &target(190, "qemu", &[], &[])).unwrap();
+    let proof = e.m.load("t1").unwrap().unwrap().proof.unwrap();
+    assert!(!serde_json::to_string(&t).unwrap().contains(&proof));
+    assert_eq!(t.proof_hash, Some(proof_hash(&proof)));
+}
+
+#[test]
 fn only_a_guests_disks_count_as_its_volumes_on_a_storage() {
     // A storage lists backups, templates and images of other guests too; a
     // backup of the same VMID is not something a move brought.
@@ -657,9 +1169,10 @@ fn attach_adds_the_announced_mounts_to_the_stopped_arrival() {
     )
     .unwrap();
     assert!(matches!(e.m.attach("m1"), Err(NotFound(_))));
-    e.host.conf(Kind::Lxc, 181, &format!("lock: migrate\n{CT}"));
+    e.host
+        .conf(Kind::Lxc, 181, &format!("lock: migrate\n{UCT}"));
     is_conflict(e.m.attach("m1"));
-    e.host.conf(Kind::Lxc, 181, CT);
+    e.host.conf(Kind::Lxc, 181, UCT);
     e.host.st().run.insert(181, Run::Running);
     is_conflict(e.m.attach("m1"));
     e.host.st().run.insert(181, Run::Stopped);
@@ -684,7 +1197,7 @@ fn attach_adds_the_announced_mounts_to_the_stopped_arrival() {
     e.host.conf(
         Kind::Lxc,
         181,
-        &format!("{CT}mp0: {},mp=/other,shared=1\n", e.share),
+        &format!("{UCT}mp0: {},mp=/other,shared=1\n", e.share),
     );
     is_conflict(e.m.attach("m1"));
     assert!(e.host.calls().is_empty());
