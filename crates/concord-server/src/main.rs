@@ -163,8 +163,8 @@ async fn main() -> anyhow::Result<()> {
     let _checks = oci.spawn_checks();
     let _lease_reconcile = oci.spawn_lease_reconcile();
     // Moves a previous run left in flight are picked up from their journal.
-    // No agent call restores a source copy yet, so a rollback stops short
-    // and says what is left to do.
+    // No agent call restores a source copy yet, so an arrival that fails
+    // its verification is left as it is and reported, not rolled back.
     let mover = Moves::new(
         moves.clone(),
         oci.leases().clone(),

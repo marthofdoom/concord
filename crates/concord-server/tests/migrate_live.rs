@@ -469,9 +469,14 @@ fn now() -> u64 {
 }
 
 /// A completed move: the journal says so, and the two nodes agree.
-async fn completes(e: &Estate, kind: &str, vmid: u32, mode: &str, running: bool) {
+async fn completes(e: &Estate, kind: &str, vmid: u32, mode: &str, running: bool) -> Migration {
     let id = e.start(vmid, None).await;
     let m = e.ended(&id).await;
+    arrived(e, kind, vmid, mode, running, &m).await;
+    m
+}
+
+async fn arrived(e: &Estate, kind: &str, vmid: u32, mode: &str, running: bool, m: &Migration) {
     assert_eq!(m.outcome.as_deref(), Some("completed"), "{:?}", m.reason);
     assert_eq!(m.mode, mode);
     assert_eq!(m.source_copy.as_deref(), Some("locked-migrate"));
@@ -525,6 +530,131 @@ async fn a_running_container_moves_in_restart_mode() {
     e.create_ct(vmid).await;
     completes(&e, "lxc", vmid, "restart", true).await;
     e.cleanup("lxc", vmid).await;
+    e.no_refusals();
+}
+
+/// A guest with a network device: the target applies the config as its
+/// token, and for a `netN` that needs SDN.Use on the bridge there. The
+/// harness's token cannot give a guest a NIC, so root does, on the stopped
+/// VM (`testbed/nested/scratch-nic.sh`, which the VMID is appended to).
+#[tokio::test]
+async fn a_running_vm_with_a_nic_moves_live() {
+    let Some(cfg) = gate() else { return };
+    let Some(cmd) = std::env::var("CONCORD_IT_NIC").ok() else {
+        eprintln!(
+            "skipped: set CONCORD_IT_NIC (scratch-nic.sh) to run the case of a guest with a NIC"
+        );
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let vmid = e.free_vmid().await;
+    e.create_vm(vmid, false).await;
+    let st = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{cmd} {vmid}"))
+        .status()
+        .expect("running the NIC command");
+    assert!(st.success(), "CONCORD_IT_NIC failed");
+    let (n, id) = (&e.src_node, vmid.to_string());
+    let nic = |v: &Value| v["net0"].as_str().map(str::to_string);
+    let before = nic(&get(&e.src, &["nodes", n, "qemu", &id, "config"])
+        .await
+        .unwrap())
+    .expect("the VM has no net0 after CONCORD_IT_NIC");
+    let bridge = before
+        .split(',')
+        .find_map(|p| p.strip_prefix("bridge="))
+        .expect("net0 names no bridge")
+        .to_string();
+    post(
+        &e.src,
+        n,
+        &["nodes", n, "qemu", &id, "status", "start"],
+        &[],
+    )
+    .await
+    .unwrap();
+    let m = completes(&e, "qemu", vmid, "online", true).await;
+    // The NIC went as a bridge map, and is on the target as it was.
+    let to = &e.cfg.migrate_target.as_ref().unwrap().bridge;
+    assert!(
+        m.mapping_json.contains(&format!("\"{bridge}:{to}\"")),
+        "{}",
+        m.mapping_json
+    );
+    let d = &e.dst_node;
+    let after = nic(&get(&e.dst, &["nodes", d, "qemu", &id, "config"])
+        .await
+        .unwrap());
+    assert_eq!(after.as_deref(), Some(before.as_str()));
+    eprintln!("qemu {vmid}: net0 on {d} is {before}");
+    e.cleanup("qemu", vmid).await;
+    e.no_refusals();
+}
+
+/// The target is slow to answer the source's `/cluster/status`, which
+/// Proxmox asks for before it forks the task: this Concord's request ends
+/// without an answer, and the task exists only afterwards. The engine must
+/// keep the lease, find the task and follow it; nothing is sent twice.
+/// `CONCORD_IT_SLOW` (`testbed/nested/scratch-slow.sh`) makes the target deaf
+/// to the source for long enough that the source's connection gets through
+/// only on a retry after the 30 s this suite's clients wait.
+#[tokio::test]
+async fn a_task_forked_after_the_request_was_given_up_is_found_and_followed() {
+    let Some(cfg) = gate() else { return };
+    if std::env::var_os("CONCORD_IT_SLOW").is_none() {
+        eprintln!("skipped: set CONCORD_IT_SLOW (scratch-slow.sh) to run the slow-target case");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let vmid = e.free_vmid().await;
+    e.create_vm(vmid, true).await;
+    let since = now() - 5;
+    shell("CONCORD_IT_SLOW");
+    let id = e.start(vmid, None).await;
+    // The answer is lost, and the engine says so before any task is known.
+    let begun = Instant::now();
+    loop {
+        let steps = e.store.migration_steps(&id).unwrap();
+        if steps
+            .iter()
+            .any(|s| s.detail.contains("got no definite answer"))
+        {
+            break;
+        }
+        let m = e.store.migration(&id).unwrap();
+        assert!(
+            m.as_ref()
+                .is_none_or(|m| m.upid.is_none() && m.ended.is_none()),
+            "the request was answered in time, so the case proved nothing: {m:?}"
+        );
+        assert!(
+            begun.elapsed() < Duration::from_secs(90),
+            "no answer was lost"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "the request ended without an answer after {} s",
+        begun.elapsed().as_secs()
+    );
+    // Not given up: the move is open and the guest still held.
+    let m = e.store.migration(&id).unwrap().unwrap();
+    assert_eq!((m.state.as_str(), m.ended), ("starting", None));
+    let lease = e
+        .store
+        .lease(&e.src_node, vmid)
+        .unwrap()
+        .expect("the lease");
+    assert!(lease.holder.ends_with(&format!("/{id}")));
+    let m = e.ended(&id).await;
+    arrived(&e, "qemu", vmid, "online", true, &m).await;
+    let upid = m.upid.clone().expect("the adopted task");
+    let tasks = e.migration_tasks("qemu", vmid, since).await;
+    assert_eq!(tasks, [upid], "the move was sent more than once");
+    e.cleanup("qemu", vmid).await;
     e.no_refusals();
 }
 

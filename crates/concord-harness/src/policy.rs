@@ -141,6 +141,15 @@ pub fn parse_vmid(s: &str) -> Option<u32> {
     }
 }
 
+/// The shape of a bridge or vnet name on the source side of a bridge map.
+/// What it names is the source's own, which a migration does not change.
+fn bridge_id(s: &str) -> bool {
+    let mut b = s.bytes();
+    b.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && s.len() <= 15
+        && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Lxc,
@@ -616,8 +625,15 @@ impl Scope {
                 "target-storage names a storage that is not a scratch storage",
             ));
         }
+        // The bridge itself (everything goes to it), or a map whose every
+        // entry ends on it: `SRC:DST[,SRC:DST...]`, which is what a guest
+        // with a NIC is sent with.
         let bridge = get(params, "target-bridge").ok_or(Refusal::MissingParam("target-bridge"))?;
-        if bridge != target.bridge {
+        let on_target = |part: &str| match part.split_once(':') {
+            Some((from, to)) => bridge_id(from) && to == target.bridge,
+            None => part == target.bridge,
+        };
+        if bridge.is_empty() || !bridge.split(',').all(on_target) {
             return Err(No(
                 "target-bridge is not the configured migrate target bridge",
             ));

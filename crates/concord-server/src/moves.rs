@@ -69,7 +69,8 @@ fn now() -> u64 {
 
 impl Moves {
     /// `restorer` is the host agent's unlock-and-start of a source copy;
-    /// without one a rollback stops short and says what is left.
+    /// without one nothing is rolled back that would need it: the arrival
+    /// is left as it is and the move says what is left to do.
     pub fn new(
         state: MigrateState,
         leases: Arc<Leases>,

@@ -5,7 +5,7 @@
 # harness's own guard is the first line; this is the second, so a bug in the guard still cannot reach
 # a guest outside the pool.
 #
-#   scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST [--bridge-acl ACLPATH]] [--migrate-source] NODE_VMID TOKEN_OUT
+#   scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST [--bridge-acl ACLPATH [--bridge-use]]] [--migrate-source] NODE_VMID TOKEN_OUT
 #   scratch-acl.sh [--execute] --remove NODE_VMID
 #
 #   NODE_VMID  the nested node's VMID on the outer host (VMID_MIN..VMID_MAX in lib.sh)
@@ -32,6 +32,12 @@
 # SDN.Use on it (pve-manager PVE/API2/Network.pm), PVE requires `target-bridge` even for a guest with
 # no NIC, and Concord's engine then names a bridge it can see on the target. SDN.Use is not granted,
 # so a guest with a NIC still cannot arrive.
+# --bridge-use (with --bridge-acl) adds SDN.Use to that role, so a scratch guest with a NIC on that
+# bridge can arrive: the target applies the guest's config as the token, and for every netN PVE
+# checks SDN.Use on the bridge's ACL path (qemu-server PVE/API2/Qemu.pm `$update_vm_api` ->
+# PVE/QemuServer.pm check_bridge_access -> PVE/GuestHelpers.pm check_vnet_access). The role holds
+# exactly what the last run asked for: a later run with --bridge-acl and without --bridge-use takes
+# SDN.Use away again.
 # PVE drops a guest's /vms/{vmid} ACL when the guest is destroyed (`remove_vm_access` in the destroy
 # calls of Qemu.pm and LXC.pm), so a VMID's grant lasts for one arrival: run this again to put the
 # grants back. They stay otherwise until --remove; a later run without the option does not take
@@ -104,11 +110,12 @@ S_TARGET_PRIVS=$S_PRIVS,VM.Config.HWType
 # Sys.AccessNetwork on the node: oci-registry-pull fetches from a registry.
 S_AUDIT_PRIVS=Sys.Audit,Sys.AccessNetwork
 
-usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST [--bridge-acl ACLPATH]] [--migrate-source] NODE_VMID TOKEN_OUT | [--execute] --remove NODE_VMID" >&2; exit 2; }
-exe=0 rotate=0 remove=0 mfirst=0 mlast=0 msource=0 bacl=-
+usage() { echo "usage: scratch-acl.sh [--execute] [--rotate] [--migrate-target FIRST-LAST [--bridge-acl ACLPATH [--bridge-use]]] [--migrate-source] NODE_VMID TOKEN_OUT | [--execute] --remove NODE_VMID" >&2; exit 2; }
+exe=0 rotate=0 remove=0 mfirst=0 mlast=0 msource=0 bacl=- buse=0
 while [[ ${1:-} == --* ]]; do
     case $1 in
         --execute) exe=1 ;; --rotate) rotate=1 ;; --remove) remove=1 ;; --migrate-source) msource=1 ;;
+        --bridge-use) buse=1 ;;
         --migrate-target)
             # The same bounds the harness puts on its own range (MAX_RANGE in concord-harness).
             [[ ${2:-} =~ ^([1-9][0-9]{2,8})-([1-9][0-9]{2,8})$ ]] || usage
@@ -125,11 +132,13 @@ while [[ ${1:-} == --* ]]; do
     shift
 done
 if ((remove)); then
-    [[ $# -eq 1 && $bacl == - ]] && ((!rotate && !mfirst && !msource)) || usage
+    [[ $# -eq 1 && $bacl == - ]] && ((!rotate && !mfirst && !msource && !buse)) || usage
     set -- "$1" /nonexistent/unused
 fi
 [[ $# -eq 2 ]] || usage
 [[ $bacl == - ]] || ((mfirst)) || usage
+((!buse)) || [[ $bacl != - ]] || usage
+((!buse)) || S_BRIDGE_PRIVS=$S_BRIDGE_PRIVS,SDN.Use
 vmid=$1 out=$2
 in_range "$vmid" || { echo "ABORT: $vmid is not a nested node VMID ($VMID_MIN-$VMID_MAX)" >&2; exit 1; }
 ((remove)) || [[ $out == /* && -d $(dirname "$out") ]] || { echo "ABORT: TOKEN_OUT must be an absolute path in an existing directory" >&2; exit 1; }

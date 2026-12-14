@@ -1029,10 +1029,12 @@ below. Proxmox applies the incoming config on the target as the token, so the
 set is the one that *setting each of the guest's config keys by hand* needs;
 the preflight derives it from the guest's own keys and names what is missing
 and where. (The set below is read from the PVE source. The migration engine's
-moves on the nested estate exercise the rows a guest with one disk and no NIC
-needs: `VM.Migrate`, `Sys.Audit`, `Sys.Incoming`, `VM.Allocate`,
-`Datastore.AllocateSpace` and the `VM.Config.*` set. The `SDN.Use` row has not
-been exercised by a move: no scratch guest has a NIC.)
+moves on the nested estate exercise the rows a guest with one disk needs:
+`VM.Migrate`, `Sys.Audit`, `Sys.Incoming`, `VM.Allocate`,
+`Datastore.AllocateSpace` and the `VM.Config.*` set, and, for a VM with one
+untagged NIC on a plain bridge, `SDN.Use` on `/sdn/zones/localnetwork/{bridge}`
+of the target. A tagged NIC, a trunk and an SDN vnet have not been exercised
+by a move.)
 
 | Privilege | ACL path | Used for (Proxmox's own code, pve-manager 9.2.21, qemu-server 9.2.11, pve-container 6.1.14) |
 |---|---|---|

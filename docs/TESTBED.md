@@ -865,7 +865,8 @@ unless the config has a `[migrate_target]`, and then allowed only when:
   store), and the configured token id with a secret in PVE's form;
 - `target-storage` names scratch storages only, on both sides of a
   `SRC:DST` map (`1`, "same as the source", is refused);
-- `target-bridge` is the configured bridge;
+- `target-bridge` is the configured bridge, or a map (`SRC:DST[,SRC:DST...]`,
+  what a guest with a NIC is sent with) whose every entry ends on it;
 - `target-vmid`, if given, is in the scratch range;
 - `delete` is absent or `0`, so the source copy is never removed;
 - nothing else is passed but `online`, `bwlimit` and, for a container,
@@ -951,18 +952,26 @@ the suite above, both made by `scratch-acl.sh`:
 - on the target, `--bridge-acl` with `--migrate-target`: `SDN.Audit` on the
   ACL path of the node's bridge (for a plain bridge that is
   `/sdn/zones/localnetwork/<bridge>`), so the engine can name a bridge for a
-  guest with no NIC. Not `SDN.Use`: a guest with a NIC still cannot arrive.
+  guest with no NIC. With `--bridge-use` the same role also holds `SDN.Use`
+  there, which the case of a guest with a NIC needs: the target applies the
+  config as the token, and Proxmox checks `SDN.Use` on the bridge for every
+  `netN` (`API2/Qemu.pm` 2248, `QemuServer.pm` 6265-6276, `GuestHelpers.pm`
+  424-446, qemu-server 9.2.15). A later run with `--bridge-acl` and without
+  `--bridge-use` takes it away.
 
 ```sh
 # Once (both keep the existing token; name a TOKEN_OUT that does not exist):
 testbed/nested/scratch-acl.sh --execute --migrate-source 9001 /path/that/does/not/exist
 testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 \
-    --bridge-acl /sdn/zones/localnetwork/vmbr0 9002 /path/that/does/not/exist
+    --bridge-acl /sdn/zones/localnetwork/vmbr0 --bridge-use 9002 /path/that/does/not/exist
 
-# The suite. Without the two fill commands the full-target case is skipped.
+# The suite. A case whose command is not set is skipped: the two fill
+# commands (full target), the NIC command, the slow-target command.
 CONCORD_IT=1 CONCORD_IT_CONFIG=/path/to/private/it-nest1.toml \
 CONCORD_IT_FILL="$PWD/testbed/nested/scratch-fill.sh --execute 9002" \
 CONCORD_IT_UNFILL="$PWD/testbed/nested/scratch-fill.sh --execute --remove 9002" \
+CONCORD_IT_NIC="$PWD/testbed/nested/scratch-nic.sh --execute 9001 vmbr0" \
+CONCORD_IT_SLOW="$PWD/testbed/nested/scratch-slow.sh --execute 9002 9001 24" \
     cargo test -p concord-server --locked --test migrate_live -- --test-threads=1 --nocapture
 
 # Afterwards (dry run first): the source copies, as for the suite above; what
@@ -972,18 +981,45 @@ testbed/nested/scratch-retire.sh [--execute] --arrivals 9180-9189 9002
 testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 9002 /path/that/does/not/exist
 ```
 
-What it proves, each on a fresh scratch guest with a 1 GB disk and no NIC, and
-each checked on both nodes afterwards as well as in the journal:
+What it proves, each on a fresh scratch guest with a 1 GB disk and (but for
+the one case that says otherwise) no NIC, and each checked on both nodes
+afterwards as well as in the journal:
 
 | Case | Expected |
 |---|---|
 | a running VM, live | `completed`; running on the target; source copy stopped, locked `migrate` |
+| a running VM with a NIC, live | as above; `target-bridge` went as a map, and `net0` is in the target's config as it was on the source |
+| a running VM, live, with the target deaf to the source for 24 s | the engine's request ends without an answer; the move stays `starting` with its lease held; the task Proxmox forks afterwards is adopted; `completed`; the source lists **one** migration task for the guest |
 | a stopped VM, offline | `completed`; stopped on the target; source copy as above |
 | a running container, restart mode | `completed`; running on the target; source copy as above |
 | the target's storage fills mid-transfer | `failed`; the container is running on the source again, unlocked; nothing on the target |
 | cancel, VM (as soon as the task exists) | the task is stopped; the VM never stopped running on the source and is unlocked; `needs_attention` naming the copy Proxmox left on the target (running, locked `migrate`) and the root command that removes it |
 | cancel, container (15 s into a rate-limited transfer) | the task is stopped; Proxmox restarted it on the source, unlocked; `needs_attention` naming the copy left on the target (stopped, locked `create`) and the command |
 | Concord killed (SIGKILL) mid-transfer, then a new one started on the same state directory | the new one adopts the journaled task and ends `completed`; the source lists **one** migration task for the guest; the dead run's lease is taken over and released |
+
+`scratch-nic.sh [--execute] NODE_VMID BRIDGE GUEST_VMID` gives the NIC: the
+harness token cannot (its guard refuses every `netN`, and it holds no
+`SDN.Use` on the source). As root over SSH it sets `net0:
+virtio,bridge=BRIDGE,link_down=1` on a VM only if that VM is in the harness's
+pool, stopped, unlocked and has no `net0`. The link is down on purpose: the
+device is plugged into the bridge, which is what the migration carries and
+what the target checks `SDN.Use` for, but the guest (an empty disk that would
+try to boot from the network) sends nothing. The suite appends the VMID.
+
+`scratch-slow.sh [--execute] NODE_VMID FROM_NODE_VMID SECONDS` makes the
+target slow. Proxmox asks the target for `/cluster/status` before it forks a
+remote migration's task and waits up to 60 s per silence for it
+(`API2/Qemu.pm` 5920, `APIClient/LWP.pm` 426), longer than a Concord waits
+for its own request (the suite's clients: 30 s). As root over SSH the script
+adds an nftables table of its own on the node, `inet concord_slow`, whose one
+rule drops TCP to port 8006 from the other node's address, and a detached
+timer on the node deletes the table after SECONDS, whatever becomes of the
+script. With 24 s the source's connection attempt gets through on one of
+its kernel's retries only after the suite's client has given up (in the
+recorded run the task was adopted 7 s after the client's timeout); the case
+fails, saying so, if the request was answered in time after all.
+Connections from anywhere else are not matched. `--remove NODE_VMID` deletes
+the table at once.
 
 `scratch-fill.sh [--execute] [--remove] NODE_VMID` is what fills the target:
 the harness token cannot (PVE allocates a raw image on a directory storage
