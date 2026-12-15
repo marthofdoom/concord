@@ -848,6 +848,7 @@ async fn the_health_gate_reaches_its_own_listener_only_with_its_own_certificate(
         )),
         auth: Arc::new(crate::auth::Auth::new(crate::auth::hash_token("t"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     });
     let (pve_addr, pve_pin) = listen(pve, Admit::AnyIfEmpty(Vec::new())).await;
     let e = loopback_health(pve_addr, pve_pin).await.unwrap_err();
@@ -883,6 +884,7 @@ async fn a_pve_agent_does_not_serve_the_appliance_api() {
         )),
         auth: Arc::new(crate::auth::Auth::new(crate::auth::hash_token("t"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     });
     let (s, v) = call_from(&app, Method::GET, "/v1/health", None, "192.0.2.9").await;
     assert_eq!(

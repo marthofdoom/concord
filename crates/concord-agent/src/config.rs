@@ -34,7 +34,7 @@ impl Role {
 
 /// Keys only the PVE role reads. An appliance config that sets one is refused: a key that is
 /// silently ignored would look like a setting.
-const PVE_ONLY_KEYS: [&str; 7] = [
+const PVE_ONLY_KEYS: [&str; 9] = [
     "token_hash",
     "store",
     "lxc_config_dir",
@@ -42,6 +42,8 @@ const PVE_ONLY_KEYS: [&str; 7] = [
     "cp",
     "margin_bytes",
     "required_modules",
+    "shared_roots",
+    "move_record_ttl_secs",
 ];
 
 /// `status_listen`: where the appliance's read-only status page listens. An address turns it on
@@ -102,6 +104,25 @@ pub struct Config {
     /// `/v1/host/report` says whether they are. Empty asks for none.
     #[serde(default)]
     pub required_modules: Vec<String>,
+    /// Directory trees whose directories the agent will add as shared bind
+    /// mounts to a container that arrives with a migration, although they
+    /// are not on a network filesystem, or lie inside a Proxmox storage (the
+    /// root itself must then be inside that storage). Empty (the default)
+    /// names none. This is root's word that the same data is at the same
+    /// path on every host a guest may move between, and that a container
+    /// may be handed it; the file must then be root's alone to write. Not
+    /// written when empty, so the file stays readable by an older agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_roots: Vec<PathBuf>,
+    /// Seconds after its announcement for which the agent's record of a
+    /// migration permits anything (retiring or restoring the source's copy,
+    /// removing an unfinished one). Keep it well above the longest the
+    /// server follows one transfer (24 h).
+    #[serde(
+        default = "default_move_ttl",
+        skip_serializing_if = "is_default_move_ttl"
+    )]
+    pub move_record_ttl_secs: u64,
     /// The appliance role's settings; required for it and refused without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appliance: Option<ApplianceConfig>,
@@ -253,6 +274,17 @@ fn default_cp() -> PathBuf {
 fn default_margin() -> u64 {
     1 << 30
 }
+fn default_move_ttl() -> u64 {
+    crate::migration::DEFAULT_RECORD_TTL_SECS
+}
+fn is_default_move_ttl(v: &u64) -> bool {
+    *v == default_move_ttl()
+}
+
+/// Whether a file with this owner and mode is root's alone to write.
+pub fn roots_alone(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
+}
 
 impl Config {
     /// Defaults for a config kept in `dir`.
@@ -271,6 +303,8 @@ impl Config {
             cp: default_cp(),
             margin_bytes: default_margin(),
             required_modules: Vec::new(),
+            shared_roots: Vec::new(),
+            move_record_ttl_secs: default_move_ttl(),
             appliance: None,
         }
     }
@@ -423,6 +457,40 @@ impl Config {
                 path.display()
             );
         }
+        for r in &c.shared_roots {
+            // The rules of any bind source: absolute, plain, not a system
+            // tree, not a whole of `/srv`, `/mnt` or `/home`.
+            let text = r.to_string_lossy();
+            match crate::fsops::vet_source(&text) {
+                Ok(plain) if plain == text => {}
+                Ok(plain) => anyhow::bail!(
+                    "{}: shared_roots: write {text:?} as {plain:?}",
+                    path.display()
+                ),
+                Err(e) => anyhow::bail!("{}: shared_roots: {e}", path.display()),
+            }
+        }
+        if !c.shared_roots.is_empty() {
+            // The list is root's word about this host; a file another user
+            // may write is not.
+            use std::os::unix::fs::MetadataExt;
+            let m =
+                std::fs::metadata(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+            if !roots_alone(m.uid(), m.mode()) {
+                anyhow::bail!(
+                    "{}: shared_roots is set, so the file must be owned by root and writable by no one else (it is owned by uid {}, mode {:o})",
+                    path.display(),
+                    m.uid(),
+                    m.mode() & 0o7777
+                );
+            }
+        }
+        if !(3600..=30 * 24 * 3600).contains(&c.move_record_ttl_secs) {
+            anyhow::bail!(
+                "{}: move_record_ttl_secs must be between 3600 (an hour) and 2592000 (30 days)",
+                path.display()
+            );
+        }
         Ok(c)
     }
 }
@@ -430,6 +498,60 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_roots_are_plain_trees_in_a_file_only_root_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(roots_alone(0, 0o100644));
+        assert!(roots_alone(0, 0o100600));
+        assert!(!roots_alone(0, 0o100664));
+        assert!(!roots_alone(0, 0o100646));
+        assert!(!roots_alone(1000, 0o100600));
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("agent.toml");
+        let base = Config::defaults(Path::new("/etc/concord-agent"));
+        let write = |roots: &[&str], ttl: u64| {
+            let c = Config {
+                shared_roots: roots.iter().map(PathBuf::from).collect(),
+                move_record_ttl_secs: ttl,
+                ..base.clone()
+            };
+            std::fs::write(&p, c.to_toml().unwrap()).unwrap();
+        };
+        // Neither key is written at its default: an older agent reads the file.
+        let text = base.to_toml().unwrap();
+        assert!(!text.contains("shared_roots") && !text.contains("move_record_ttl_secs"));
+        for bad in [
+            "/",
+            "/srv",
+            "/mnt",
+            "/etc/x",
+            "srv/share",
+            "/srv/share/",
+            "/srv/../etc",
+        ] {
+            write(&[bad], default_move_ttl());
+            let e = Config::load(&p).unwrap_err().to_string();
+            // The root itself is refused, before the file's owner is asked.
+            assert!(e.contains("shared_roots: "), "{bad}: {e}");
+        }
+        // A file others may write does not carry the list, whoever owns it.
+        write(&["/srv/share"], default_move_ttl());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let e = Config::load(&p).unwrap_err().to_string();
+        assert!(e.contains("owned by root"), "{e}");
+        // Without the list the same file loads.
+        write(&[], default_move_ttl());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(Config::load(&p).unwrap().shared_roots.is_empty());
+        for bad in [0, 3599, 30 * 24 * 3600 + 1] {
+            write(&[], bad);
+            let e = Config::load(&p).unwrap_err().to_string();
+            assert!(e.contains("move_record_ttl_secs"), "{e}");
+        }
+        write(&[], 3600);
+        assert_eq!(Config::load(&p).unwrap().move_record_ttl_secs, 3600);
+    }
 
     #[test]
     fn round_trips_and_rejects_unknown_keys() {

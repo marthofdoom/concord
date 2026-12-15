@@ -5,7 +5,8 @@
 # every update, so the file and everything it names that must persist live under /state.
 #
 # Keys of the PVE role (token_hash, store, lxc_config_dir, pct, cp, margin_bytes,
-# required_modules) are refused in an appliance's config.
+# required_modules, shared_roots, move_record_ttl_secs) are refused in an
+# appliance's config.
 
 role = "appliance"
 

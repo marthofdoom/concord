@@ -29,6 +29,7 @@ use concord_agent::config::{Config, Role, DEFAULT_PATH};
 use concord_agent::guest::PveHost;
 use concord_agent::hostfacts::HostFactsSource;
 use concord_agent::http::{router, serve, Admit, App};
+use concord_agent::migration::{self, Migrations, PveTools, OBSERVE_EVERY};
 use concord_agent::runner::{CommandRunner, SystemRunner};
 use concord_agent::setup::{
     cert_sha256, colon_hex, ensure_certificate, fingerprint, write_hashes, write_new,
@@ -372,10 +373,36 @@ async fn run_pve(c: Config) -> anyhow::Result<()> {
         Box::new(PveHost::new(c.lxc_config_dir.clone(), c.pct.clone())),
     );
     store.recover_locks();
+    let moves = Arc::new(Migrations::new(
+        store_dir.clone(),
+        Box::new(PveTools::new(c.lxc_config_dir.clone(), c.pct.clone())),
+        migration::Limits {
+            shared_roots: c.shared_roots.clone(),
+            record_ttl: std::time::Duration::from_secs(c.move_record_ttl_secs),
+        },
+    ));
+    // An arrival is put on record, and a record past its time ended, without
+    // waiting for the server to ask about the move again.
+    let watched = moves.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(OBSERVE_EVERY);
+        loop {
+            tick.tick().await;
+            let m = watched.clone();
+            match tokio::task::spawn_blocking(move || m.observe()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "cannot look at the open migration records")
+                }
+                Err(e) => tracing::warn!(error = %e, "looking at the migration records failed"),
+            }
+        }
+    });
     let app = router(App {
         store: Arc::new(store),
         auth: Arc::new(auth),
         facts: Arc::new(HostFactsSource::new(c.required_modules.clone())),
+        moves: Some(moves),
     });
     let listener = tokio::net::TcpListener::bind(c.listen).await?;
     tracing::info!(version = concord_core::VERSION, listen = %c.listen, store = %store_dir.display(), allow = ?c.allow, "concord-agent serving");

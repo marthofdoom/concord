@@ -159,6 +159,106 @@ pub fn fs_type(p: &Path) -> Result<String, String> {
     Ok(fs_name(st.f_type as i64))
 }
 
+/// A mount point of `/proc/self/mountinfo` as the path it is: the kernel
+/// writes space, tab, newline and backslash as `\NNN` (octal).
+fn unescape_mount(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let oct = (b[i] == b'\\' && i + 4 <= b.len())
+            .then(|| std::str::from_utf8(&b[i + 1..i + 4]).ok())
+            .flatten()
+            .and_then(|d| u8::from_str_radix(d, 8).ok());
+        match oct {
+            Some(c) => {
+                out.push(c);
+                i += 4;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The type of the filesystem mounted where `p` is, as `mountinfo` (the text
+/// of `/proc/self/mountinfo`) names it: `nfs4`, `cifs`, `fuse.sshfs`. That is
+/// the mount with the longest mount point `p` is under, and of several on
+/// one mount point the last, which is the one on top. `p` must be absolute
+/// and canonical. `None` when no line covers it.
+pub fn mount_type(mountinfo: &str, p: &Path) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for line in mountinfo.lines() {
+        // `ID PARENT MAJ:MIN ROOT MOUNTPOINT OPTS [TAGS...] - FSTYPE SOURCE SUPER`
+        let Some((head, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(at), Some(fstype)) = (head.split(' ').nth(4), tail.split(' ').next()) else {
+            continue;
+        };
+        let at = unescape_mount(at);
+        if p.starts_with(Path::new(OsStr::from_bytes(&at)))
+            && best.is_none_or(|(len, _)| at.len() >= len)
+        {
+            best = Some((at.len(), fstype));
+        }
+    }
+    best.map(|(_, t)| t.to_string())
+}
+
+/// The filesystem types whose data is not this host's own: what is mounted
+/// from a file server, with the name `statfs` must give for the same place
+/// (see `fs_name`). FUSE has one magic for every filesystem built on it, so
+/// only the ones that are network clients are named; `fuse.lxcfs`, a local
+/// `fuse.mergerfs` and Proxmox's own `/etc/pve` (plain `fuse`) are not.
+const NETWORK_FS: &[(&str, &[&str])] = &[
+    ("nfs", &["nfs"]),
+    ("nfs4", &["nfs"]),
+    ("cifs", &["cifs", "smb2"]),
+    ("smb3", &["cifs", "smb2"]),
+    ("ceph", &["ceph"]),
+    ("fuse.sshfs", &["fuse"]),
+    ("fuse.glusterfs", &["fuse"]),
+    ("fuse.ceph-fuse", &["fuse"]),
+    ("fuse.rclone", &["fuse"]),
+    ("fuse.s3fs", &["fuse"]),
+];
+
+/// Whether a directory whose mount is of type `mounted` (from `mount_type`)
+/// and whose `statfs` type is `statfs` (from `fs_type`) is on a network
+/// filesystem. Both must say so: the mount table is matched by path, and a
+/// mount hidden under a later one would otherwise answer for the wrong
+/// filesystem.
+pub fn is_network_fs(mounted: &str, statfs: &str) -> bool {
+    NETWORK_FS
+        .iter()
+        .any(|(m, s)| *m == mounted && s.contains(&statfs))
+}
+
+/// The network filesystem `dir` is on, or why it is not on one. `dir` must
+/// be absolute and canonical.
+pub fn network_fs_of(dir: &Path) -> Result<String, String> {
+    // An automount is mounted by the first look inside it; before that the
+    // directory is on `autofs`.
+    drop(fs::read_dir(dir));
+    let info = fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("/proc/self/mountinfo: {e}"))?;
+    let mounted =
+        mount_type(&info, dir).ok_or_else(|| format!("{}: no mount covers it", dir.display()))?;
+    let statfs = fs_type(dir)?;
+    if is_network_fs(&mounted, &statfs) {
+        Ok(mounted)
+    } else {
+        Err(format!(
+            "{}: on a local filesystem ({mounted})",
+            dir.display()
+        ))
+    }
+}
+
 /// One entry of a tree, everything a faithful copy must reproduce.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {

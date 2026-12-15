@@ -1176,8 +1176,15 @@ host it tracked.
 ## Installing the host agent
 
 The agent runs on the PVE host itself, never in a guest, and only when you
-install it, **per host**, as root. It is needed only for OCI containers whose
-configuration lives in bind mounts (ARCHITECTURE section 7).
+install it, **per host**, as root. It is needed for OCI containers whose
+configuration lives in bind mounts (ARCHITECTURE section 7), and it is the
+root half of a migration: on the source it retires or restores the copy
+Proxmox leaves locked there, on the target it removes what a cancelled
+migration left and adds a container's shared bind mounts. A host without it
+can still be a source or a target; a move then reports what only root can do
+instead of doing it (a failed arrival is not rolled back, a cancel's leftover
+stays on the target with the command that removes it), and a container with
+shared bind mounts is refused.
 [`deploy.sh --enroll`](#enable-updates-on-a-host) installs it, with its token
 stored for `concordctl`; what follows is the installer on its own.
 
@@ -1208,6 +1215,36 @@ host only as a hash. A rerun changes only what changed; `--rotate-token` makes a
 new token and replaces every old one, and is also the repair for a token hash
 file the agent cannot read (it then refuses every token): it is the one
 operation that does not read that file. `--remove` uninstalls it (below).
+
+Two keys of `agent.toml` are for migrations, and neither is written by the
+installer (add them by hand, then `systemctl restart concord-agent`):
+
+- `shared_roots = ["/srv/shared", ...]` (default: none). When a container
+  with shared bind mounts (`mpN: /host/path,mp=...,shared=1`) arrives, the
+  agent adds a mount only if it finds the host path on a network filesystem
+  itself (NFS, CIFS/SMB3, CephFS, or sshfs, GlusterFS, ceph-fuse, rclone or
+  s3fs over FUSE), whatever the line says. A directory that is shared some
+  other way (a replicated local filesystem, a cluster filesystem) must be
+  under a root listed here. Listing a root is your statement that every
+  directory under it may be handed to a container and holds the same data on
+  every host. No part of a Proxmox storage is ever added on the agent's own
+  finding: it reads `/etc/pve/storage.cfg` and refuses a host path that is a
+  storage's directory (`path`, a ZFS `mountpoint`, anything under
+  `/mnt/pve`), inside one, or above one, wherever the storage is mounted;
+  if it cannot read that file it adds no mount at all. To hand out a
+  directory inside a storage, list a root that is itself inside it
+  (`/mnt/pve/nas/media`, not `/mnt/pve`); a root above a storage does not
+  open the storage. A root is an
+  absolute path without a trailing slash, not a system tree and not all of
+  `/srv`, `/mnt` or `/home`. With the key set, the agent refuses to start
+  unless `agent.toml` is owned by root and writable by nobody else (it is, as
+  installed).
+- `move_record_ttl_secs = 259200` (default: 72 h; 3600 to 2592000). How long
+  after a move is announced the agent still acts for it. After that the copy
+  a move left locked on its source is no longer retired or restored by the
+  agent, and what a stopped move left on the target is no longer removed:
+  both are then yours (`qm unlock`/`pct unlock`, then start or destroy). Keep
+  it well above the 24 h the server follows one transfer for.
 
 To upgrade the agent, rerun the new release's installer the same way (or
 `deploy.sh --enroll` from the new release). It replaces the binary and restarts the service, and
@@ -1248,7 +1285,10 @@ it left behind.
 `--store` must be a new or empty directory of its own (not a system or PVE
 path); the installer marks it. Remove the agent with `concord-agent-install.sh
 --remove` (or `deploy/agent/install.sh --remove`), which refuses while the store holds bind snapshots unless `--force`.
-It deletes only what it made: the store's `snapshots/` and marker, then the
+It deletes only what it made: the store's `snapshots/`, its `migrations/`
+(the agent's record of each move announced to it; without a record the agent
+retires or restores nothing, so a copy a move left locked is then yours:
+`qm unlock`/`pct unlock`, then start or destroy it) and marker, then the
 store directory if nothing else is in it. Copies that restores set aside beside
 the binds are listed, never deleted.
 

@@ -229,6 +229,122 @@ pub struct GuestConfigView {
     pub lxc_keys: Vec<String>,
 }
 
+/// One mount point line of a container's config: `mp0` and its value as
+/// PVE stores it (`/mnt/share,mp=/data,shared=1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountLine {
+    pub key: String,
+    pub value: String,
+}
+
+/// Which end of a move an agent is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoveRole {
+    Source,
+    Target,
+}
+
+/// `PUT /v1/migrations/{id}`: tells an agent, before anything is sent to
+/// Proxmox, that the move `id` is about to take the guest from this host
+/// (`Source`) or bring it here (`Target`). The agent records what it sees of
+/// the guest at that moment, and every later call for the move is judged
+/// against that record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveExpect {
+    pub vmid: u32,
+    /// `qemu` or `lxc`.
+    pub kind: String,
+    pub role: MoveRole,
+    /// Concord's name for the other host, kept for the record.
+    pub peer: String,
+    /// Target only: the storages the move's volumes land on.
+    #[serde(default)]
+    pub storages: Vec<String>,
+    /// The container's shared bind mounts. The target keeps them to add
+    /// once the container has arrived. The source reads its own in the
+    /// guest's config and refuses the move if these are not the same.
+    #[serde(default)]
+    pub mounts: Vec<MountLine>,
+    /// Source only: the `proof_hash` of the target agent's record of this
+    /// move. The source's agent restores its copy only for the proof that
+    /// hashes to it, which the target's agent gives out once no copy of the
+    /// guest can run there (`release`). Without it the source's agent
+    /// restores nothing for the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_hash: Option<String>,
+}
+
+/// An agent's record of a move, as it answers `PUT /v1/migrations/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveRecord {
+    pub id: String,
+    pub vmid: u32,
+    pub kind: String,
+    pub role: MoveRole,
+    pub peer: String,
+    /// Seconds since the epoch.
+    pub created: u64,
+    pub storages: Vec<String>,
+    /// Source: the shared bind mounts the agent read in the guest's config
+    /// when the move was announced. Target: the ones it was given.
+    pub mounts: Vec<MountLine>,
+    /// Hex SHA-256 of the proof the target's agent gives out with `release`.
+    /// Target: of its own proof. Source: the one it was announced with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_hash: Option<String>,
+}
+
+/// `POST /v1/migrations/{id}/restore`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSource {
+    /// Start the guest once it is unlocked and has its mounts back.
+    pub start: bool,
+    /// What the target's agent answered to `release`: its word that no copy
+    /// of the guest can run on the target.
+    pub proof: String,
+}
+
+/// `POST /v1/migrations/{id}/retire`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetireSource {
+    /// The `digest` of the source copy's config as the caller read it from
+    /// Proxmox when it decided to retire the copy.
+    pub digest: String,
+}
+
+/// What an agent did for a move, in a sentence for the journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveDone {
+    pub done: String,
+}
+
+/// The answer to `POST /v1/migrations/{id}/release`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveReleased {
+    pub done: String,
+    /// What the source's agent wants before it restores its copy. Not for a
+    /// log or a journal.
+    pub proof: String,
+}
+
+/// `POST /v1/mounts/check`: whether these shared bind mounts could be added
+/// to a container on this host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountsCheck {
+    pub mounts: Vec<MountLine>,
+}
+
+/// One line of the answer to `POST /v1/mounts/check`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountVerdict {
+    pub key: String,
+    /// Why the agent would not add it; `None` when it would.
+    pub refusal: Option<String>,
+    /// The filesystem the source is on here, when it exists.
+    pub fs_type: Option<String>,
+}
+
 /// The body of every error answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {

@@ -445,6 +445,7 @@ async fn the_api_wants_the_token() {
         store: Arc::new(store_with(&host, t.path())),
         auth: Arc::new(Auth::new(hash_token("tok"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     });
     let call = |uri: &str, auth: Option<&str>| {
         let mut r = Request::get(uri);
@@ -1537,6 +1538,7 @@ async fn the_api_reports_a_casefold_tree_as_refused() {
         store: Arc::new(s),
         auth: Arc::new(Auth::new(hash_token("tok"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     });
     let call = |r: axum::http::request::Builder, body: Body| {
         let mut r = r.header("authorization", "Bearer tok").body(body).unwrap();
@@ -1904,6 +1906,7 @@ async fn the_new_routes_are_gated_and_strict() {
         store: Arc::new(store_with(&host, &base.join("store"))),
         auth: Arc::new(Auth::new(hash_token("tok"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     });
     let call = |uri: &str, auth: Option<&str>| {
         let mut r = Request::get(uri);
@@ -1962,6 +1965,7 @@ fn config_app(base: &Path, host: &FakeHost) -> axum::Router {
         store: Arc::new(store_with(host, &base.join("store"))),
         auth: Arc::new(Auth::new(hash_token("tok"))),
         facts: Arc::new(crate::hostfacts::HostFactsSource::new(Vec::new())),
+        moves: None,
     })
 }
 
@@ -2045,4 +2049,59 @@ async fn the_config_route_reports_a_failed_read_without_the_config() {
     let (status, body) = config_call(&app, "/v1/config/500", Some("Bearer tok")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("error"));
+}
+
+#[test]
+fn a_directory_is_on_the_mount_with_the_longest_mount_point_above_it() {
+    let info = "\
+25 1 0:24 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+40 25 0:35 / /mnt/net rw shared:20 - autofs systemd-1 rw
+41 40 0:50 / /mnt/net/video rw,relatime shared:21 - cifs //nas/video rw,vers=3.1.1
+42 25 0:51 / /mnt/with\\040space rw - nfs4 nas:/x rw
+43 25 0:52 / /mnt/over rw - nfs4 nas:/y rw
+44 25 0:53 / /mnt/over rw - ext4 /dev/sdb1 rw
+45 25 0:54 / /etc/pve rw - fuse /dev/fuse rw
+46 25 0:55 / /var/lib/lxcfs rw - fuse.lxcfs lxcfs rw
+garbage line
+";
+    let t = |p: &str| mount_type(info, Path::new(p));
+    assert_eq!(t("/mnt/net/video/music").as_deref(), Some("cifs"));
+    assert_eq!(t("/mnt/net/video").as_deref(), Some("cifs"));
+    assert_eq!(t("/mnt/net/other").as_deref(), Some("autofs"));
+    // A name that only begins like a mount point is not under it.
+    assert_eq!(t("/mnt/net/videos").as_deref(), Some("autofs"));
+    assert_eq!(t("/mnt/with space/a").as_deref(), Some("nfs4"));
+    // Of two mounts on one point the later is on top.
+    assert_eq!(t("/mnt/over/a").as_deref(), Some("ext4"));
+    assert_eq!(t("/root/.ssh").as_deref(), Some("ext4"));
+    assert_eq!(mount_type("", Path::new("/a")), None);
+
+    // Both the mount table and statfs must name a network filesystem.
+    assert!(is_network_fs("cifs", "cifs"));
+    assert!(is_network_fs("cifs", "smb2"));
+    assert!(is_network_fs("nfs4", "nfs"));
+    assert!(is_network_fs("ceph", "ceph"));
+    assert!(is_network_fs("fuse.sshfs", "fuse"));
+    for (mounted, statfs) in [
+        ("ext4", "ext4"),
+        ("zfs", "zfs"),
+        ("bcachefs", "bcachefs"),
+        ("tmpfs", "tmpfs"),
+        ("autofs", "0x187"),
+        // Proxmox's own config filesystem and lxcfs are FUSE, and local.
+        ("fuse", "fuse"),
+        ("fuse.lxcfs", "fuse"),
+        ("fuse.mergerfs", "fuse"),
+        ("fuseblk", "fuse"),
+        // A mount hidden under another: the table and statfs disagree.
+        ("nfs4", "ext4"),
+        ("cifs", "nfs"),
+    ] {
+        assert!(!is_network_fs(mounted, statfs), "{mounted} {statfs}");
+    }
+    // A directory of this machine's own disk is on none.
+    let t = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(t.path()).unwrap();
+    let e = network_fs_of(&dir).unwrap_err();
+    assert!(e.contains("local filesystem"), "{e}");
 }

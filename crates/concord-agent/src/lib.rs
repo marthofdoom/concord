@@ -17,6 +17,7 @@ pub mod fsops;
 pub mod guest;
 pub mod hostfacts;
 pub mod http;
+pub mod migration;
 pub mod runner;
 pub mod setup;
 pub mod store;
