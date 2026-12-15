@@ -108,12 +108,7 @@ pub fn required(
             }
         }
         GuestKind::Lxc => {
-            let unpriv = match cfg.get("unprivileged") {
-                Some(Value::String(s)) => s == "1",
-                Some(Value::Number(n)) => n.as_u64() == Some(1),
-                Some(Value::Bool(b)) => *b,
-                _ => false,
-            };
+            let unpriv = unprivileged(cfg);
             if !unpriv {
                 // API2/LXC.pm: `$rpcenv->check($authuser, '/', ['Sys.Modify']) if !$unprivileged`.
                 r.want("/", "Sys.Modify", "a privileged container");
@@ -370,6 +365,17 @@ fn lxc_key(r: &mut Required, vm: &str, unpriv: bool, k: &str, v: Option<&str>) {
     } else {
         // `tags` (plus tag rules), and everything else: VM.Config.Options.
         vmp(r, "VM.Config.Options");
+    }
+}
+
+/// Whether a container's config says `unprivileged: 1`, however the API
+/// renders the boolean.
+pub(crate) fn unprivileged(cfg: &serde_json::Map<String, Value>) -> bool {
+    match cfg.get("unprivileged") {
+        Some(Value::String(s)) => s == "1",
+        Some(Value::Number(n)) => n.as_u64() == Some(1),
+        Some(Value::Bool(b)) => *b,
+        _ => false,
     }
 }
 

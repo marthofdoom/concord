@@ -61,9 +61,13 @@ pub trait HostAgent: Send + Sync {
     async fn detach(&self, id: &str) -> Result<String, AgentFault>;
     /// Target: adds the announced shared mounts to the arrived container.
     async fn attach(&self, id: &str) -> Result<String, AgentFault>;
+    /// Target: answers with the proof a restore of the source wants, once
+    /// no copy of the guest can run on its host; an arrived copy that is
+    /// stopped is locked first. The proof is for the source's agent only.
+    async fn release(&self, id: &str) -> Result<String, AgentFault>;
     /// Source: unlocks the copy, puts its mounts back and, with `start`,
-    /// starts it.
-    async fn restore(&self, id: &str, start: bool) -> Result<String, AgentFault>;
+    /// starts it, given the target agent's proof.
+    async fn restore(&self, id: &str, start: bool, proof: &str) -> Result<String, AgentFault>;
     /// Source: destroys the copy a completed move left locked `migrate`,
     /// if its config has this digest.
     async fn retire(&self, id: &str, digest: &str) -> Result<String, AgentFault>;

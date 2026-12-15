@@ -689,32 +689,32 @@ impl Engine {
         storages: Vec<String>,
     ) -> Result<Option<Migration>, EngineError> {
         let carried = !ctx.mounts.is_empty();
-        let expect = |role, peer: &str, storages, mounts| MoveExpect {
-            vmid: ctx.vmid,
-            kind: segment(ctx.kind).into(),
-            role,
-            peer: peer.to_string(),
-            storages,
-            mounts,
-        };
+        // The target first: its agent answers with the hash of the proof
+        // the source's agent will want before it restores its copy, and the
+        // source is announced with that hash.
+        let mut proof_hash = None;
         let asks = [
-            (
-                "target",
-                ctx.tgt_agent(),
-                expect(
-                    MoveRole::Target,
-                    &ctx.from.host,
-                    storages,
-                    ctx.mounts.clone(),
-                ),
-            ),
-            (
-                "source",
-                ctx.src_agent(),
-                expect(MoveRole::Source, &ctx.to.host, Vec::new(), Vec::new()),
-            ),
+            ("target", ctx.tgt_agent(), MoveRole::Target, &ctx.from.host),
+            ("source", ctx.src_agent(), MoveRole::Source, &ctx.to.host),
         ];
-        for (side, agent, e) in asks {
+        for (side, agent, role, peer) in asks {
+            let e = MoveExpect {
+                vmid: ctx.vmid,
+                kind: segment(ctx.kind).into(),
+                role,
+                peer: peer.clone(),
+                storages: match role {
+                    MoveRole::Target => storages.clone(),
+                    MoveRole::Source => Vec::new(),
+                },
+                // Both are told the mounts: the target keeps them to add, the
+                // source refuses unless they are the ones it reads itself.
+                mounts: ctx.mounts.clone(),
+                proof_hash: match role {
+                    MoveRole::Target => None,
+                    MoveRole::Source => proof_hash.clone(),
+                },
+            };
             let refusal = match agent {
                 Some(a) => match a.announce(ctx.id, &e).await {
                     // The source's agent reads the mounts itself: they must
@@ -722,7 +722,12 @@ impl Engine {
                     Ok(r) if side == "source" && carried && !same_lines(&r.mounts, &ctx.mounts) => {
                         Some("the source's host agent reads other shared mounts in the container's config than the preflight did; ask again".to_string())
                     }
-                    Ok(_) => None,
+                    Ok(r) => {
+                        if role == MoveRole::Target {
+                            proof_hash = r.proof_hash;
+                        }
+                        None
+                    }
                     // The agent looked and said no: the VMID is taken, the
                     // storage holds stray volumes, the guest is locked.
                     Err(AgentFault::Conflict(why) | AgentFault::NotUsable(why)) => {
@@ -791,12 +796,30 @@ impl Engine {
 
     /// Makes the source's copy the guest again through its host agent
     /// (unlock, mounts back, started if it ran), and checks that it is.
+    ///
+    /// The source's agent does that only for the proof the target's agent
+    /// gives out once no copy of the guest can run on the target (`release`:
+    /// none is there, or an unfinished one, or the arrived one stopped, which
+    /// that agent then locks). So the target's agent is asked first, every
+    /// time, and a target without an agent, or one whose copy runs, means no
+    /// restore. The proof goes from one agent to the other and nowhere else.
     async fn restore_source(&self, ctx: &Ctx<'_>) -> Result<(), String> {
-        let answer = match ctx.src_agent() {
-            Some(a) => a.restore(ctx.id, ctx.was_running).await,
-            None => Err(AgentFault::Failed(
+        let answer = match (ctx.src_agent(), ctx.tgt_agent()) {
+            (Some(src), Some(tgt)) => match tgt.release(ctx.id).await {
+                Ok(proof) => src.restore(ctx.id, ctx.was_running, &proof).await,
+                Err(AgentFault::Unknown(e)) => Err(AgentFault::Unknown(e)),
+                Err(e) => Err(AgentFault::Failed(format!(
+                    "the target's host agent does not vouch that no copy of the guest can run on {} ({e}), and the source's agent restores its copy only with that",
+                    ctx.to.host
+                ))),
+            },
+            (None, _) => Err(AgentFault::Failed(
                 "Concord reaches no host agent on the source".into(),
             )),
+            (_, None) => Err(AgentFault::Failed(format!(
+                "Concord reaches no host agent on {}, and the source's agent restores its copy only when the target's vouches that no copy can run there",
+                ctx.to.host
+            ))),
         };
         // What the agent says is checked on the host: unlocked, running or
         // not as before, and every mount the move took off in its config.
@@ -1411,6 +1434,24 @@ impl Engine {
                             .join(", ")
                     ));
                 }
+                // The operator's rules are filed under the host the guest
+                // runs on, so they follow it now: its pins, its anti-affinity
+                // group, and the rule that keeps the copy on a host it is
+                // pinned to. Run again after a restart, nothing is left to move.
+                match self
+                    .store
+                    .move_placement(&ctx.from.host, ctx.vmid, &ctx.to.host, ctx.vmid)
+                {
+                    Ok(0) => {}
+                    Ok(n) => why.push_str(&format!(
+                        ". Its placement rules ({n}) are now filed under {}",
+                        ctx.to.host
+                    )),
+                    Err(e) => why.push_str(&format!(
+                        ". Its placement rules could not be moved to {} ({e}) and are still filed under {}: set them again for the guest where it runs now",
+                        ctx.to.host, ctx.from.host
+                    )),
+                }
                 self.end(ctx, Outcome::Completed, &why, Some(SOURCE_LOCKED))
                     .await
             }
@@ -1568,11 +1609,17 @@ impl Engine {
         let base = ["nodes", &ctx.to.node, segment(ctx.kind)];
         let vmid = ctx.vmid.to_string();
         // Whether the source's copy must be made the guest again (unlocked,
-        // its mounts back, started), which only its host agent can do. With
-        // no agent, nothing below runs.
+        // its mounts back, started), which only its host agent can do, and
+        // does only when the target's agent vouches that no copy can run
+        // there. Without both agents, nothing below runs.
         let restore =
             src.lock.is_some() || src.running != ctx.was_running || !ctx.mounts.is_empty();
-        if restore && ctx.src_agent().is_none() {
+        if restore && (ctx.src_agent().is_none() || ctx.tgt_agent().is_none()) {
+            let missing = if ctx.src_agent().is_none() {
+                "needs root on the source, where Concord reaches no host agent".to_string()
+            } else {
+                format!("is done by the source's host agent only when the agent on {} vouches that no copy can run there, and Concord reaches none there", ctx.to.host)
+            };
             let c = cli(ctx.kind);
             let (left, back) = match tgt {
                 Some(t) => (
@@ -1584,7 +1631,7 @@ impl Engine {
                     format!("run `{c} unlock {vmid}` on the source and start the guest there"),
                 ),
             };
-            return self.attention(ctx, &format!("{why}. Nothing was stopped or removed: {left}. The source's copy is intact, and making it the guest again needs root on the source, where Concord reaches no host agent. To go back: {back}")).await;
+            return self.attention(ctx, &format!("{why}. Nothing was stopped or removed: {left}. The source's copy is intact, and making it the guest again {missing}. To go back: {back}")).await;
         }
         let stopped = tgt.as_ref().is_some_and(|t| t.running);
         if stopped {
@@ -1623,6 +1670,17 @@ impl Engine {
                     "The target's copy is stopped and was kept".to_string()
                 } else if !matches!(&src_now, Ok(g) if !g.running) {
                     "The target's copy was stopped and kept".to_string()
+                } else if let Some(lock) =
+                    gather::guest_state(ctx.to.api.as_ref(), &ctx.to.node, ctx.kind, ctx.vmid)
+                        .await
+                        .ok()
+                        .and_then(|t| t.lock)
+                {
+                    // Its agent gave the copy up for the restore and locked
+                    // it, so that it cannot run beside the source's; Concord
+                    // cannot take that back, and must not.
+                    let c = cli(ctx.kind);
+                    format!("The target's copy was stopped for the rollback and its host agent then locked it `{lock}`, so that it cannot run beside the source's: the guest is down on both hosts. Run `{c} unlock {vmid}` and start it on one of them, never both: on {} to go back, on {} to keep the move", ctx.from.host, ctx.to.host)
                 } else {
                     let path = api_path(&[base[0], base[1], base[2], &vmid, "status", "start"]);
                     match self
@@ -1648,11 +1706,23 @@ impl Engine {
                 return self.attention(ctx, &format!("{why}. The source runs the guest again. The target's copy was stopped and kept, because it could not be shown to be this move's: {e}")).await;
             }
             self.step(ctx.id, "rolling_back", "removing the target's copy")?;
-            let path = api_path(&[base[0], base[1], base[2], &vmid]);
-            if let Err(e) = self
-                .task(api.as_ref(), &ctx.to.node, Method::Delete, path, &[])
-                .await
-            {
+            let removed = if restore {
+                // Its agent locked it before the source's copy was restored
+                // (`release`), so only that agent removes it now.
+                match ctx.tgt_agent() {
+                    Some(a) => a
+                        .remove_arrival(ctx.id)
+                        .await
+                        .map(drop)
+                        .map_err(|e| format!("its host agent, which locked it for the restore, did not remove it ({e})")),
+                    None => Err("Concord reaches no host agent there".to_string()),
+                }
+            } else {
+                let path = api_path(&[base[0], base[1], base[2], &vmid]);
+                self.task(api.as_ref(), &ctx.to.node, Method::Delete, path, &[])
+                    .await
+            };
+            if let Err(e) = removed {
                 return self.attention(ctx, &format!("{why}. The source runs the guest again; the target's copy could not be removed: {e}")).await;
             }
             match gather::vmid_free(ctx.to.api.as_ref(), ctx.vmid).await {

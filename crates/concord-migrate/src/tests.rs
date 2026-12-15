@@ -1019,6 +1019,8 @@ struct Fake {
     reads: Vec<MountLine>,
     /// Every move call, as `name id` (`restore id start=true`).
     calls: Mutex<Vec<String>>,
+    /// The mounts each announcement named.
+    told: Mutex<Vec<Vec<MountLine>>>,
     /// The calls that are refused, by name, and how many more times.
     fails: Mutex<HashMap<&'static str, (AgentFault, usize)>>,
     /// What a call that succeeds changes on its host, by name.
@@ -1033,6 +1035,7 @@ impl Fake {
             mounts: None,
             reads: Vec::new(),
             calls: Mutex::default(),
+            told: Mutex::default(),
             fails: Mutex::default(),
             effects: Mutex::default(),
         }
@@ -1098,8 +1101,15 @@ impl HostAgent for Fake {
         }
     }
     async fn announce(&self, id: &str, e: &MoveExpect) -> Result<MoveRecord, AgentFault> {
-        self.act("announce", format!("announce {id} {:?}", e.role))?;
         let source = e.role == concord_core::agent::MoveRole::Source;
+        self.told.lock().unwrap().push(e.mounts.clone());
+        self.act(
+            "announce",
+            match &e.proof_hash {
+                Some(h) => format!("announce {id} {:?} {h}", e.role),
+                None => format!("announce {id} {:?}", e.role),
+            },
+        )?;
         Ok(MoveRecord {
             id: id.into(),
             vmid: e.vmid,
@@ -1113,6 +1123,11 @@ impl HostAgent for Fake {
             } else {
                 e.mounts.clone()
             },
+            proof_hash: if source {
+                e.proof_hash.clone()
+            } else {
+                Some(format!("hash-of-{id}"))
+            },
         })
     }
     async fn detach(&self, id: &str) -> Result<String, AgentFault> {
@@ -1121,8 +1136,12 @@ impl HostAgent for Fake {
     async fn attach(&self, id: &str) -> Result<String, AgentFault> {
         self.act("attach", format!("attach {id}"))
     }
-    async fn restore(&self, id: &str, start: bool) -> Result<String, AgentFault> {
-        self.act("restore", format!("restore {id} start={start}"))
+    async fn release(&self, id: &str) -> Result<String, AgentFault> {
+        self.act("release", format!("release {id}"))
+            .map(|_| format!("proof-of-{id}"))
+    }
+    async fn restore(&self, id: &str, start: bool, proof: &str) -> Result<String, AgentFault> {
+        self.act("restore", format!("restore {id} start={start} {proof}"))
     }
     async fn retire(&self, id: &str, digest: &str) -> Result<String, AgentFault> {
         self.act("retire", format!("retire {id} {digest}"))
@@ -1474,12 +1493,23 @@ fn bind_world(mp0: &str) -> (Endpoint, Endpoint, Guest) {
 }
 
 fn bind_world_of(mounts: &[(&str, &str)], power: bool) -> (Endpoint, Endpoint, Guest) {
+    bind_world_as(mounts, power, true)
+}
+
+fn bind_world_as(
+    mounts: &[(&str, &str)],
+    power: bool,
+    unprivileged: bool,
+) -> (Endpoint, Endpoint, Guest) {
     let mut src = healthy("9.2.28", "192.0.2.1");
     let mut cfg = json!({
         "hostname": "guest-103", "memory": 3072, "arch": "amd64",
         "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
         "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
     });
+    if unprivileged {
+        cfg["unprivileged"] = json!(1);
+    }
     for (k, v) in mounts {
         cfg[*k] = json!(v);
     }
@@ -1558,6 +1588,28 @@ async fn a_shared_bind_moves_when_the_targets_agent_has_the_path() {
         assert_eq!(p.status, Status::Fail, "{p:?}");
         assert!(p.reason.contains("lacks VM.PowerMgmt on /vms/103"), "{p:?}");
     }
+}
+
+#[tokio::test]
+async fn a_privileged_container_does_not_move_with_shared_binds() {
+    // The target's agent would refuse to add them once it had arrived; the
+    // preflight says so before anything is stopped. The agent is not asked.
+    let (mut a, mut b, g) = bind_world_as(&[("mp0", SHARED_MP0)], true, false);
+    a.agent = Some(Arc::new(Fake::new()));
+    b.agent = Some(Arc::new(Fake {
+        mounts: Some(Err(AgentFault::Failed("must not be asked".into()))),
+        ..Fake::new()
+    }));
+    let r = run(&a, &b, &g, &[]).await;
+    assert!(!r.ok);
+    let c = named(&r.checks, "bind:mp0");
+    assert_eq!(c.status, Status::Fail, "{c:?}");
+    assert!(c.reason.contains("the container is privileged"), "{c:?}");
+    assert!(r.plan.shared_mounts.is_empty());
+    // Without a bind a privileged container is judged as before.
+    let (a, b, g) = bind_world_as(&[], true, false);
+    let r = run(&a, &b, &g, &[]).await;
+    assert!(!r.checks.iter().any(|c| c.name.starts_with("bind:")));
 }
 
 #[tokio::test]
@@ -1722,7 +1774,7 @@ async fn a_stopped_vm_moves_offline_and_a_cpu_host_vm_is_offline_only() {
 async fn a_running_container_can_only_restart_and_every_failure_has_a_reason() {
     let mut src = healthy("9.2.28", "192.0.2.1");
     let cfg = json!({
-        "hostname": "guest-103", "memory": 3072, "arch": "amd64",
+        "hostname": "guest-103", "memory": 3072, "arch": "amd64", "unprivileged": 1,
         "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
         "mp0": "/srv/media,mp=/media",
         "net0": "name=eth0,bridge=vmbr9,firewall=1,ip=dhcp",

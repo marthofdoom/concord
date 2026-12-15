@@ -206,7 +206,7 @@ pub async fn preflight(r: &Request<'_>) -> Report {
     plan.volumes = st.volumes;
     plan.storage_param = storage_param(&st.pairs);
     plan.storage_map = st.pairs;
-    plan.shared_mounts = binds(r, &layout, &mut checks).await;
+    plan.shared_mounts = binds(r, &cfg, &layout, &mut checks).await;
     let br = checks::bridges(&layout.nics, &src, &tgt, src.firewall, tgt.firewall);
     checks.extend(br.checks);
     plan.bridge_param = bridge_param(&br.pairs);
@@ -340,9 +340,16 @@ fn mode(
 /// off by the source's agent before the move and added by the target's agent
 /// before the container starts, when the target's agent finds the same path
 /// there. One that is not shared holds data only this host has, and stays
-/// refused. Returns the mounts the agents will carry, empty unless every
-/// bind passed.
-async fn binds(r: &Request<'_>, layout: &Layout, checks: &mut Vec<Check>) -> Vec<MountLine> {
+/// refused. So does any bind of a privileged container: the target's agent
+/// hands a host directory only to an unprivileged one, where the container's
+/// root is nobody on the host. Returns the mounts the agents will carry,
+/// empty unless every bind passed.
+async fn binds(
+    r: &Request<'_>,
+    cfg: &Map<String, Value>,
+    layout: &Layout,
+    checks: &mut Vec<Check>,
+) -> Vec<MountLine> {
     if layout.binds.is_empty() {
         return Vec::new();
     }
@@ -385,6 +392,21 @@ async fn binds(r: &Request<'_>, layout: &Layout, checks: &mut Vec<Check>) -> Vec
         }
     }
     if !ok {
+        return Vec::new();
+    }
+    if !crate::perms::unprivileged(cfg) {
+        for l in &lines {
+            checks.push(
+                Check::fail(
+                    format!("bind:{}", l.key),
+                    format!(
+                        "{} is a shared bind mount and the container is privileged: its root is root on the host's files, so the target's host agent does not add a host directory to it",
+                        l.key
+                    ),
+                )
+                .with_fix("this container stays on its host; only an unprivileged container moves with its shared mounts"),
+            );
+        }
         return Vec::new();
     }
     let (Some(src), Some(tgt)) = (&r.source.agent, &r.target.agent) else {

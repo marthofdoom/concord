@@ -975,11 +975,15 @@ testbed/nested/scratch-acl.sh --execute --migrate-source 9001 /path/that/does/no
 testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 \
     --bridge-acl /sdn/zones/localnetwork/vmbr0 --bridge-use 9002 /path/that/does/not/exist
 
-# The root half of a move: Concord's host agent on both nodes, and the
-# directory that stands in for a share on both (dry run without --execute).
+# The root half of a move: Concord's host agent on both nodes, a network share
+# mounted on both, and a local directory with the same path on both that only
+# claims to be one (dry run without --execute).
 cargo build --release --locked -p concord-agent
 testbed/nested/scratch-agent.sh --execute 9001 target/release/concord-agent /path/to/private/agent-nest1.token
 testbed/nested/scratch-agent.sh --execute 9002 target/release/concord-agent /path/to/private/agent-nest2.token
+testbed/nested/scratch-share.sh --execute --serve 9001 9001 9002
+testbed/nested/scratch-share.sh --execute --mount 9001 9001
+testbed/nested/scratch-share.sh --execute --mount 9002 9001
 testbed/nested/scratch-bind.sh --execute --dir 9001
 testbed/nested/scratch-bind.sh --execute --dir 9002
 # agents.txt: one line per node, `NODE URL FINGERPRINT TOKEN_FILE`, from what
@@ -987,10 +991,12 @@ testbed/nested/scratch-bind.sh --execute --dir 9002
 
 # The suite. A case whose command is not set is skipped: the two fill
 # commands (full target), the NIC command, the slow-target command, the
-# agents file (rollback), the two bind commands.
+# agents file (rollback, the replayed calls), the bind commands.
 CONCORD_IT=1 CONCORD_IT_CONFIG=/path/to/private/it-nest1.toml \
 CONCORD_IT_AGENTS=/path/to/private/agents.txt \
-CONCORD_IT_BIND="$PWD/testbed/nested/scratch-bind.sh --execute 9001" \
+CONCORD_IT_BIND="$PWD/testbed/nested/scratch-bind.sh --execute --share 9001" \
+CONCORD_IT_BIND_LOCAL="$PWD/testbed/nested/scratch-bind.sh --execute 9001" \
+CONCORD_IT_PRIVILEGED="$PWD/testbed/nested/scratch-bind.sh --execute --privileged 9001" \
 CONCORD_IT_BIND_UNSHARED="$PWD/testbed/nested/scratch-bind.sh --execute --unshared 9001" \
 CONCORD_IT_FILL="$PWD/testbed/nested/scratch-fill.sh --execute 9002" \
 CONCORD_IT_UNFILL="$PWD/testbed/nested/scratch-fill.sh --execute --remove 9002" \
@@ -1005,9 +1011,12 @@ CONCORD_IT_SLOW="$PWD/testbed/nested/scratch-slow.sh --execute 9002 9001 24" \
 testbed/nested/scratch-retire.sh [--execute] 9001
 testbed/nested/scratch-retire.sh [--execute] --arrivals 9180-9189 9002
 testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 9002 /path/that/does/not/exist
-# And the agents and the directory, when the nodes should be as they were:
+# And the agents, the directory and the share, when the nodes should be as
+# they were (the share's clients before its server):
 testbed/nested/scratch-agent.sh --execute --remove 9001   # and 9002
 testbed/nested/scratch-bind.sh --execute --remove-dir 9001   # and 9002
+testbed/nested/scratch-share.sh --execute --remove 9002
+testbed/nested/scratch-share.sh --execute --remove 9001
 ```
 
 What it proves, each on a fresh scratch guest with a 1 GB disk and (but for
@@ -1049,15 +1058,31 @@ fences it itself: an agent is told only of moves of VMIDs in the scratch
 range, and is asked only about moves the suite's own store holds for such a
 VMID; anything else fails the test at once.
 
-`scratch-bind.sh [--execute] [--unshared] NODE_VMID GUEST_VMID` gives a
-container the bind mount: the harness token cannot (Proxmox lets only
+`scratch-bind.sh [--execute] [--unshared] [--share] NODE_VMID GUEST_VMID`
+gives a container the bind mount: the harness token cannot (Proxmox lets only
 `root@pam` set one). As root over SSH it sets `mp0` on a container only if it
 is in the harness's pool, stopped, unlocked and has no `mp0`. The directory,
 `/srv/concord-it-shared`, is made on the node with a marker file if it is not
 there (`--dir NODE_VMID` makes only the directory, for the target;
 `--remove-dir` deletes it while it holds nothing but the marker and no
-container mounts it). It is a local directory on each node that stands in for
-a share every node mounts at the same path. The suite appends the VMID.
+container mounts it). It is a local directory with the same path on each
+node, so a mount of it that says `shared=1` is the claim an agent does not
+believe: that move is refused. With `--share` the mount is of
+`/mnt/concord-it-share/data`, on the network share below, which moves.
+`--privileged NODE_VMID GUEST_VMID` takes `unprivileged: 1` out of a stopped
+pool container's config (the API cannot: the option is read-only), for the
+case that shows an agent adding nothing to a privileged container. The suite
+appends the VMID.
+
+`scratch-share.sh [--execute] --serve NODE_VMID CLIENT_NODE_VMID...` exports
+`/srv/concord-it-export` from a node over NFS to the named nodes only
+(installing Debian's `nfs-kernel-server` if it is not there, and noting that
+it did); `--mount NODE_VMID SERVER_NODE_VMID` mounts it at
+`/mnt/concord-it-share` (NFS 4, not in `/etc/fstab`: a node's reboot drops
+it). `--remove NODE_VMID` unmounts it while no container on the node binds
+it, and on the serving node removes the export, the directory (only while it
+holds nothing but what the script put there) and the package if the script
+installed it.
 
 `scratch-slow.sh [--execute] NODE_VMID FROM_NODE_VMID SECONDS` makes the
 target slow. Proxmox asks the target for `/cluster/status` before it forks a

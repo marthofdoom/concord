@@ -231,9 +231,20 @@ impl HostAgent for HttpHostAgent {
         self.step::<()>(id, "attach", None).await
     }
 
-    async fn restore(&self, id: &str, start: bool) -> Result<String, AgentFault> {
-        self.step(id, "restore", Some(&RestoreSource { start }))
+    async fn release(&self, id: &str) -> Result<String, AgentFault> {
+        self.slow
+            .move_release(id)
             .await
+            .map(|r| r.proof)
+            .map_err(fault)
+    }
+
+    async fn restore(&self, id: &str, start: bool, proof: &str) -> Result<String, AgentFault> {
+        let body = RestoreSource {
+            start,
+            proof: proof.to_string(),
+        };
+        self.step(id, "restore", Some(&body)).await
     }
 
     async fn retire(&self, id: &str, digest: &str) -> Result<String, AgentFault> {

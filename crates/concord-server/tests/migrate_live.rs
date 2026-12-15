@@ -20,7 +20,8 @@
 //! cancel's leftover is removed, shared bind mounts are carried. The agents
 //! are root and outside the API guard, so the suite fences them itself: an
 //! agent is told only of moves of scratch VMIDs, and asked only about moves
-//! this suite's store holds.
+//! this suite's store holds. Two cases ask an agent themselves, as a caller
+//! that repeats itself or lies would, and name only scratch VMIDs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -82,6 +83,9 @@ struct Fenced {
     store: Arc<Store>,
     first: u32,
     last: u32,
+    /// While set, the engine's `forget` does not reach the agent: the call
+    /// that ends a record is best effort, and a case needs one that was lost.
+    lose_forget: Arc<AtomicBool>,
 }
 
 impl Fenced {
@@ -123,9 +127,13 @@ impl HostAgent for Fenced {
         self.mine(id)?;
         self.inner.attach(id).await
     }
-    async fn restore(&self, id: &str, start: bool) -> Result<String, AgentFault> {
+    async fn release(&self, id: &str) -> Result<String, AgentFault> {
         self.mine(id)?;
-        self.inner.restore(id, start).await
+        self.inner.release(id).await
+    }
+    async fn restore(&self, id: &str, start: bool, proof: &str) -> Result<String, AgentFault> {
+        self.mine(id)?;
+        self.inner.restore(id, start, proof).await
     }
     async fn retire(&self, id: &str, digest: &str) -> Result<String, AgentFault> {
         self.mine(id)?;
@@ -137,6 +145,11 @@ impl HostAgent for Fenced {
     }
     async fn forget(&self, id: &str) -> Result<(), AgentFault> {
         self.mine(id)?;
+        if self.lose_forget.load(Ordering::SeqCst) {
+            return Err(AgentFault::Failed(
+                "lost on the way (the suite's doing)".into(),
+            ));
+        }
         self.inner.forget(id).await
     }
 }
@@ -198,6 +211,11 @@ struct Estate {
     dst: H,
     /// Whether both nodes have a host agent the engine can use.
     agents: bool,
+    /// The two agents without the suite's fence, for the cases that ask one
+    /// what the engine never would.
+    src_agent: Option<Arc<dyn HostAgent>>,
+    dst_agent: Option<Arc<dyn HostAgent>>,
+    lose_forget: Arc<AtomicBool>,
     dst_reads: Arc<Lying>,
     src_node: String,
     dst_node: String,
@@ -242,17 +260,20 @@ async fn estate(cfg: HarnessConfig, state_dir: &Path) -> Estate {
     };
     let store = Arc::new(Store::open(&state_dir.join("concord.db")).expect("store"));
     let mut found = agents();
-    let mut agent = |name: &str| {
-        found.remove(name).map(|inner| {
+    let lose_forget = Arc::new(AtomicBool::new(false));
+    let (src_raw, dst_raw) = (found.remove(&src_node), found.remove(&dst_node));
+    let agent = |raw: &Option<Arc<dyn HostAgent>>| {
+        raw.clone().map(|inner| {
             Arc::new(Fenced {
                 inner,
                 store: store.clone(),
                 first: cfg.vmid_first,
                 last: cfg.vmid_last,
+                lose_forget: lose_forget.clone(),
             }) as Arc<dyn HostAgent>
         })
     };
-    let (src_agent, dst_agent) = (agent(&src_node), agent(&dst_node));
+    let (src_agent, dst_agent) = (agent(&src_raw), agent(&dst_raw));
     let agents = src_agent.is_some() && dst_agent.is_some();
     let dst_reads = Arc::new(Lying {
         inner: dst.clone(),
@@ -312,6 +333,9 @@ async fn estate(cfg: HarnessConfig, state_dir: &Path) -> Estate {
         src,
         dst,
         agents,
+        src_agent: src_raw,
+        dst_agent: dst_raw,
+        lose_forget,
         dst_reads,
         src_node,
         dst_node,
@@ -1021,16 +1045,18 @@ async fn an_arrival_that_fails_verification_is_rolled_back_to_the_source() {
     e.no_refusals();
 }
 
-/// `CONCORD_IT_BIND` (`testbed/nested/scratch-bind.sh --execute NODE_VMID`)
-/// gives a stopped scratch container a shared bind mount as root; the VMID
-/// is appended. The directory must be on the target as well (`--dir`).
+/// `CONCORD_IT_BIND` (`testbed/nested/scratch-bind.sh --execute --share
+/// NODE_VMID`) gives a stopped scratch container a bind mount of the network
+/// share every node mounts (`scratch-share.sh`), as root; the VMID is
+/// appended. The target's agent finds the directory on NFS itself, and adds
+/// the mount.
 #[tokio::test]
 async fn a_container_with_a_shared_bind_moves_with_the_mount_added_before_it_starts() {
     let Some(cfg) = gate() else { return };
     let dir = tempfile::tempdir().unwrap();
     let e = estate(cfg, dir.path()).await;
     let Some(cmd) = std::env::var("CONCORD_IT_BIND").ok().filter(|_| e.agents) else {
-        eprintln!("skipped: set CONCORD_IT_AGENTS and CONCORD_IT_BIND (scratch-bind.sh) to run the shared-mount case");
+        eprintln!("skipped: set CONCORD_IT_AGENTS and CONCORD_IT_BIND (scratch-share.sh, scratch-bind.sh --share) to run the shared-mount case");
         return;
     };
     let vmid = e.free_vmid().await;
@@ -1042,7 +1068,10 @@ async fn a_container_with_a_shared_bind_moves_with_the_mount_added_before_it_sta
         .await
         .unwrap())
     .expect("the container has no mp0 after CONCORD_IT_BIND");
-    assert!(before.contains("shared=1"), "{before}");
+    assert!(
+        before.contains("shared=1") && before.starts_with(SHARE),
+        "{before}"
+    );
     post(&e.src, n, &["nodes", n, "lxc", &id, "status", "start"], &[])
         .await
         .unwrap();
@@ -1065,6 +1094,227 @@ async fn a_container_with_a_shared_bind_moves_with_the_mount_added_before_it_sta
     // The harness token cannot remove a container with a bind mount point
     // it may not set; the mount goes first, as root set it.
     e.cleanup("lxc", vmid).await;
+    e.no_refusals();
+}
+
+/// Where `scratch-share.sh` mounts the network share on every node, and the
+/// directory of it a container binds.
+const SHARE: &str = "/mnt/concord-it-share/data";
+/// The local directory `scratch-bind.sh --dir` makes on every node.
+const LOCAL: &str = "/srv/concord-it-shared";
+
+/// `CONCORD_IT_BIND_LOCAL` (`scratch-bind.sh --execute NODE_VMID`): the
+/// mount says `shared=1` and its source is a local directory that is on the
+/// target at the same path. The line's word is not taken: the target's agent
+/// finds the directory on a local filesystem, the preflight refuses the
+/// move, and nothing is sent or changed.
+#[tokio::test]
+async fn a_bind_marked_shared_from_a_local_directory_is_refused() {
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let Some(cmd) = std::env::var("CONCORD_IT_BIND_LOCAL")
+        .ok()
+        .filter(|_| e.agents)
+    else {
+        eprintln!("skipped: set CONCORD_IT_AGENTS and CONCORD_IT_BIND_LOCAL (scratch-bind.sh) to run the local-directory case");
+        return;
+    };
+    let vmid = e.free_vmid().await;
+    e.create_ct_stopped(vmid).await;
+    run(&format!("{cmd} {vmid}"), "CONCORD_IT_BIND_LOCAL");
+    let (n, id) = (&e.src_node, vmid.to_string());
+    let conf = get(&e.src, &["nodes", n, "lxc", &id, "config"])
+        .await
+        .unwrap();
+    let before = conf["mp0"].as_str().expect("mp0").to_string();
+    assert!(
+        before.starts_with(LOCAL) && before.contains("shared=1"),
+        "{before}"
+    );
+    post(&e.src, n, &["nodes", n, "lxc", &id, "status", "start"], &[])
+        .await
+        .unwrap();
+    let since = now() - 5;
+    let mid = e.start(vmid, None).await;
+    let m = e.ended(&mid).await;
+    let why = m.reason.clone().unwrap_or_default();
+    assert_eq!(m.outcome.as_deref(), Some("refused"), "{why}");
+    assert!(
+        why.contains("bind:mp0")
+            && why.contains("the target's host agent would not add it there")
+            && why.contains("on a local filesystem"),
+        "{why}"
+    );
+    assert!(e.migration_tasks("lxc", vmid, since).await.is_empty());
+    assert_eq!(
+        seen(&e.src, &e.src_node, "lxc", vmid).await,
+        Some(("running".to_string(), None))
+    );
+    assert_eq!(seen(&e.dst, &e.dst_node, "lxc", vmid).await, None);
+    let after = get(&e.src, &["nodes", n, "lxc", &id, "config"])
+        .await
+        .unwrap();
+    assert_eq!(after["mp0"].as_str(), Some(before.as_str()));
+    e.cleanup("lxc", vmid).await;
+    e.no_refusals();
+}
+
+/// What a caller that holds the agent's token could ask for by itself, with
+/// no move behind it: a mount line of its own choosing for a VMID that is
+/// free, then a container of its own on that VMID. The agent takes a line
+/// only for a directory it finds on a network filesystem itself, and adds
+/// it only to an unprivileged container. `CONCORD_IT_PRIVILEGED`
+/// (`scratch-bind.sh --execute --privileged NODE_VMID`) makes the container
+/// privileged as root, which no API call can; the VMID is appended.
+#[tokio::test]
+async fn an_agent_adds_no_local_directory_and_nothing_to_a_privileged_container() {
+    use concord_core::agent::MoveRole;
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let (Some(agent), Ok(cmd)) = (e.src_agent.clone(), std::env::var("CONCORD_IT_PRIVILEGED"))
+    else {
+        eprintln!("skipped: set CONCORD_IT_AGENTS and CONCORD_IT_PRIVILEGED (scratch-bind.sh --privileged) to run the agent's own refusals");
+        return;
+    };
+    let vmid = e.free_vmid().await;
+    assert!((e.cfg.vmid_first..=e.cfg.vmid_last).contains(&vmid));
+    let line = |source: &str| MountLine {
+        key: "mp0".into(),
+        value: format!("{source},mp=/mnt/shared,shared=1"),
+    };
+    let arrival = |m: MountLine| MoveExpect {
+        vmid,
+        kind: "lxc".into(),
+        role: MoveRole::Target,
+        peer: e.dst_node.clone(),
+        storages: Vec::new(),
+        mounts: vec![m],
+        proof_hash: None,
+    };
+    // An agent keeps an ended record for a while, and takes no second move
+    // under its id.
+    let id = |n: u32| format!("it-own-{vmid}-{}-{n}", now());
+    // Root's keys, and a local directory that only has a share's name.
+    for local in ["/root/.ssh", "/home/debian/.ssh", LOCAL] {
+        match agent.announce(&id(0), &arrival(line(local))).await {
+            Err(AgentFault::NotUsable(why)) => {
+                assert!(
+                    why.contains("on a local filesystem") && why.contains("shared_roots"),
+                    "{local}: {why}"
+                );
+                eprintln!("{local}: refused: {why}");
+            }
+            other => panic!("{local}: {other:?}"),
+        }
+    }
+    // The share is taken; the container that then turns up is privileged.
+    // The agent looks at an announced VMID every 20 s by itself: a look that
+    // falls between the container's creation and the change below makes it
+    // refuse for the changed config instead, so that is tried again.
+    let (n, v) = (&e.src_node, vmid.to_string());
+    for attempt in 1..=3 {
+        let id = id(attempt);
+        let r = agent.announce(&id, &arrival(line(SHARE))).await.unwrap();
+        assert_eq!(r.mounts, vec![line(SHARE)]);
+        e.create_ct_stopped(vmid).await;
+        run(&format!("{cmd} {vmid}"), "CONCORD_IT_PRIVILEGED");
+        let conf = get(&e.src, &["nodes", n, "lxc", &v, "config"])
+            .await
+            .unwrap();
+        assert!(conf.get("unprivileged").is_none(), "{conf}");
+        let refused = agent.attach(&id).await;
+        let conf = get(&e.src, &["nodes", n, "lxc", &v, "config"])
+            .await
+            .unwrap();
+        assert!(conf.get("mp0").is_none(), "{conf}");
+        agent.forget(&id).await.unwrap();
+        e.cleanup("lxc", vmid).await;
+        match refused {
+            Err(AgentFault::NotUsable(why)) if why.contains("is privileged") => {
+                eprintln!("lxc {vmid}: attach refused: {why}");
+                break;
+            }
+            Err(AgentFault::Conflict(why))
+                if attempt < 3 && why.contains("is not the one that arrived") =>
+            {
+                eprintln!("lxc {vmid}: attach refused, for the changed config: {why}");
+            }
+            other => panic!("attach to a privileged container: {other:?}"),
+        }
+    }
+    e.no_refusals();
+}
+
+/// A call sent again after the move is over. The engine's `forget` to the
+/// target is lost here, so that agent's record is still open when the guest
+/// has arrived and runs: the state in which a repeated `remove-arrival`
+/// could destroy a guest, and a repeated `restore` start a second copy of
+/// it. Both agents refuse by what they see themselves.
+#[tokio::test]
+async fn a_removal_or_a_restore_asked_again_after_the_guest_arrived_is_refused() {
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let (Some(src), Some(dst)) = (e.src_agent.clone(), e.dst_agent.clone()) else {
+        eprintln!("skipped: set CONCORD_IT_AGENTS (scratch-agent.sh) to run the replay case");
+        return;
+    };
+    let vmid = e.free_vmid().await;
+    e.create_vm(vmid, true).await;
+    e.lose_forget.store(true, Ordering::SeqCst);
+    let m = completes(&e, "qemu", vmid, "online", true).await;
+    e.lose_forget.store(false, Ordering::SeqCst);
+    let both = || async {
+        (
+            seen(&e.src, &e.src_node, "qemu", vmid).await,
+            seen(&e.dst, &e.dst_node, "qemu", vmid).await,
+        )
+    };
+    let as_left = (
+        Some(("stopped".to_string(), Some("migrate".to_string()))),
+        Some(("running".to_string(), None)),
+    );
+    // The target's own task of the migration may still be ending: until it
+    // has, the agent refuses for that, and then for the arrival.
+    let begun = Instant::now();
+    loop {
+        match dst.remove_arrival(&m.id).await {
+            Err(AgentFault::Conflict(why)) if why.contains("arrived here") => {
+                eprintln!("qemu {vmid}: remove-arrival refused: {why}");
+                break;
+            }
+            Err(AgentFault::Conflict(why)) if begun.elapsed() < Duration::from_secs(60) => {
+                eprintln!("qemu {vmid}: remove-arrival refused, not yet for the arrival: {why}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            other => panic!("remove-arrival after the arrival: {other:?}"),
+        }
+    }
+    // The target does not vouch for a copy that runs, so there is no proof
+    // to restore the source's with; and a guess is not one.
+    match dst.release(&m.id).await {
+        Err(AgentFault::Conflict(why)) => {
+            assert!(why.contains("is running here"), "{why}");
+            eprintln!("qemu {vmid}: release refused: {why}");
+        }
+        other => panic!("release of a running arrival: {}", other.is_ok()),
+    }
+    for guess in ["", "0000"] {
+        match src.restore(&m.id, true, guess).await {
+            Err(AgentFault::NotUsable(why)) => {
+                assert!(why.contains("not the target agent's proof"), "{why}");
+                eprintln!("qemu {vmid}: restore refused: {why}");
+            }
+            other => panic!("restore beside a running target: {other:?}"),
+        }
+    }
+    assert_eq!(both().await, as_left);
+    // The source's record is as good as before: the copy is retired.
+    e.retire("qemu", vmid, &m.id).await;
+    dst.forget(&m.id).await.unwrap();
+    e.cleanup("qemu", vmid).await;
     e.no_refusals();
 }
 

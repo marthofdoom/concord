@@ -996,10 +996,15 @@ Limits to know:
   lines off, Proxmox moves the stopped container, the target's agent adds the
   same lines back, and only then is the container started there. The check
   `bind:mpN` passes when the target's agent finds the same path there as an
-  existing directory (not a symlink, not under a symlinked parent), and warns
-  when the path is on another kind of filesystem on the two hosts.
-  `shared=1` is your statement that the path is the same share on every host;
-  Concord cannot tell a share from a local directory of the same name. Both
+  existing directory (not a symlink, not under a symlinked parent) **on a
+  network filesystem, or under one of its own `shared_roots`** (see "the
+  agent's migration keys" below), and warns when the path is on another kind
+  of filesystem on the two hosts. `shared=1` alone is not believed: the
+  agent, which is root, adds only a directory it can see is a share, and a
+  local directory of the same name is refused with the key to set if it
+  really is one. **The container must be unprivileged**: a privileged one
+  with a shared bind is refused, because the agent adds no host directory to
+  a container whose root is the host's root. Both
   migration tokens also need `VM.PowerMgmt` on the guest for this (the source
   to shut it down, the target to start it). **A bind that is not `shared=1`
   is refused**: its data is on that host only, and Concord does not copy bind
@@ -1189,9 +1194,10 @@ root half of a migration: on the source it retires or restores the copy
 Proxmox leaves locked there, on the target it removes what a cancelled
 migration left and adds a container's shared bind mounts. A host without it
 can still be a source or a target; a move then reports what only root can do
-instead of doing it (a failed arrival is not rolled back, a cancel's leftover
-stays on the target with the command that removes it), and a container with
-shared bind mounts is refused.
+instead of doing it (a failed arrival is rolled back only with the agent on
+both hosts: the source's restores its copy only on the target agent's word
+that no copy can run there; a cancel's leftover stays on the target with the
+command that removes it), and a container with shared bind mounts is refused.
 [`deploy.sh --enroll`](#enable-updates-on-a-host) installs it, with its token
 stored for `concordctl`; what follows is the installer on its own.
 

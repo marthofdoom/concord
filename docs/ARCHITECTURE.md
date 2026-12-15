@@ -600,7 +600,10 @@ port and fingerprint instead.
 3. `preparing`: journaled with the mode, whether the guest ran, the maps and
    the shared mounts, so a restart knows what to undo. The move is announced
    to the target's host agent and then the source's (see "what only root can
-   do for a migration" above). An agent that looked and refuses (the VMID is
+   do for a migration" above): the target's answer carries the hash of its
+   proof, which the source's agent is given and will later demand the proof
+   for, and the source's agent is told the shared mounts so that it can hold
+   them against the container's config as it reads it. An agent that looked and refuses (the VMID is
    taken, the storage holds stray volumes of it, the guest is locked) ends the
    move `refused`; a host with no agent, or one that cannot be reached, does
    not stop a move that needs nothing from it, and the journal says so.
@@ -729,8 +732,10 @@ right are the host agents':
   mounts are off**, on a source that is otherwise as it was: the source's
   agent puts the mounts back and starts it (`restore`), and the engine checks
   the result through the API before it calls the move `failed` or
-  `cancelled`. If that cannot be done the move ends `needs_attention` and
-  names the mount lines.
+  `cancelled`. Like every restore it is done only with the target agent's
+  proof that no copy can run there (`release`, asked first), so it takes both
+  agents. If that cannot be done the move ends `needs_attention` and names
+  the mount lines.
 
 **Rollback** is for a move whose task succeeded and whose arrival is
 *positively and finally* wrong: a disk missing, on the wrong storage, smaller
@@ -742,20 +747,27 @@ cannot be read, and an arrival that is still locked or not yet in its run
 state when the 60 s wait is over, because that may be a move about to come
 right and undoing it would take a working guest down.
 
-The order is fixed: stop the copy on the target, restore the source copy
-(the source's agent: unlock, mounts back, start if it ran; the engine then
-reads the source through the API and believes only that), and only then
-destroy the target's, and only if its config shows it to be this guest.
-**Nothing is stopped unless the source's copy can be made the guest again**:
-where Concord reaches no agent on the source, a failed verification of a
-guest whose source copy is locked (every completed transfer) changes nothing
-on either host and ends `needs_attention`, with the copy that arrived left
-running and the reason naming what failed and how to go back by hand. If the
-restore fails after the target's copy was stopped, that copy is kept and
-started again, unless the source's copy turns out to be running after all
-(two running copies would be worse); the move ends `needs_attention` either
-way and says which copy runs. The engine never destroys the copy that arrived
-while the source's is still locked.
+The order is fixed: stop the copy on the target; have the target's agent
+give it up (`release`: the agent sees it stopped, locks it `migrate` and
+hands out its proof); restore the source copy with that proof (the source's
+agent: unlock, mounts back, start if it ran; the engine then reads the source
+through the API and believes only that); and only then have the target's
+agent destroy the copy it locked, and only if its config shows it to be this
+guest. **Nothing is stopped unless the source's copy can be made the guest
+again**, and that takes both agents: where Concord reaches no agent on the
+source or none on the target, a failed verification of a guest whose source
+copy is locked (every completed transfer) changes nothing on either host and
+ends `needs_attention`, with the copy that arrived left running and the
+reason naming what failed and how to go back by hand. If the target's agent
+does not give the copy up, that copy is started again, unless the source's
+copy turns out to be running after all (two running copies would be worse).
+If it did give it up and the restore then fails, **both copies stay stopped
+and locked**: the engine does not unlock either by itself, because a restore
+that failed half way may yet have started the source, and the reason says
+which root command brings back which copy and never to run both. The move
+ends `needs_attention` in each of these cases and says which copy runs. The
+engine never destroys the copy that arrived while the source's is still
+locked.
 
 **Restart.** A Concord that dies mid-move takes nothing with it: the PVE task
 runs on. At start, before any new move is accepted, every move still in flight
@@ -987,8 +999,10 @@ the editor's stamp.
 **Rules follow the guest.** The (host, VMID) a rule is filed under is where
 the guest runs, so when a migration moves it the rules must move too:
 **the migration engine calls `Store::move_placement(from_host, vmid, to_host,
-to_vmid)` at the handover, in the same journal step that switches the guest
-over.** It re-keys the operator's rules in one transaction with an audit
+to_vmid)` once the arrival is verified, before it journals the move
+`completed`** (a move that fails, is cancelled or is rolled back moves no
+rule; if the call fails the move is completed all the same and its reason
+says the rules are still filed under the source). It re-keys the operator's rules in one transaction with an audit
 event (refusing a target that has rules of its own); the detectors' rules stay
 and are derived again from the target's own config. Anything that asks about
 the guest afterwards asks at its new key and still finds its pins, its

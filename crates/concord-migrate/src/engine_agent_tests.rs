@@ -38,8 +38,90 @@ async fn both_agents_are_told_of_a_move_before_it_is_sent_and_when_it_ends() {
     assert!(told.load(Ordering::SeqCst));
     // The source's agent keeps its record: the locked copy is still its to
     // retire or restore.
-    assert_eq!(sa.calls(), ["announce m1 Source"]);
+    assert_eq!(sa.calls(), ["announce m1 Source hash-of-m1"]);
     assert_eq!(ta.calls(), ["announce m1 Target", "forget m1"]);
+}
+
+#[tokio::test]
+async fn a_completed_move_takes_the_guests_placement_rules_to_its_new_host() {
+    use concord_placement::{Rule, RuleKind, Source};
+    let rule = |kind, hosts: &[&str], group: Option<&str>| Rule {
+        kind,
+        hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        group: group.map(str::to_string),
+        source: Source::User,
+        reason: "r".into(),
+        evidence: String::new(),
+        recovery_override: false,
+        created_by: "alice".into(),
+        created_at: 1,
+    };
+    let event = concord_store::Event {
+        host: "a".into(),
+        vmid: 101,
+        at: 1,
+        kind: "pin".into(),
+        result: "ok".into(),
+        detail: "set".into(),
+        backup: None,
+        parked: None,
+        error: None,
+        job: None,
+        user: None,
+    };
+    let rules = [
+        rule(RuleKind::Prefer, &["a", "b"], None),
+        rule(RuleKind::Anti, &[], Some("dns")),
+    ];
+    let w = world();
+    w.store
+        .set_user_placement("a", 101, &rules, &event, 0)
+        .unwrap();
+    let tgt = w.tgt.clone();
+    w.task_ends("OK", move |s| arrive(s, &tgt));
+    let m = w.run(&w.engine(), "m1").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("completed"), "{}", reason(&m));
+    // Filed under where the guest runs now, pins and group alike; the rule
+    // that prefers `a` is what keeps the copy there from being retired.
+    assert!(w.store.placement_rules("a", 101).unwrap().is_empty());
+    assert_eq!(w.store.placement_rules("b", 101).unwrap(), rules);
+    assert!(
+        reason(&m).contains("Its placement rules (2) are now filed under b"),
+        "{}",
+        reason(&m)
+    );
+
+    // A move that does not complete moves no rule.
+    let w = world();
+    w.store
+        .set_user_placement("a", 101, &rules, &event, 0)
+        .unwrap();
+    w.task_ends("migration aborted", |_| {});
+    let m = w.run(&w.engine(), "m2").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("failed"), "{}", reason(&m));
+    assert_eq!(w.store.placement_rules("a", 101).unwrap(), rules);
+    assert!(w.store.placement_rules("b", 101).unwrap().is_empty());
+
+    // The target's VMID still has rules of a guest that was there before:
+    // the move is done all the same, and says what is left to do.
+    let w = world();
+    w.store
+        .set_user_placement("a", 101, &rules, &event, 0)
+        .unwrap();
+    w.store
+        .set_user_placement("b", 101, &rules[1..], &event, 0)
+        .unwrap();
+    let tgt = w.tgt.clone();
+    w.task_ends("OK", move |s| arrive(s, &tgt));
+    let m = w.run(&w.engine(), "m3").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("completed"), "{}", reason(&m));
+    assert!(
+        reason(&m).contains("Its placement rules could not be moved to b")
+            && reason(&m).contains("still filed under a"),
+        "{}",
+        reason(&m)
+    );
+    assert_eq!(w.store.placement_rules("a", 101).unwrap(), rules);
 }
 
 #[tokio::test]
@@ -247,7 +329,9 @@ async fn a_guest_proxmox_left_stopped_is_started_again_by_the_sources_agent() {
     w.task_ends("migration aborted", |s| s.get(STATUS, status(false, None)));
     let m = w.run(&w.engine(), "m1").await.unwrap();
     assert_eq!(m.outcome.as_deref(), Some("failed"), "{}", reason(&m));
-    assert!(sa.calls().contains(&"restore m1 start=true".to_string()));
+    assert!(sa
+        .calls()
+        .contains(&"restore m1 start=true proof-of-m1".to_string()));
 
     // The agent says it did, and the guest is still down: not vouched for.
     let (w, _, _) = with_agents(world());
@@ -461,7 +545,7 @@ fn ct_status(running: bool, lock: Option<&str>) -> Value {
 
 fn ct_cfg(mounted: bool) -> Value {
     let mut c = json!({
-        "hostname": "guest-103", "memory": 3072, "arch": "amd64",
+        "hostname": "guest-103", "memory": 3072, "arch": "amd64", "unprivileged": 1,
         "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
         "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
     });
@@ -567,6 +651,10 @@ impl Ct {
         self.w
             .tgt
             .hook(Method::Delete, CT, |t| t.get(NEXTID, json!(103)));
+        // A copy the target's agent gave up for a restore is removed by it.
+        let tgt = self.w.tgt.clone();
+        self.ta
+            .on("remove_arrival", move || tgt.get(NEXTID, json!(103)));
     }
 
     async fn run(&self, id: &str) -> concord_store::Migration {
@@ -623,6 +711,11 @@ async fn a_container_moves_with_its_shared_mounts_taken_off_and_added_before_it_
         *order.lock().unwrap(),
         ["send stopped=true detached=1", "start attached=1"]
     );
+    // Both agents were told the mounts: the target to add them, the source
+    // to hold them against the ones it reads in the config itself.
+    for agent in [&c.sa, &c.ta] {
+        assert_eq!(*agent.told.lock().unwrap(), [vec![mp0()]]);
+    }
     assert!(
         reason(&m).contains("Its shared mounts (mp0) were added on the target before it started"),
         "{}",
@@ -651,7 +744,7 @@ async fn a_container_moves_with_its_shared_mounts_taken_off_and_added_before_it_
     );
     // The journal carries the mounts for a restart to find.
     assert!(m.mapping_json.contains("/srv/shared"), "{}", m.mapping_json);
-    assert_eq!(c.sa.calls(), ["announce m1 Source", "detach m1"]);
+    assert_eq!(c.sa.calls(), ["announce m1 Source hash-of-m1", "detach m1"]);
     assert_eq!(
         c.ta.calls(),
         ["announce m1 Target", "attach m1", "forget m1"]
@@ -722,7 +815,10 @@ async fn a_container_prepared_for_a_move_that_does_not_start_is_put_back() {
         "{}",
         reason(&m)
     );
-    assert!(c.sa.calls().contains(&"restore m1 start=true".to_string()));
+    assert!(c
+        .sa
+        .calls()
+        .contains(&"restore m1 start=true proof-of-m1".to_string()));
     assert_eq!(c.w.src.count(Method::Post, CT_MIGRATE), 0);
 
     // It will not shut down: nothing is taken off.
@@ -747,14 +843,20 @@ async fn a_container_prepared_for_a_move_that_does_not_start_is_put_back() {
     );
     let m = c.run("m3").await;
     assert_eq!(m.outcome.as_deref(), Some("failed"), "{}", reason(&m));
-    assert!(c.sa.calls().contains(&"restore m3 start=true".to_string()));
+    assert!(c
+        .sa
+        .calls()
+        .contains(&"restore m3 start=true proof-of-m3".to_string()));
 
     // The task fails: Proxmox unlocks the source, the agent puts it back.
     let c = ct_world(true);
     c.w.task_ends("migration aborted", |_| {});
     let m = c.run("m4").await;
     assert_eq!(m.outcome.as_deref(), Some("failed"), "{}", reason(&m));
-    assert!(c.sa.calls().contains(&"restore m4 start=true".to_string()));
+    assert!(c
+        .sa
+        .calls()
+        .contains(&"restore m4 start=true proof-of-m4".to_string()));
 
     // And when it cannot be put back, the move says what is missing.
     let c = ct_world(true);
@@ -789,8 +891,14 @@ async fn a_container_whose_mounts_cannot_be_added_is_rolled_back_not_started() {
     );
     // Never started there; the source's copy restored before the removal.
     assert_eq!(c.w.tgt.count(Method::Post, CT_START), 0);
-    assert_eq!(c.w.tgt.writes(), [(Method::Delete, CT.to_string())]);
-    assert!(c.sa.calls().contains(&"restore m1 start=true".to_string()));
+    assert!(c.w.tgt.writes().is_empty());
+    let did = c.ta.calls();
+    let at = |call: &str| did.iter().position(|c| c == call);
+    assert!(at("release m1") < at("remove_arrival m1") && at("release m1").is_some());
+    assert!(c
+        .sa
+        .calls()
+        .contains(&"restore m1 start=true proof-of-m1".to_string()));
 
     // The agent says it added them and the config does not show them.
     let c = ct_world(true);
@@ -868,7 +976,7 @@ async fn a_restart_puts_a_prepared_container_back_and_finishes_an_arrival() {
     let m = c.w.resume("m1").await.unwrap();
     assert_eq!(m.outcome.as_deref(), Some("failed"), "{}", reason(&m));
     assert!(reason(&m).contains("on the source as before, running and with its mounts"));
-    assert_eq!(c.sa.calls()[0], "restore m1 start=true");
+    assert_eq!(c.sa.calls()[0], "restore m1 start=true proof-of-m1");
     assert_eq!(c.w.src.count(Method::Post, CT_MIGRATE), 0);
 
     // It stopped after the arrival, before the mounts were added: they are
