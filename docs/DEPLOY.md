@@ -1223,11 +1223,18 @@ installer (add them by hand, then `systemctl restart concord-agent`):
   with shared bind mounts (`mpN: /host/path,mp=...,shared=1`) arrives, the
   agent adds a mount only if it finds the host path on a network filesystem
   itself (NFS, CIFS/SMB3, CephFS, or sshfs, GlusterFS, ceph-fuse, rclone or
-  s3fs over FUSE; nothing under `/mnt/pve`), whatever the line says. A
-  directory that is shared some other way (a replicated local filesystem, a
-  cluster filesystem, a storage under `/mnt/pve`) must be under a root listed
-  here. Listing a root is your statement that every directory under it may be
-  handed to a container and holds the same data on every host. A root is an
+  s3fs over FUSE), whatever the line says. A directory that is shared some
+  other way (a replicated local filesystem, a cluster filesystem) must be
+  under a root listed here. Listing a root is your statement that every
+  directory under it may be handed to a container and holds the same data on
+  every host. No part of a Proxmox storage is ever added on the agent's own
+  finding: it reads `/etc/pve/storage.cfg` and refuses a host path that is a
+  storage's directory (`path`, a ZFS `mountpoint`, anything under
+  `/mnt/pve`), inside one, or above one, wherever the storage is mounted;
+  if it cannot read that file it adds no mount at all. To hand out a
+  directory inside a storage, list a root that is itself inside it
+  (`/mnt/pve/nas/media`, not `/mnt/pve`); a root above a storage does not
+  open the storage. A root is an
   absolute path without a trailing slash, not a system tree and not all of
   `/srv`, `/mnt` or `/home`. With the key set, the agent refuses to start
   unless `agent.toml` is owned by root and writable by nobody else (it is, as

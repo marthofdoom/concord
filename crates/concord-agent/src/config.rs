@@ -106,11 +106,12 @@ pub struct Config {
     pub required_modules: Vec<String>,
     /// Directory trees whose directories the agent will add as shared bind
     /// mounts to a container that arrives with a migration, although they
-    /// are not on a network filesystem. Empty (the default) names none. This
-    /// is root's word that the same data is at the same path on every host
-    /// a guest may move between, and that a container may be handed it; the
-    /// file must then be root's alone to write. Not written when empty, so
-    /// the file stays readable by an older agent.
+    /// are not on a network filesystem, or lie inside a Proxmox storage (the
+    /// root itself must then be inside that storage). Empty (the default)
+    /// names none. This is root's word that the same data is at the same
+    /// path on every host a guest may move between, and that a container
+    /// may be handed it; the file must then be root's alone to write. Not
+    /// written when empty, so the file stays readable by an older agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_roots: Vec<PathBuf>,
     /// Seconds after its announcement for which the agent's record of a

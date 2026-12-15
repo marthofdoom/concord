@@ -20,6 +20,15 @@ struct State {
     meanwhile: Option<(Kind, u32, String)>,
     /// Directory trees that are on a network filesystem.
     network: Vec<std::path::PathBuf>,
+    /// The host's storage.cfg; `None` is a file that cannot be read.
+    storage_cfg: Option<String>,
+    /// What a start that got in before the lock leaves to be seen after it.
+    at_lock: Option<AtLock>,
+}
+
+enum AtLock {
+    Running,
+    Task,
 }
 
 #[derive(Clone, Default)]
@@ -82,6 +91,13 @@ impl MoveHost for Fake {
         }
         let c = self.get(kind, vmid).ok_or("gone")?;
         self.conf(kind, vmid, &format!("lock: {lock}\n{c}"));
+        // As Proxmox's set_lock: whether the guest runs is not asked.
+        let mut s = self.st();
+        match s.at_lock.take() {
+            Some(AtLock::Running) => drop(s.run.insert(vmid, Run::Running)),
+            Some(AtLock::Task) => s.tasks.push("UPID:start".into()),
+            None => {}
+        }
         Ok(())
     }
     fn remove_lock(&self, kind: Kind, vmid: u32, lock: &str) -> Result<(), String> {
@@ -152,7 +168,17 @@ impl MoveHost for Fake {
             Err(format!("{}: on a local filesystem (ext4)", dir.display()))
         }
     }
+    fn storage_cfg(&self) -> Result<String, String> {
+        self.st()
+            .storage_cfg
+            .clone()
+            .ok_or_else(|| "/etc/pve/storage.cfg: Input/output error".into())
+    }
 }
+
+/// A fresh Proxmox host's storage.cfg.
+const STORAGES: &str = "dir: local\n\tpath /var/lib/vz\n\tcontent iso,vztmpl,backup\n\n\
+    lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n\tcontent rootdir,images\n";
 
 struct Env {
     _t: tempfile::TempDir,
@@ -176,6 +202,7 @@ fn env_with(limits: Limits) -> Env {
     std::fs::create_dir(&share).unwrap();
     let host = Fake::default();
     host.st().network.push(share.clone());
+    host.st().storage_cfg = Some(STORAGES.into());
     Env {
         m: Migrations::new(root.join("store"), Box::new(host.clone()), limits),
         host,
@@ -867,6 +894,207 @@ fn a_mount_source_is_one_this_host_itself_shares() {
     assert!(e.host.calls().is_empty());
 }
 
+/// `e`'s host with `cfg` as its storage.cfg and every directory on a network
+/// filesystem, so only the storages decide.
+fn with_storages(e: &Env, cfg: &str) {
+    e.host.st().storage_cfg = Some(cfg.into());
+    e.host.st().network.push("/".into());
+}
+
+#[test]
+fn no_part_of_a_proxmox_storage_is_a_mount_source() {
+    let e = env();
+    // A directory storage on a CIFS mount that the owner put outside
+    // /mnt/pve, beside a share that is no storage.
+    with_storages(
+        &e,
+        "dir: local\n\tpath /var/lib/vz\n\ndir: nasdump\n\tpath /mnt/nasdump\n\tcontent backup,images\n\tshared 1\n",
+    );
+    let ok = |p: &str| e.m.shared_here(Path::new(p));
+    assert_eq!(ok("/mnt/net/video/music"), Ok(()));
+    assert_eq!(ok("/mnt/net"), Ok(()));
+    assert_eq!(ok("/mnt/nasdump2"), Ok(()));
+    // Under it, the storage itself, and above it (which would hand the
+    // storage over inside a larger tree).
+    for p in [
+        "/mnt/nasdump/dump",
+        "/mnt/nasdump/images/100",
+        "/mnt/nasdump",
+    ] {
+        let why = ok(p).unwrap_err();
+        assert!(why.contains("is in the Proxmox storage nasdump"), "{why}");
+    }
+    let why = ok("/mnt").unwrap_err();
+    assert!(why.contains("holds the Proxmox storage"), "{why}");
+    // Network storages where the owner put them, a type the agent does not
+    // know, a ZFS pool with and without a mount point, the mount a directory
+    // storage waits for, and Proxmox's own place for the rest.
+    with_storages(
+        &e,
+        "nfs: nas\n\texport /tank\n\tpath /srv/nfsstore/\n\tserver 192.0.2.1\n\n\
+         CIFS: win\n\tpath /media/win\n\tshare s\n\n\
+         cephfs: cf\n\tpath /ceph/fs\n\n\
+         cifs: bare\n\tserver 192.0.2.2\n\tshare s\n\n\
+         fancy: new\n\tpath /opt/fancy\n\n\
+         ZFSpool: z1\n\tpool tank/guests\n\n\
+         zfspool: z2\n\tpool rpool/data\n\tmountpoint /zdata\n\n\
+         dir: usb\n\tpath /media/usb/pve\n\tis_mountpoint /media/usb\n",
+    );
+    for p in [
+        "/srv/nfsstore/dump",
+        "/srv/nfsstore",
+        "/srv",
+        "/media/win/x",
+        "/ceph/fs/x",
+        "/ceph",
+        "/mnt/pve/bare/dump",
+        "/mnt/pve",
+        "/mnt",
+        "/opt/fancy/x",
+        "/tank/guests/subvol-100-disk-0",
+        "/tank",
+        "/zdata/x",
+        "/media/usb/other",
+        "/var/lib/vz/dump",
+    ] {
+        assert!(ok(p).unwrap_err().contains("Proxmox storage"), "{p}");
+    }
+    assert_eq!(ok("/rpool/data"), Ok(()));
+    assert_eq!(ok("/srv/nfsstore2"), Ok(()));
+    assert_eq!(ok("/mnt/net/video/music"), Ok(()));
+    // A file that cannot be read, or that says something this agent does
+    // not understand, opens nothing: a storage may be what it missed.
+    for cfg in [
+        None,
+        Some("dir: local\n\tpath /var/lib/vz\nstray words\n"),
+        Some("\tpath /x\n"),
+        Some("dir: d\n\tpath relative/dir\n"),
+        Some("dir: d\n\tpath\n"),
+        Some("zfspool: z\n\tsparse 1\n"),
+        Some("dir local\n"),
+        Some("dir: d\n\tpath /d\n\n\tcontent backup\n"),
+    ] {
+        e.host.st().storage_cfg = cfg.map(str::to_string);
+        let why = ok("/mnt/net/video/music").unwrap_err();
+        assert!(why.contains("storages could not be read"), "{cfg:?}: {why}");
+    }
+    let line = mp("mp0", format!("{},mp=/x,shared=1", e.share));
+    assert!(matches!(
+        e.m.expect("m1", &target(181, "lxc", &[], &[line])),
+        Err(Refused(_))
+    ));
+}
+
+#[test]
+fn a_storage_is_the_directory_its_path_resolves_to() {
+    let e = env();
+    let dir = |n: &str| {
+        let p = e.root.join(n);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    };
+    // The storage's path is a symlink to a directory elsewhere; a mount
+    // source never is one, so it names the directory behind the link.
+    let real = dir("nas/pve");
+    let dump = dir("nas/pve/dump");
+    let media = dir("nas/media");
+    let link = e.root.join("pvelink");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // A storage whose last part is not there yet, behind a link as well.
+    let far = dir("far");
+    let far_link = e.root.join("farlink");
+    std::os::unix::fs::symlink(&far, &far_link).unwrap();
+    with_storages(
+        &e,
+        &format!(
+            "dir: linked\n\tpath {}\n\ndir: later\n\tpath {}/not/yet\n",
+            link.display(),
+            far_link.display()
+        ),
+    );
+    for p in [&dump, &real, &e.root.join("nas"), &far] {
+        let why = e.m.shared_here(p).unwrap_err();
+        assert!(why.contains("Proxmox storage"), "{why}");
+    }
+    assert_eq!(e.m.shared_here(&media), Ok(()));
+    // The whole way, through the line a caller sends.
+    let line = |d: &Path| mp("mp0", format!("{},mp=/x,shared=1", d.display()));
+    let refusal = |m: &Migrations, d: &Path| m.check_mounts(&[line(d)]).unwrap().remove(0).refusal;
+    let why = refusal(&e.m, &dump).unwrap();
+    assert!(why.contains("storage linked"), "{why}");
+    assert_eq!(refusal(&e.m, &media), None);
+    // A root listed inside a storage is root's word for that part of it,
+    // and for no more; a root above a storage says nothing about it.
+    let inside = env_with(Limits {
+        shared_roots: vec![dump.clone()],
+        ..Limits::default()
+    });
+    let above = env_with(Limits {
+        shared_roots: vec![e.root.join("nas")],
+        ..Limits::default()
+    });
+    let cfg = format!("dir: s\n\tpath {}\n", real.display());
+    inside.host.st().storage_cfg = Some(cfg.clone());
+    above.host.st().storage_cfg = Some(cfg);
+    let sub = dir("nas/pve/dump/sub");
+    assert_eq!(inside.m.shared_here(&dump), Ok(()));
+    assert_eq!(inside.m.shared_here(&sub), Ok(()));
+    assert!(inside.m.shared_here(&real).is_err());
+    assert!(inside.m.shared_here(&dir("nas/pve/images")).is_err());
+    assert_eq!(above.m.shared_here(&media), Ok(()));
+    assert!(above.m.shared_here(&dump).is_err());
+    assert!(above.m.shared_here(&real).is_err());
+    assert!(above.m.shared_here(&e.root.join("nas")).is_err());
+    // A listed root does not stand in for a storage file that cannot be read.
+    above.host.st().storage_cfg = None;
+    assert!(above.m.shared_here(&media).is_err());
+}
+
+#[test]
+fn a_look_that_does_not_return_is_waited_for_once() {
+    let busy = Arc::new(AtomicUsize::new(0));
+    let short = Duration::from_millis(50);
+    assert_eq!(within(short, &busy, || 7), Ok(7));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let why = within(short, &busy, move || rx.recv().is_ok()).unwrap_err();
+    assert!(why.contains("no answer"), "{why}");
+    // While that one is out, the next is refused without a wait or a thread.
+    let begun = std::time::Instant::now();
+    let why = within(Duration::from_secs(60), &busy, || ()).unwrap_err();
+    assert!(why.contains("earlier look"), "{why}");
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(busy.load(Ordering::SeqCst), 1);
+    // It returns: looks are taken again.
+    tx.send(()).unwrap();
+    let begun = std::time::Instant::now();
+    while busy.load(Ordering::SeqCst) != 0 {
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(within(short, &busy, || 8), Ok(8));
+}
+
+#[test]
+fn storage_paths_are_read_as_proxmox_writes_them() {
+    let got = storage_paths(
+        "# a comment\ndir: local\n\tpath /var/lib/vz\n\tcontent iso\n  \n\tshared 0\n\n\n\
+         pbs: backups\n\tdatastore d\n\tserver 192.0.2.3\n\n\
+         btrfs: b\n        path /b//\n\tis_mountpoint yes\n\
+         lvm: l\n\tvgname vg\n",
+    )
+    .unwrap();
+    let got: Vec<(&str, &str)> = got
+        .iter()
+        .map(|(i, p)| (i.as_str(), p.to_str().unwrap()))
+        .collect();
+    assert_eq!(got, [("local", "/var/lib/vz"), ("b", "/b")]);
+    assert_eq!(storage_paths("").unwrap(), []);
+    assert_eq!(
+        storage_paths("dir: root\n\tpath /\n").unwrap()[0].1,
+        Path::new("/")
+    );
+}
+
 #[test]
 fn a_mount_line_carries_only_what_a_shared_bind_needs() {
     let e = env();
@@ -1094,6 +1322,34 @@ fn a_target_gives_up_only_a_copy_that_cannot_run() {
     tgt.host.conf(Kind::Qemu, 181, VM);
     tgt.host.st().fail.push("lock_kept");
     assert!(matches!(tgt.m.release("m1"), Err(Internal(_))));
+    // A start that got in between the look and the lock (Proxmox locks a
+    // running guest too): no proof, the lock taken off again, and the copy
+    // not marked as given up.
+    for (race, word) in [(AtLock::Running, "running"), (AtLock::Task, "UPID:start")] {
+        let (_, tgt) = both_ends();
+        tgt.host.conf(Kind::Qemu, 181, VM);
+        tgt.host.st().at_lock = Some(race);
+        let why = is_conflict(tgt.m.release("m1"));
+        assert!(why.contains("started") && why.contains(word), "{why}");
+        assert_eq!(tgt.host.calls(), ["lock 181 migrate", "unlock 181 migrate"]);
+        assert_eq!(conf_lock(&tgt.host.get(Kind::Qemu, 181).unwrap()), None);
+        assert!(!tgt.m.load("m1").unwrap().unwrap().released);
+        // Stopped again later, it is given up as any arrived copy.
+        tgt.host.st().run.insert(181, Run::Stopped);
+        tgt.host.st().tasks.clear();
+        tgt.m.release("m1").unwrap();
+    }
+    // The lock that cannot be taken off again stays, said as such, and a
+    // repeated call still gives no proof while the guest runs.
+    let (_, tgt) = both_ends();
+    tgt.host.conf(Kind::Qemu, 181, VM);
+    tgt.host.st().at_lock = Some(AtLock::Running);
+    tgt.host.st().fail.push("remove_lock");
+    match tgt.m.release("m1") {
+        Err(Internal(why)) => assert!(why.contains("only root unlocks"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    is_conflict(tgt.m.release("m1"));
     // A source's record gives nothing up, and a released copy gets no mounts.
     let (src, _) = both_ends();
     is_conflict(src.m.release("m1"));

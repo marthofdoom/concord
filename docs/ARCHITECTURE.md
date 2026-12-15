@@ -220,7 +220,11 @@ therefore has eight more routes, all behind the token:
   is none; or there is an unfinished arrival, locked as Proxmox leaves one,
   with no guest running in it (only root starts a locked guest); or the guest
   that arrived is stopped, and the agent then locks it `migrate` itself, so
-  that no token can start it again (`qm unlock`/`pct unlock` is root's). A
+  that no token can start it again (`qm unlock`/`pct unlock` is root's).
+  Proxmox sets a lock without asking whether the guest runs, so the agent
+  looks again once the lock is on: a start that got in between shows then as
+  a running guest or a task, the agent takes its lock off again and gives no
+  proof. A
   running guest, a guest with a task, one of the other kind, one locked by
   anything else, and an arrived guest whose config is no longer the one the
   agent saw arrive are refused. Nothing is attached to a copy that was given
@@ -303,11 +307,23 @@ is taken, when the move is announced and again before it is added, only if:
   `fuse.ceph-fuse`, `fuse.rclone`, `fuse.s3fs`, and `statfs` on the directory
   agrees (so a mount hidden under a later one does not answer). Other FUSE
   filesystems are local (`fuse.lxcfs`, Proxmox's own `/etc/pve`) and do not
-  count. Nothing under `/mnt/pve` counts either: Proxmox mounts its network
-  storages there, with other guests' disks and backups. **Or** the directory
-  is under a root named in `shared_roots` in the agent's own `agent.toml`,
-  which is empty by default and which the agent reads only from a file that
-  root owns and nobody else may write; and
+  count. **Or** the directory is under a root named in `shared_roots` in the
+  agent's own `agent.toml`, which is empty by default and which the agent
+  reads only from a file that root owns and nobody else may write; and
+- the directory is **no part of a Proxmox storage**, which holds other
+  guests' disks and backups wherever it is mounted (a `dir` storage on a
+  CIFS mount at `/mnt/nasdump` is as much one as `/mnt/pve/nas`). The agent
+  reads `/etc/pve/storage.cfg` itself and takes every section's `path`,
+  `mountpoint` (a ZFS pool's; `/<pool>` without one) and `is_mountpoint`
+  path, whatever the section's type, plus `/var/lib/vz` and all of
+  `/mnt/pve`, where Proxmox mounts a network storage that names no path.
+  Each is compared as written and as it resolves through symlinks, and a
+  mount source that is one of them, under one, or above one is refused. A
+  file the agent cannot read, or a line of it that it does not understand,
+  refuses every mount, and so does a storage path that does not resolve
+  within 10 s (a network mount whose server is gone). The one opening is a `shared_roots` entry that
+  itself lies inside a storage: it opens what is under that entry, and an
+  entry above a storage opens nothing of it; and
 - it is an `mpN` line with a host path, a mount path inside the container,
   `shared=1` (which Proxmox wants and which proves nothing here), and beyond
   those only `ro`, `acl`, `backup`, `replicate` (booleans) and `mountoptions`
@@ -323,8 +339,11 @@ containers on the host can have a directory of a network share the host
 mounts, or of a `shared_roots` tree, bound into an unprivileged container of
 their own, and read there what the share gives a user it does not know
 (for CIFS, whatever `file_mode` and `uid` the mount sets for everyone). A
-local directory such as `/root/.ssh` or another container's data is not
-reachable this way.
+local directory such as `/root/.ssh`, another container's data or a Proxmox
+storage's backups is not reachable this way. Storages are told apart by
+path: a share that is a storage and is also mounted a second time at a path
+`storage.cfg` does not name is, at that second path, a network share like
+any other.
 
 Its original job, starting the container Concord runs in (CON-23), is still to
 come.

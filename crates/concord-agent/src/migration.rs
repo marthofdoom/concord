@@ -61,11 +61,16 @@
 //!   agent (absolute, plain, no symlink on the way, a directory, outside the
 //!   system trees and the agent's store), and
 //! - the agent finds the directory on a network filesystem (the mount table
-//!   and `statfs` must both say so), outside `/mnt/pve` where Proxmox mounts
-//!   the storages that hold other guests' disks and backups; or under a
-//!   directory root named in `shared_roots` in the agent's own config file,
-//!   which is empty unless root on this host filled it. `shared=1` in the
-//!   line is required and proves nothing, and
+//!   and `statfs` must both say so), or under a directory root named in
+//!   `shared_roots` in the agent's own config file, which is empty unless
+//!   root on this host filled it. `shared=1` in the line is required and
+//!   proves nothing, and
+//! - the directory is no part of a Proxmox storage, which holds other
+//!   guests' disks and backups: not a storage's directory, not under one and
+//!   not above one. The agent reads the storages in `/etc/pve/storage.cfg`
+//!   itself ([`storage_paths`]) and adds no mount when it cannot. Only a
+//!   `shared_roots` entry that itself lies inside a storage opens that part
+//!   of it, and
 //! - it is an `mpN` line with a host path, a mount path, and no property
 //!   outside [`BIND_KEYS`].
 //!
@@ -84,7 +89,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_core::agent::{
@@ -107,9 +113,16 @@ pub const MAX_RECORDS: usize = 1024;
 const KEEP_CLOSED_SECS: u64 = 30 * 24 * 3600;
 const MAX_MOUNTS: usize = 32;
 const MAX_STORAGES: usize = 16;
-/// Where Proxmox mounts its network storages (`/mnt/pve/<storage>`): other
-/// guests' disk images and backups.
+/// Where Proxmox mounts a network storage that names no `path` of its own
+/// (`/mnt/pve/<storage>`): other guests' disk images and backups. Taken
+/// whole, so a storage type this agent does not know is covered too.
 const PVE_STORAGE_MOUNTS: &str = "/mnt/pve";
+/// The `local` storage Proxmox assumes when `storage.cfg` does not define it.
+const PVE_LOCAL_STORAGE: &str = "/var/lib/vz";
+const MAX_STORAGE_CFG: usize = 1024 * 1024;
+/// How long the agent waits for the storages' paths to resolve. One of them
+/// may be a network mount whose server is gone, where a look never returns.
+const STORAGE_LOOK: Duration = Duration::from_secs(10);
 
 /// How often the agent looks at the guests of its open records
 /// ([`Migrations::observe`]): reads of local files, so often enough that an
@@ -206,6 +219,8 @@ pub trait MoveHost: Send + Sync {
     /// The network filesystem the directory is on, as the mount table names
     /// it, or why it is on none. The path is absolute and canonical.
     fn network_fs(&self, dir: &Path) -> Result<String, String>;
+    /// The text of Proxmox's storage configuration (`/etc/pve/storage.cfg`).
+    fn storage_cfg(&self) -> Result<String, String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +293,8 @@ pub struct Migrations {
     limits: Limits,
     /// One call at a time: they are rare, and each reads before it writes.
     lock: Mutex<()>,
+    /// Looks at the storages' paths that have not returned yet ([`within`]).
+    storage_looks: Mutex<Arc<AtomicUsize>>,
 }
 
 fn now() -> u64 {
@@ -539,6 +556,152 @@ fn fingerprint(conf: &str, own: &[MountLine]) -> String {
     crate::auth::hex(&h.finalize())
 }
 
+/// The directories of the storages `storage.cfg` defines, each with the
+/// storage's name: every `path` (a directory storage, or a network one
+/// mounted somewhere of the owner's choosing), `mountpoint` (a ZFS pool's,
+/// `/<pool>` when it names none) and `is_mountpoint` that is a path,
+/// whatever the section's type, so a type this agent has never heard of
+/// counts by the same keys. Anything in the file this does not understand is
+/// an error: a storage it missed would be a tree it hands out.
+pub fn storage_paths(cfg: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    struct Section<'a> {
+        kind: String,
+        id: &'a str,
+        named: bool,
+        pool: Option<&'a str>,
+    }
+    fn dir(id: &str, key: &str, v: &str) -> Result<(String, PathBuf), String> {
+        if !v.starts_with('/') {
+            return Err(format!("storage {id}: `{key} {v}` is not an absolute path"));
+        }
+        let t = v.trim_end_matches('/');
+        Ok((
+            id.to_string(),
+            PathBuf::from(if t.is_empty() { "/" } else { t }),
+        ))
+    }
+    fn close(s: Option<Section>, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+        match s {
+            Some(s) if !s.named && s.kind == "zfspool" => {
+                let pool = s
+                    .pool
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("storage {}: a zfspool that names no pool", s.id))?;
+                out.push(dir(s.id, "pool", &format!("/{pool}"))?);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    let mut out = Vec::new();
+    let mut open: Option<Section> = None;
+    for (n, line) in cfg.lines().enumerate() {
+        let n = n + 1;
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        // An empty line ends a section; one of blanks only Proxmox skips.
+        if line.is_empty() {
+            close(open.take(), &mut out)?;
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            // `type: name`; Proxmox reads the type in lower case.
+            let (kind, id) = line
+                .split_once(':')
+                .map(|(k, i)| (k, i.trim()))
+                .filter(|(k, i)| {
+                    !k.is_empty()
+                        && !i.is_empty()
+                        && !k.contains(char::is_whitespace)
+                        && !i.contains(char::is_whitespace)
+                })
+                .ok_or_else(|| format!("line {n}: not a section header"))?;
+            close(open.take(), &mut out)?;
+            open = Some(Section {
+                kind: kind.to_ascii_lowercase(),
+                id,
+                named: false,
+                pool: None,
+            });
+            continue;
+        }
+        let Some(s) = open.as_mut() else {
+            return Err(format!("line {n}: a property outside any section"));
+        };
+        let l = line.trim();
+        let (k, v) = l
+            .split_once(char::is_whitespace)
+            .map_or((l, ""), |(k, v)| (k, v.trim()));
+        match k {
+            "path" | "mountpoint" => {
+                out.push(dir(s.id, k, v)?);
+                s.named = true;
+            }
+            // Either a boolean or the path of the mount the storage waits for.
+            "is_mountpoint" if v.starts_with('/') => out.push(dir(s.id, k, v)?),
+            "pool" => s.pool = Some(v),
+            _ => {}
+        }
+    }
+    close(open.take(), &mut out)?;
+    Ok(out)
+}
+
+/// `f`'s answer if it comes within `limit`. `f` runs on a thread of its own,
+/// which cannot be stopped: while one is still out (`busy` counts them) the
+/// next call is refused at once, so a look that never returns costs one
+/// thread and one wait, not one of each per call.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    busy: &Arc<AtomicUsize>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    if busy.fetch_add(1, Ordering::SeqCst) > 0 {
+        busy.fetch_sub(1, Ordering::SeqCst);
+        return Err("an earlier look has not returned yet".into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out = Arc::clone(busy);
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let got = f();
+        out.fetch_sub(1, Ordering::SeqCst);
+        // Nobody listens after the limit.
+        let _ = tx.send(got);
+    });
+    if let Err(e) = spawned {
+        busy.fetch_sub(1, Ordering::SeqCst);
+        return Err(e.to_string());
+    }
+    rx.recv_timeout(limit)
+        .map_err(|_| format!("no answer within {} s", limit.as_secs()))
+}
+
+/// `p` with every symlink on the way resolved, as far as it exists: the
+/// part that is not there is kept as written.
+fn resolved(p: &Path) -> Result<PathBuf, String> {
+    let mut rest = Vec::new();
+    let mut at = p;
+    loop {
+        match fs::canonicalize(at) {
+            Ok(c) => return Ok(rest.iter().rev().fold(c, |c, n| c.join(n))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match (at.parent(), at.file_name()) {
+                    (Some(up), Some(name)) => {
+                        rest.push(name);
+                        at = up;
+                    }
+                    _ => return Ok(p.to_path_buf()),
+                }
+            }
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+}
+
 fn proof_hash(proof: &str) -> String {
     crate::auth::hex(&crate::auth::hash_token(proof))
 }
@@ -562,6 +725,7 @@ impl Migrations {
             host,
             limits,
             lock: Mutex::new(()),
+            storage_looks: Mutex::default(),
         }
     }
 
@@ -764,23 +928,79 @@ impl Migrations {
         Ok(dir)
     }
 
+    /// The trees that hold Proxmox's storages on this host, each as written
+    /// and as it resolves: a storage reached through a symlink is the
+    /// directory behind it.
+    fn storage_trees(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        let cfg = self.host.storage_cfg()?;
+        let mut named = storage_paths(&cfg)?;
+        named.push(("local".into(), PVE_LOCAL_STORAGE.into()));
+        named.push((
+            "(where Proxmox mounts network storages)".into(),
+            PVE_STORAGE_MOUNTS.into(),
+        ));
+        // One look at a time: the mount checks hold no other lock.
+        let busy = self
+            .storage_looks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        within(STORAGE_LOOK, &busy, move || {
+            let mut trees = Vec::new();
+            for (id, p) in named {
+                let real = resolved(&p).map_err(|e| format!("storage {id}: {e}"))?;
+                if real != p {
+                    trees.push((id.clone(), real));
+                }
+                trees.push((id, p));
+            }
+            Ok(trees)
+        })
+        .map_err(|e| format!("resolving the storages' paths: {e}"))?
+    }
+
     /// Whether this host itself makes `dir` a directory a container may be
-    /// handed: under a root named in the agent's config, or on a network
-    /// filesystem. The caller's `shared=1` is not asked.
+    /// handed: no part of a Proxmox storage, and under a root named in the
+    /// agent's config or on a network filesystem. The caller's `shared=1` is
+    /// not asked. `dir` is absolute and resolved.
     fn shared_here(&self, dir: &Path) -> Result<(), String> {
-        let listed = self.limits.shared_roots.iter().any(|r| {
-            // A root that is not there, or is behind a symlink, names nothing.
-            fs::canonicalize(r).is_ok_and(|c| c == *r && dir.starts_with(&c))
-        });
-        if listed {
-            return Ok(());
-        }
         let how = "the agent adds a mount only from a network filesystem, or from under a directory named in `shared_roots` in its own config";
-        if dir.starts_with(PVE_STORAGE_MOUNTS) {
-            return Err(format!(
-                "{} is under {PVE_STORAGE_MOUNTS}, where Proxmox mounts storages that hold other guests' disks and backups; {how}",
+        let roots: Vec<&PathBuf> = self
+            .limits
+            .shared_roots
+            .iter()
+            // A root that is not there, or is behind a symlink, names nothing.
+            .filter(|r| fs::canonicalize(r).is_ok_and(|c| c == **r))
+            .collect();
+        let trees = self.storage_trees().map_err(|e| {
+            format!(
+                "this host's Proxmox storages could not be read ({e}), so the agent cannot tell {} from one of them; {how}",
                 dir.display()
+            )
+        })?;
+        for (id, tree) in &trees {
+            let part = if dir.starts_with(tree) {
+                "is in"
+            } else if tree.starts_with(dir) {
+                "holds"
+            } else {
+                continue;
+            };
+            // Root's own word for a part of a storage: a listed root that
+            // lies inside it. One above the storage was not said about it.
+            if roots
+                .iter()
+                .any(|r| r.starts_with(tree) && dir.starts_with(r))
+            {
+                continue;
+            }
+            return Err(format!(
+                "{} {part} the Proxmox storage {id} ({}), which holds other guests' disks and backups; only a `shared_roots` entry inside that storage opens a part of it",
+                dir.display(),
+                tree.display()
             ));
+        }
+        if roots.iter().any(|r| dir.starts_with(r)) {
+            return Ok(());
         }
         self.host
             .network_fs(dir)
@@ -1495,6 +1715,8 @@ impl Migrations {
     /// - the guest that arrived is stopped: the agent then locks it
     ///   `migrate`, so that no token starts it again, and `remove-arrival`
     ///   may destroy it. Only root unlocks it (`qm unlock`, `pct unlock`).
+    ///   It is looked at once more under the lock: one that was started
+    ///   meanwhile is unlocked again and not given up.
     ///
     /// The record keeps that the copy was given up; nothing is attached to
     /// it afterwards.
@@ -1546,6 +1768,33 @@ impl Migrations {
                         if conf_lock(&after) != Some("migrate") {
                             return Err(Internal(format!(
                                 "guest {vmid} is not locked after its lock was set"
+                            )));
+                        }
+                        // Proxmox sets a lock on a running guest as readily
+                        // as on a stopped one, so a start that came between
+                        // the look above and the lock has both. A start takes
+                        // the config's file lock and refuses a locked guest:
+                        // from here on none begins, and one that began before
+                        // shows now as a task or a running guest.
+                        let started = match self.host.active_tasks(vmid).map_err(Internal)? {
+                            t if !t.is_empty() => Some(format!("a task ({})", t.join(", "))),
+                            _ if self.run(kind, vmid)? != Run::Stopped => {
+                                Some("it running".to_string())
+                            }
+                            _ => None,
+                        };
+                        if let Some(what) = started {
+                            // The lock is this call's own: without it the
+                            // guest that runs here is as it was.
+                            self.host.remove_lock(kind, vmid, "migrate").map_err(|e| {
+                                Internal(format!(
+                                    "guest {vmid} was started while it was being locked, and the lock could not be taken off again ({e}); it is locked `migrate` and only root unlocks it"
+                                ))
+                            })?;
+                            r.released = false;
+                            self.save(&r)?;
+                            return Err(Conflict(format!(
+                                "guest {vmid} was started here while it was being locked ({what} was found after the lock); the lock was taken off again and the source's copy is not restored beside it"
                             )));
                         }
                         "the arrived copy is stopped and was locked `migrate`".to_string()
@@ -1613,6 +1862,7 @@ pub struct PveTools {
     pub pvesm: PathBuf,
     pub pvesh: PathBuf,
     pub perl: PathBuf,
+    pub storage_cfg: PathBuf,
 }
 
 /// For a read, or a config change.
@@ -1643,6 +1893,7 @@ impl PveTools {
             .map_or_else(|| PathBuf::from("/usr/sbin"), Path::to_path_buf);
         PveTools {
             qemu_config_dir: pve.join("qemu-server"),
+            storage_cfg: pve.join("storage.cfg"),
             lxc_config_dir,
             qm: sbin.join("qm"),
             pvesm: sbin.join("pvesm"),
@@ -1870,6 +2121,19 @@ impl MoveHost for PveTools {
 
     fn network_fs(&self, dir: &Path) -> Result<String, String> {
         fsops::network_fs_of(dir)
+    }
+
+    fn storage_cfg(&self) -> Result<String, String> {
+        use std::io::Read;
+        let p = &self.storage_cfg;
+        let mut text = String::new();
+        fs::File::open(p)
+            .and_then(|f| f.take(MAX_STORAGE_CFG as u64 + 1).read_to_string(&mut text))
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        if text.len() > MAX_STORAGE_CFG {
+            return Err(format!("{}: over {MAX_STORAGE_CFG} bytes", p.display()));
+        }
+        Ok(text)
     }
 }
 
