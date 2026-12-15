@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_core::agent::{HostFacts, PathCheck};
+use concord_core::agent::{HostFacts, MountLine, MountVerdict, MoveExpect, MoveRecord, PathCheck};
 use concord_core::GuestKind;
 use concord_pve::{
     api_path, GuestRunState, Method, NetworkIface, NodeStatusInfo, Permissions, PveApi, PveError,
@@ -16,28 +16,65 @@ use concord_pve::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-/// What a host agent answered to a path check, apart from the path itself.
+/// What a host agent answered, when it was not what was asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentFault {
-    /// 422: the agent refuses the path (a symlink, outside what it serves).
+    /// 422: the agent refuses (a symlinked path, a mount it would not add).
     NotUsable(String),
-    /// 404: the agent has no such guest or mount. The route reads the
-    /// guest's config on the agent's own host, so the target's agent cannot
-    /// answer for a guest that is not there yet.
+    /// 404: the agent has no such guest, mount or move; or it is older than
+    /// the route. The path route reads the guest's config on the agent's own
+    /// host, so the target's agent cannot answer it for a guest that is not
+    /// there yet.
     Unknown(String),
+    /// 409: the guest is not in the state the call needs (locked, running, a
+    /// task under way). Asking again later may be answered differently.
+    Conflict(String),
     /// Anything else: unreachable, a 5xx, an unreadable answer.
     Failed(String),
 }
 
-/// The two host-agent routes a preflight uses, behind a trait so tests need
-/// no agent and the server can wrap its HTTP client.
+impl std::fmt::Display for AgentFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentFault::NotUsable(m)
+            | AgentFault::Unknown(m)
+            | AgentFault::Conflict(m)
+            | AgentFault::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The host agent as a preflight and a move use it, behind a trait so tests
+/// need no agent and the server can wrap its HTTP client. The move calls are
+/// the agent's `/v1/migrations/{id}` routes; each answers with what it did.
 #[async_trait]
 pub trait HostAgent: Send + Sync {
     async fn host_report(&self) -> Result<HostFacts, String>;
-    /// Not used by the preflight: a bind or device mount point cannot move
-    /// until Concord's agent re-bind path exists, so there is nothing for an
-    /// agent to confirm.
+    /// Whether the guest's bind `mpN` has its source on the agent's host;
+    /// only a guest that is on that host can be asked about.
     async fn path_check(&self, vmid: u32, index: u16) -> Result<PathCheck, AgentFault>;
+    /// Whether the agent would add these shared bind mounts to a container.
+    async fn mounts_check(&self, mounts: &[MountLine]) -> Result<Vec<MountVerdict>, AgentFault>;
+    /// Announces a move before anything is sent to Proxmox.
+    async fn announce(&self, id: &str, e: &MoveExpect) -> Result<MoveRecord, AgentFault>;
+    /// Source: takes the announced shared mounts off the stopped container.
+    async fn detach(&self, id: &str) -> Result<String, AgentFault>;
+    /// Target: adds the announced shared mounts to the arrived container.
+    async fn attach(&self, id: &str) -> Result<String, AgentFault>;
+    /// Target: answers with the proof a restore of the source wants, once
+    /// no copy of the guest can run on its host; an arrived copy that is
+    /// stopped is locked first. The proof is for the source's agent only.
+    async fn release(&self, id: &str) -> Result<String, AgentFault>;
+    /// Source: unlocks the copy, puts its mounts back and, with `start`,
+    /// starts it, given the target agent's proof.
+    async fn restore(&self, id: &str, start: bool, proof: &str) -> Result<String, AgentFault>;
+    /// Source: destroys the copy a completed move left locked `migrate`,
+    /// if its config has this digest.
+    async fn retire(&self, id: &str, digest: &str) -> Result<String, AgentFault>;
+    /// Target: removes the unfinished copy a stopped migration left.
+    async fn remove_arrival(&self, id: &str) -> Result<String, AgentFault>;
+    /// The move is over; the agent does nothing more under its id.
+    async fn forget(&self, id: &str) -> Result<(), AgentFault>;
 }
 
 /// One host as a preflight sees it.

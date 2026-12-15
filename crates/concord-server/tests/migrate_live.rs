@@ -8,22 +8,38 @@
 //! Run with `--test-threads=1`: the cases share the scratch VMID range.
 //!
 //! A move that completes leaves its source copy stopped and locked `migrate`
-//! (only root can remove it: `testbed/nested/scratch-retire.sh`), and
-//! destroying the copy that arrived drops that VMID's grant on the target
-//! (`scratch-acl.sh --migrate-target` puts it back).
+//! (only root can remove it: the source's host agent when the suite has one,
+//! else `testbed/nested/scratch-retire.sh`), and destroying the copy that
+//! arrived drops that VMID's grant on the target (`scratch-acl.sh
+//! --migrate-target` puts it back).
+//!
+//! `CONCORD_IT_AGENTS` names a file with each node's host agent
+//! (`testbed/nested/scratch-agent.sh` installs one), a line per node:
+//! `NODE URL FINGERPRINT TOKEN_FILE`. With it the engine has the root half
+//! of a move: source copies are retired, a failed arrival is rolled back, a
+//! cancel's leftover is removed, shared bind mounts are carried. The agents
+//! are root and outside the API guard, so the suite fences them itself: an
+//! agent is told only of moves of scratch VMIDs, and asked only about moves
+//! this suite's store holds. Two cases ask an agent themselves, as a caller
+//! that repeats itself or lies would, and name only scratch VMIDs.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+use concord_core::agent::{HostFacts, MountLine, MountVerdict, MoveExpect, MoveRecord, PathCheck};
+
 use concord_harness::{connect, Confined, HarnessConfig};
 use concord_inventory::{InventoryConfig, Poller};
-use concord_migrate::{Remote, Tuning};
+use concord_migrate::{AgentFault, HostAgent, Remote, Tuning};
 use concord_pve::{
     api_path, wait_for_task, ApiToken, HttpPveClient, Method, PveApi, PveError, Secret, TaskOutcome,
 };
 use concord_server::leases::{self, Leases};
-use concord_server::migrate::{MigHost, MigrateState};
+use concord_server::migrate::{host_agent, MigHost, MigrateState};
 use concord_server::moves::Moves;
 use concord_store::{Migration, Store};
 use serde_json::Value;
@@ -58,12 +74,149 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// A host agent behind the suite's own fence. The agent is root on its
+/// node and no API guard stands before it, so this lets through only what
+/// the suite can vouch for: the announcement of a move of a scratch VMID,
+/// and calls about a move this suite's store holds for such a VMID.
+struct Fenced {
+    inner: Arc<dyn HostAgent>,
+    store: Arc<Store>,
+    first: u32,
+    last: u32,
+    /// While set, the engine's `forget` does not reach the agent: the call
+    /// that ends a record is best effort, and a case needs one that was lost.
+    lose_forget: Arc<AtomicBool>,
+}
+
+impl Fenced {
+    fn mine(&self, id: &str) -> Result<(), AgentFault> {
+        match self.store.migration(id) {
+            Ok(Some(m)) if (self.first..=self.last).contains(&m.vmid) => Ok(()),
+            _ => panic!(
+                "the engine asked a host agent about {id}, which is no scratch move of this suite"
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl HostAgent for Fenced {
+    async fn host_report(&self) -> Result<HostFacts, String> {
+        self.inner.host_report().await
+    }
+    async fn path_check(&self, vmid: u32, index: u16) -> Result<PathCheck, AgentFault> {
+        self.inner.path_check(vmid, index).await
+    }
+    async fn mounts_check(&self, m: &[MountLine]) -> Result<Vec<MountVerdict>, AgentFault> {
+        self.inner.mounts_check(m).await
+    }
+    async fn announce(&self, id: &str, e: &MoveExpect) -> Result<MoveRecord, AgentFault> {
+        assert!(
+            (self.first..=self.last).contains(&e.vmid),
+            "the engine announced a move of {}, outside the scratch range",
+            e.vmid
+        );
+        self.mine(id)?;
+        self.inner.announce(id, e).await
+    }
+    async fn detach(&self, id: &str) -> Result<String, AgentFault> {
+        self.mine(id)?;
+        self.inner.detach(id).await
+    }
+    async fn attach(&self, id: &str) -> Result<String, AgentFault> {
+        self.mine(id)?;
+        self.inner.attach(id).await
+    }
+    async fn release(&self, id: &str) -> Result<String, AgentFault> {
+        self.mine(id)?;
+        self.inner.release(id).await
+    }
+    async fn restore(&self, id: &str, start: bool, proof: &str) -> Result<String, AgentFault> {
+        self.mine(id)?;
+        self.inner.restore(id, start, proof).await
+    }
+    async fn retire(&self, id: &str, digest: &str) -> Result<String, AgentFault> {
+        self.mine(id)?;
+        self.inner.retire(id, digest).await
+    }
+    async fn remove_arrival(&self, id: &str) -> Result<String, AgentFault> {
+        self.mine(id)?;
+        self.inner.remove_arrival(id).await
+    }
+    async fn forget(&self, id: &str) -> Result<(), AgentFault> {
+        self.mine(id)?;
+        if self.lose_forget.load(Ordering::SeqCst) {
+            return Err(AgentFault::Failed(
+                "lost on the way (the suite's doing)".into(),
+            ));
+        }
+        self.inner.forget(id).await
+    }
+}
+
+/// The agents `CONCORD_IT_AGENTS` names, by node.
+fn agents() -> HashMap<String, Arc<dyn HostAgent>> {
+    let Some(file) = std::env::var_os("CONCORD_IT_AGENTS") else {
+        return HashMap::new();
+    };
+    let text = std::fs::read_to_string(&file).expect("CONCORD_IT_AGENTS");
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            assert_eq!(
+                f.len(),
+                4,
+                "CONCORD_IT_AGENTS: NODE URL FINGERPRINT TOKEN_FILE"
+            );
+            let token = std::fs::read_to_string(f[3]).expect("agent token file");
+            let a = host_agent(f[1], f[2].parse().expect("agent fingerprint"), token.trim())
+                .unwrap_or_else(|e| panic!("agent of {}: {e}", f[0]));
+            (f[0].to_string(), a)
+        })
+        .collect()
+}
+
+/// The target's API as the engine's reads see it, able to hide what its
+/// storages list: the one way to make a real arrival fail its verification
+/// for good without harming it.
+struct Lying {
+    inner: H,
+    hide_volumes: AtomicBool,
+}
+
+#[async_trait]
+impl PveApi for Lying {
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<Value, PveError> {
+        if method == Method::Get
+            && path.ends_with("/content")
+            && self.hide_volumes.load(Ordering::SeqCst)
+        {
+            return Ok(Value::Array(Vec::new()));
+        }
+        self.inner.request(method, path, params).await
+    }
+}
+
 /// A Concord over the two nodes: what `main` builds, with the guard between
 /// it and each host.
 struct Estate {
     cfg: HarnessConfig,
     src: H,
     dst: H,
+    /// Whether both nodes have a host agent the engine can use.
+    agents: bool,
+    /// The two agents without the suite's fence, for the cases that ask one
+    /// what the engine never would.
+    src_agent: Option<Arc<dyn HostAgent>>,
+    dst_agent: Option<Arc<dyn HostAgent>>,
+    lose_forget: Arc<AtomicBool>,
+    dst_reads: Arc<Lying>,
     src_node: String,
     dst_node: String,
     store: Arc<Store>,
@@ -105,11 +258,36 @@ async fn estate(cfg: HarnessConfig, state_dir: &Path) -> Estate {
         let n = cfg.nodes.iter().find(|n| n.name == node).expect("node");
         n.api.rsplit_once(':').and_then(|(h, _)| h.parse().ok())
     };
-    let host = |name: &str, api: &H, remote: Result<Arc<Remote>, String>| MigHost {
+    let store = Arc::new(Store::open(&state_dir.join("concord.db")).expect("store"));
+    let mut found = agents();
+    let lose_forget = Arc::new(AtomicBool::new(false));
+    let (src_raw, dst_raw) = (found.remove(&src_node), found.remove(&dst_node));
+    let agent = |raw: &Option<Arc<dyn HostAgent>>| {
+        raw.clone().map(|inner| {
+            Arc::new(Fenced {
+                inner,
+                store: store.clone(),
+                first: cfg.vmid_first,
+                last: cfg.vmid_last,
+                lose_forget: lose_forget.clone(),
+            }) as Arc<dyn HostAgent>
+        })
+    };
+    let (src_agent, dst_agent) = (agent(&src_raw), agent(&dst_raw));
+    let agents = src_agent.is_some() && dst_agent.is_some();
+    let dst_reads = Arc::new(Lying {
+        inner: dst.clone(),
+        hide_volumes: AtomicBool::new(false),
+    });
+    let host = |name: &str,
+                api: Arc<dyn PveApi>,
+                migrate: &H,
+                agent: Option<Arc<dyn HostAgent>>,
+                remote: Result<Arc<Remote>, String>| MigHost {
         name: name.to_string(),
-        api: api.clone(),
-        migrate: Ok(api.clone() as Arc<dyn PveApi>),
-        agent: None,
+        api,
+        migrate: Ok(migrate.clone() as Arc<dyn PveApi>),
+        agent,
         agents: None,
         api_ip: ip(name),
         remote,
@@ -118,10 +296,18 @@ async fn estate(cfg: HarnessConfig, state_dir: &Path) -> Estate {
     let hosts = vec![
         host(
             &src_node,
+            src.clone(),
             &src,
+            src_agent,
             Err("the source is not a target here".into()),
         ),
-        host(&dst_node, &dst, Ok(Arc::new(remote(&cfg)))),
+        host(
+            &dst_node,
+            dst_reads.clone(),
+            &dst,
+            dst_agent,
+            Ok(Arc::new(remote(&cfg))),
+        ),
     ];
     let (poller, inventory) = Poller::new(
         vec![
@@ -130,7 +316,6 @@ async fn estate(cfg: HarnessConfig, state_dir: &Path) -> Estate {
         ],
         InventoryConfig::default(),
     );
-    let store = Arc::new(Store::open(&state_dir.join("concord.db")).expect("store"));
     let instance = leases::instance_id(state_dir).expect("instance id");
     let leases = Leases::new(store.clone(), instance);
     let state = MigrateState {
@@ -142,11 +327,16 @@ async fn estate(cfg: HarnessConfig, state_dir: &Path) -> Estate {
         poll: Duration::from_secs(1),
         ..Tuning::default()
     };
-    let moves = Moves::new(state, leases.clone(), None, tuning);
+    let moves = Moves::new(state, leases.clone(), tuning);
     Estate {
         cfg,
         src,
         dst,
+        agents,
+        src_agent: src_raw,
+        dst_agent: dst_raw,
+        lose_forget,
+        dst_reads,
         src_node,
         dst_node,
         store,
@@ -270,6 +460,19 @@ impl Estate {
 
     /// A running container from the harness's template.
     async fn create_ct(&self, vmid: u32) {
+        self.create_ct_stopped(vmid).await;
+        let (n, id) = (&self.src_node, vmid.to_string());
+        post(
+            &self.src,
+            n,
+            &["nodes", n, "lxc", &id, "status", "start"],
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn create_ct_stopped(&self, vmid: u32) {
         let storage = &self.cfg.storages[0];
         let (n, id) = (&self.src_node, vmid.to_string());
         post(
@@ -290,14 +493,30 @@ impl Estate {
         )
         .await
         .unwrap();
-        post(
-            &self.src,
-            n,
-            &["nodes", n, "lxc", &id, "status", "start"],
-            &[],
-        )
-        .await
-        .unwrap();
+    }
+
+    /// Has the source's host agent retire the copy a completed move left,
+    /// and checks that it is gone; without agents the copy is left for
+    /// `scratch-retire.sh`.
+    async fn retire(&self, kind: &str, vmid: u32, id: &str) {
+        if !self.agents {
+            return;
+        }
+        let m = match self.moves.retire(id).await {
+            Ok(m) => m,
+            Err(e) => panic!("the source copy of {vmid} was not retired: {e}"),
+        };
+        assert_eq!(m.source_copy.as_deref(), Some("retired"));
+        assert_eq!(seen(&self.src, &self.src_node, kind, vmid).await, None);
+        let steps = self.store.migration_steps(id).unwrap();
+        let last = steps.last().unwrap();
+        assert_eq!(last.state, "retired");
+        eprintln!("{kind} {vmid}: source copy retired: {}", last.detail);
+        // The guest on the target was not touched by it.
+        assert!(seen(&self.dst, &self.dst_node, kind, vmid).await.is_some());
+        // Asked again, it is already done.
+        assert!(self.moves.retire(id).await.is_ok());
+        assert!(self.leases.get(&self.src_node, vmid).unwrap().is_none());
     }
 
     /// Starts the move as the server would for an API call, after one
@@ -505,7 +724,8 @@ async fn a_running_vm_moves_live() {
     let e = estate(cfg, dir.path()).await;
     let vmid = e.free_vmid().await;
     e.create_vm(vmid, true).await;
-    completes(&e, "qemu", vmid, "online", true).await;
+    let m = completes(&e, "qemu", vmid, "online", true).await;
+    e.retire("qemu", vmid, &m.id).await;
     e.cleanup("qemu", vmid).await;
     e.no_refusals();
 }
@@ -517,7 +737,8 @@ async fn a_stopped_vm_moves_offline() {
     let e = estate(cfg, dir.path()).await;
     let vmid = e.free_vmid().await;
     e.create_vm(vmid, false).await;
-    completes(&e, "qemu", vmid, "offline", false).await;
+    let m = completes(&e, "qemu", vmid, "offline", false).await;
+    e.retire("qemu", vmid, &m.id).await;
     e.cleanup("qemu", vmid).await;
     e.no_refusals();
 }
@@ -529,7 +750,8 @@ async fn a_running_container_moves_in_restart_mode() {
     let e = estate(cfg, dir.path()).await;
     let vmid = e.free_vmid().await;
     e.create_ct(vmid).await;
-    completes(&e, "lxc", vmid, "restart", true).await;
+    let m = completes(&e, "lxc", vmid, "restart", true).await;
+    e.retire("lxc", vmid, &m.id).await;
     e.cleanup("lxc", vmid).await;
     e.no_refusals();
 }
@@ -731,9 +953,10 @@ async fn a_move_that_fails_on_a_full_target_leaves_both_hosts_as_they_were() {
 /// What a cancel leaves, on both nodes and in the journal. Stopping the
 /// source's task kills its tunnel with it, so Proxmox restores the source
 /// (unlocks it; starts a container again) but cannot tell the target to
-/// clean up: the unfinished copy stays there, locked, and only root removes
-/// it (`scratch-retire.sh --arrivals`). The engine says exactly that, with
-/// the command, instead of calling the cancel clean.
+/// clean up: the unfinished copy stays there, locked. With host agents the
+/// target's removes it and the move ends `cancelled`, nothing left. Without
+/// them only root can (`scratch-retire.sh --arrivals`), and the engine says
+/// exactly that, with the command, instead of calling the cancel clean.
 async fn cancelled(e: &Estate, kind: &str, vmid: u32, id: &str, left: (&str, &str), fix: &str) {
     let (_, _, progress) = e.moves.get(id).ok().flatten().expect("the move");
     eprintln!("progress at cancel: {progress:?}");
@@ -743,19 +966,426 @@ async fn cancelled(e: &Estate, kind: &str, vmid: u32, id: &str, left: (&str, &st
         seen(&e.src, &e.src_node, kind, vmid).await,
         Some(("running".to_string(), None))
     );
-    assert_eq!(
-        seen(&e.dst, &e.dst_node, kind, vmid).await,
-        Some((left.0.to_string(), Some(left.1.to_string())))
-    );
-    assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
-    let why = m.reason.unwrap_or_default();
-    for part in ["cancelled: ", "it did not move", fix] {
-        assert!(why.contains(part), "{part:?} is not in {why:?}");
+    let why = m.reason.clone().unwrap_or_default();
+    if e.agents {
+        assert_eq!(m.outcome.as_deref(), Some("cancelled"), "{why}");
+        assert_eq!(seen(&e.dst, &e.dst_node, kind, vmid).await, None);
+        assert!(why.contains("was removed by its host agent"), "{why}");
+        // Nothing of the guest is left on the target's storage either.
+        let storage = &e.cfg.storages[0];
+        let listed = e
+            .dst
+            .request(
+                Method::Get,
+                &api_path(&["nodes", &e.dst_node, "storage", storage, "content"]).unwrap(),
+                &[("vmid", vmid.to_string())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.as_array().map(Vec::len), Some(0), "{listed}");
+    } else {
+        assert_eq!(
+            seen(&e.dst, &e.dst_node, kind, vmid).await,
+            Some((left.0.to_string(), Some(left.1.to_string())))
+        );
+        assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+        for part in ["cancelled: ", "it did not move", fix] {
+            assert!(why.contains(part), "{part:?} is not in {why:?}");
+        }
     }
     assert_eq!(m.source_copy, None);
     assert!(e.leases.get(&e.src_node, vmid).unwrap().is_none());
     e.cleanup(kind, vmid).await;
     e.no_refusals();
+}
+
+/// An arrival that fails its verification for good is rolled back: the
+/// target's copy stopped, the source's copy unlocked and started by its
+/// host agent, and only then the target's copy removed. The failure is made
+/// by hiding the target's storage listing from the engine's reads once the
+/// transfer runs; the guest itself arrives intact.
+#[tokio::test]
+async fn an_arrival_that_fails_verification_is_rolled_back_to_the_source() {
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    if !e.agents {
+        eprintln!("skipped: set CONCORD_IT_AGENTS (scratch-agent.sh) to run the rollback case");
+        return;
+    }
+    for (kind, mode) in [("qemu", "online"), ("lxc", "restart")] {
+        let vmid = e.free_vmid().await;
+        if kind == "qemu" {
+            e.create_vm(vmid, true).await;
+        } else {
+            e.create_ct(vmid).await;
+        }
+        let id = e.start(vmid, None).await;
+        e.until(&id, 120, "transferring", |m| m.state == "transferring")
+            .await;
+        e.dst_reads.hide_volumes.store(true, Ordering::SeqCst);
+        let m = e.ended(&id).await;
+        e.dst_reads.hide_volumes.store(false, Ordering::SeqCst);
+        let why = m.reason.clone().unwrap_or_default();
+        assert_eq!(m.outcome.as_deref(), Some("rolled_back"), "{why}");
+        assert_eq!(m.mode, mode);
+        assert!(why.contains("its storage does not list it"), "{why}");
+        assert_eq!(m.source_copy, None);
+        // The guest runs on the source again, unlocked; the target has
+        // nothing of it.
+        assert_eq!(
+            seen(&e.src, &e.src_node, kind, vmid).await,
+            Some(("running".to_string(), None))
+        );
+        assert_eq!(seen(&e.dst, &e.dst_node, kind, vmid).await, None);
+        assert!(e.leases.get(&e.src_node, vmid).unwrap().is_none());
+        eprintln!("{kind} {vmid}: rolled back, running on {}", e.src_node);
+        e.cleanup(kind, vmid).await;
+    }
+    e.no_refusals();
+}
+
+/// `CONCORD_IT_BIND` (`testbed/nested/scratch-bind.sh --execute --share
+/// NODE_VMID`) gives a stopped scratch container a bind mount of the network
+/// share every node mounts (`scratch-share.sh`), as root; the VMID is
+/// appended. The target's agent finds the directory on NFS itself, and adds
+/// the mount.
+#[tokio::test]
+async fn a_container_with_a_shared_bind_moves_with_the_mount_added_before_it_starts() {
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let Some(cmd) = std::env::var("CONCORD_IT_BIND").ok().filter(|_| e.agents) else {
+        eprintln!("skipped: set CONCORD_IT_AGENTS and CONCORD_IT_BIND (scratch-share.sh, scratch-bind.sh --share) to run the shared-mount case");
+        return;
+    };
+    let vmid = e.free_vmid().await;
+    e.create_ct_stopped(vmid).await;
+    run(&format!("{cmd} {vmid}"), "CONCORD_IT_BIND");
+    let (n, d, id) = (&e.src_node, &e.dst_node, vmid.to_string());
+    let mp0 = |v: &Value| v["mp0"].as_str().map(str::to_string);
+    let before = mp0(&get(&e.src, &["nodes", n, "lxc", &id, "config"])
+        .await
+        .unwrap())
+    .expect("the container has no mp0 after CONCORD_IT_BIND");
+    assert!(
+        before.contains("shared=1") && before.starts_with(SHARE),
+        "{before}"
+    );
+    post(&e.src, n, &["nodes", n, "lxc", &id, "status", "start"], &[])
+        .await
+        .unwrap();
+    let m = completes(&e, "lxc", vmid, "restart", true).await;
+    let steps = e.store.migration_steps(&m.id).unwrap();
+    let at = |state: &str| steps.iter().position(|s| s.state == state);
+    assert!(at("attaching") < at("verifying") && at("attaching").is_some());
+    // The mount is on the target as it was on the source, and the source's
+    // locked copy is without it.
+    let after = mp0(&get(&e.dst, &["nodes", d, "lxc", &id, "config"])
+        .await
+        .unwrap());
+    assert_eq!(after.as_deref(), Some(before.as_str()));
+    let left = mp0(&get(&e.src, &["nodes", n, "lxc", &id, "config"])
+        .await
+        .unwrap());
+    assert_eq!(left, None);
+    eprintln!("lxc {vmid}: mp0 on {d} is {before}");
+    e.retire("lxc", vmid, &m.id).await;
+    // The harness token cannot remove a container with a bind mount point
+    // it may not set; the mount goes first, as root set it.
+    e.cleanup("lxc", vmid).await;
+    e.no_refusals();
+}
+
+/// Where `scratch-share.sh` mounts the network share on every node, and the
+/// directory of it a container binds.
+const SHARE: &str = "/mnt/concord-it-share/data";
+/// The local directory `scratch-bind.sh --dir` makes on every node.
+const LOCAL: &str = "/srv/concord-it-shared";
+
+/// `CONCORD_IT_BIND_LOCAL` (`scratch-bind.sh --execute NODE_VMID`): the
+/// mount says `shared=1` and its source is a local directory that is on the
+/// target at the same path. The line's word is not taken: the target's agent
+/// finds the directory on a local filesystem, the preflight refuses the
+/// move, and nothing is sent or changed.
+#[tokio::test]
+async fn a_bind_marked_shared_from_a_local_directory_is_refused() {
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let Some(cmd) = std::env::var("CONCORD_IT_BIND_LOCAL")
+        .ok()
+        .filter(|_| e.agents)
+    else {
+        eprintln!("skipped: set CONCORD_IT_AGENTS and CONCORD_IT_BIND_LOCAL (scratch-bind.sh) to run the local-directory case");
+        return;
+    };
+    let vmid = e.free_vmid().await;
+    e.create_ct_stopped(vmid).await;
+    run(&format!("{cmd} {vmid}"), "CONCORD_IT_BIND_LOCAL");
+    let (n, id) = (&e.src_node, vmid.to_string());
+    let conf = get(&e.src, &["nodes", n, "lxc", &id, "config"])
+        .await
+        .unwrap();
+    let before = conf["mp0"].as_str().expect("mp0").to_string();
+    assert!(
+        before.starts_with(LOCAL) && before.contains("shared=1"),
+        "{before}"
+    );
+    post(&e.src, n, &["nodes", n, "lxc", &id, "status", "start"], &[])
+        .await
+        .unwrap();
+    let since = now() - 5;
+    let mid = e.start(vmid, None).await;
+    let m = e.ended(&mid).await;
+    let why = m.reason.clone().unwrap_or_default();
+    assert_eq!(m.outcome.as_deref(), Some("refused"), "{why}");
+    assert!(
+        why.contains("bind:mp0")
+            && why.contains("the target's host agent would not add it there")
+            && why.contains("on a local filesystem"),
+        "{why}"
+    );
+    assert!(e.migration_tasks("lxc", vmid, since).await.is_empty());
+    assert_eq!(
+        seen(&e.src, &e.src_node, "lxc", vmid).await,
+        Some(("running".to_string(), None))
+    );
+    assert_eq!(seen(&e.dst, &e.dst_node, "lxc", vmid).await, None);
+    let after = get(&e.src, &["nodes", n, "lxc", &id, "config"])
+        .await
+        .unwrap();
+    assert_eq!(after["mp0"].as_str(), Some(before.as_str()));
+    e.cleanup("lxc", vmid).await;
+    e.no_refusals();
+}
+
+/// What a caller that holds the agent's token could ask for by itself, with
+/// no move behind it: a mount line of its own choosing for a VMID that is
+/// free, then a container of its own on that VMID. The agent takes a line
+/// only for a directory it finds on a network filesystem itself and in no
+/// Proxmox storage, and adds it only to an unprivileged container.
+/// `CONCORD_IT_PRIVILEGED`
+/// (`scratch-bind.sh --execute --privileged NODE_VMID`) makes the container
+/// privileged as root, which no API call can; the VMID is appended.
+#[tokio::test]
+async fn an_agent_adds_no_local_directory_and_nothing_to_a_privileged_container() {
+    use concord_core::agent::MoveRole;
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let (Some(agent), Ok(cmd)) = (e.src_agent.clone(), std::env::var("CONCORD_IT_PRIVILEGED"))
+    else {
+        eprintln!("skipped: set CONCORD_IT_AGENTS and CONCORD_IT_PRIVILEGED (scratch-bind.sh --privileged) to run the agent's own refusals");
+        return;
+    };
+    let vmid = e.free_vmid().await;
+    assert!((e.cfg.vmid_first..=e.cfg.vmid_last).contains(&vmid));
+    let line = |source: &str| MountLine {
+        key: "mp0".into(),
+        value: format!("{source},mp=/mnt/shared,shared=1"),
+    };
+    let arrival = |m: MountLine| MoveExpect {
+        vmid,
+        kind: "lxc".into(),
+        role: MoveRole::Target,
+        peer: e.dst_node.clone(),
+        storages: Vec::new(),
+        mounts: vec![m],
+        proof_hash: None,
+    };
+    // An agent keeps an ended record for a while, and takes no second move
+    // under its id.
+    let id = |n: u32| format!("it-own-{vmid}-{}-{n}", now());
+    // Root's keys, and a local directory that only has a share's name.
+    for local in ["/root/.ssh", "/home/debian/.ssh", LOCAL] {
+        match agent.announce(&id(0), &arrival(line(local))).await {
+            Err(AgentFault::NotUsable(why)) => {
+                assert!(
+                    why.contains("on a local filesystem") && why.contains("shared_roots"),
+                    "{local}: {why}"
+                );
+                eprintln!("{local}: refused: {why}");
+            }
+            other => panic!("{local}: {other:?}"),
+        }
+    }
+    // A Proxmox storage on the same share (`scratch-share.sh --storage`
+    // names its path in `CONCORD_IT_STORAGE`) holds every guest's backups:
+    // neither it, nor a directory in it, nor the tree that holds it.
+    if let Ok(store) = std::env::var("CONCORD_IT_STORAGE") {
+        let above = Path::new(&store).parent().unwrap().to_str().unwrap();
+        assert!(SHARE.starts_with(above) && !SHARE.starts_with(&store));
+        for (dir, part) in [(store.as_str(), "is in"), (above, "holds")] {
+            match agent.announce(&id(0), &arrival(line(dir))).await {
+                Err(AgentFault::NotUsable(why)) => {
+                    assert!(
+                        why.contains(&format!("{part} the Proxmox storage")),
+                        "{dir}: {why}"
+                    );
+                    eprintln!("{dir}: refused: {why}");
+                }
+                other => panic!("{dir}: {other:?}"),
+            }
+        }
+    } else {
+        eprintln!("skipped: set CONCORD_IT_STORAGE (scratch-share.sh --storage) to see a storage's directory refused");
+    }
+    // The share is taken; the container that then turns up is privileged.
+    // The agent looks at an announced VMID every 20 s by itself: a look that
+    // falls between the container's creation and the change below makes it
+    // refuse for the changed config instead, so that is tried again.
+    let (n, v) = (&e.src_node, vmid.to_string());
+    for attempt in 1..=3 {
+        let id = id(attempt);
+        let r = agent.announce(&id, &arrival(line(SHARE))).await.unwrap();
+        assert_eq!(r.mounts, vec![line(SHARE)]);
+        e.create_ct_stopped(vmid).await;
+        run(&format!("{cmd} {vmid}"), "CONCORD_IT_PRIVILEGED");
+        let conf = get(&e.src, &["nodes", n, "lxc", &v, "config"])
+            .await
+            .unwrap();
+        assert!(conf.get("unprivileged").is_none(), "{conf}");
+        let refused = agent.attach(&id).await;
+        let conf = get(&e.src, &["nodes", n, "lxc", &v, "config"])
+            .await
+            .unwrap();
+        assert!(conf.get("mp0").is_none(), "{conf}");
+        agent.forget(&id).await.unwrap();
+        e.cleanup("lxc", vmid).await;
+        match refused {
+            Err(AgentFault::NotUsable(why)) if why.contains("is privileged") => {
+                eprintln!("lxc {vmid}: attach refused: {why}");
+                break;
+            }
+            Err(AgentFault::Conflict(why))
+                if attempt < 3 && why.contains("is not the one that arrived") =>
+            {
+                eprintln!("lxc {vmid}: attach refused, for the changed config: {why}");
+            }
+            other => panic!("attach to a privileged container: {other:?}"),
+        }
+    }
+    e.no_refusals();
+}
+
+/// A call sent again after the move is over. The engine's `forget` to the
+/// target is lost here, so that agent's record is still open when the guest
+/// has arrived and runs: the state in which a repeated `remove-arrival`
+/// could destroy a guest, and a repeated `restore` start a second copy of
+/// it. Both agents refuse by what they see themselves.
+#[tokio::test]
+async fn a_removal_or_a_restore_asked_again_after_the_guest_arrived_is_refused() {
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let (Some(src), Some(dst)) = (e.src_agent.clone(), e.dst_agent.clone()) else {
+        eprintln!("skipped: set CONCORD_IT_AGENTS (scratch-agent.sh) to run the replay case");
+        return;
+    };
+    let vmid = e.free_vmid().await;
+    e.create_vm(vmid, true).await;
+    e.lose_forget.store(true, Ordering::SeqCst);
+    let m = completes(&e, "qemu", vmid, "online", true).await;
+    e.lose_forget.store(false, Ordering::SeqCst);
+    let both = || async {
+        (
+            seen(&e.src, &e.src_node, "qemu", vmid).await,
+            seen(&e.dst, &e.dst_node, "qemu", vmid).await,
+        )
+    };
+    let as_left = (
+        Some(("stopped".to_string(), Some("migrate".to_string()))),
+        Some(("running".to_string(), None)),
+    );
+    // The target's own task of the migration may still be ending: until it
+    // has, the agent refuses for that, and then for the arrival.
+    let begun = Instant::now();
+    loop {
+        match dst.remove_arrival(&m.id).await {
+            Err(AgentFault::Conflict(why)) if why.contains("arrived here") => {
+                eprintln!("qemu {vmid}: remove-arrival refused: {why}");
+                break;
+            }
+            Err(AgentFault::Conflict(why)) if begun.elapsed() < Duration::from_secs(60) => {
+                eprintln!("qemu {vmid}: remove-arrival refused, not yet for the arrival: {why}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            other => panic!("remove-arrival after the arrival: {other:?}"),
+        }
+    }
+    // The target does not vouch for a copy that runs, so there is no proof
+    // to restore the source's with; and a guess is not one.
+    match dst.release(&m.id).await {
+        Err(AgentFault::Conflict(why)) => {
+            assert!(why.contains("is running here"), "{why}");
+            eprintln!("qemu {vmid}: release refused: {why}");
+        }
+        other => panic!("release of a running arrival: {}", other.is_ok()),
+    }
+    for guess in ["", "0000"] {
+        match src.restore(&m.id, true, guess).await {
+            Err(AgentFault::NotUsable(why)) => {
+                assert!(why.contains("not the target agent's proof"), "{why}");
+                eprintln!("qemu {vmid}: restore refused: {why}");
+            }
+            other => panic!("restore beside a running target: {other:?}"),
+        }
+    }
+    assert_eq!(both().await, as_left);
+    // The source's record is as good as before: the copy is retired.
+    e.retire("qemu", vmid, &m.id).await;
+    dst.forget(&m.id).await.unwrap();
+    e.cleanup("qemu", vmid).await;
+    e.no_refusals();
+}
+
+/// `CONCORD_IT_BIND_UNSHARED` (`scratch-bind.sh --execute --unshared
+/// NODE_VMID`): the same mount without `shared=1` is refused, and nothing
+/// is changed.
+#[tokio::test]
+async fn a_container_with_a_bind_that_is_not_shared_is_refused() {
+    let Some(cfg) = gate() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let e = estate(cfg, dir.path()).await;
+    let Some(cmd) = std::env::var("CONCORD_IT_BIND_UNSHARED").ok() else {
+        eprintln!("skipped: set CONCORD_IT_BIND_UNSHARED (scratch-bind.sh --unshared) to run the refused-bind case");
+        return;
+    };
+    let vmid = e.free_vmid().await;
+    e.create_ct_stopped(vmid).await;
+    run(&format!("{cmd} {vmid}"), "CONCORD_IT_BIND_UNSHARED");
+    let (n, id) = (&e.src_node, vmid.to_string());
+    post(&e.src, n, &["nodes", n, "lxc", &id, "status", "start"], &[])
+        .await
+        .unwrap();
+    let since = now() - 5;
+    let mid = e.start(vmid, None).await;
+    let m = e.ended(&mid).await;
+    let why = m.reason.clone().unwrap_or_default();
+    assert_eq!(m.outcome.as_deref(), Some("refused"), "{why}");
+    assert!(
+        why.contains("bind:mp0") && why.contains("not marked shared=1"),
+        "{why}"
+    );
+    // Nothing was sent, and the container still runs where it was.
+    assert!(e.migration_tasks("lxc", vmid, since).await.is_empty());
+    assert_eq!(
+        seen(&e.src, &e.src_node, "lxc", vmid).await,
+        Some(("running".to_string(), None))
+    );
+    assert_eq!(seen(&e.dst, &e.dst_node, "lxc", vmid).await, None);
+    e.cleanup("lxc", vmid).await;
+    e.no_refusals();
+}
+
+fn run(cmd: &str, var: &str) {
+    let st = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .status()
+        .unwrap_or_else(|e| panic!("running {var}: {e}"));
+    assert!(st.success(), "{var} failed");
 }
 
 #[tokio::test]

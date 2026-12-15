@@ -13,12 +13,11 @@ use concord_pve::{api_path, ApiToken, Method, MockPve, PveApi, PveError, Secret}
 use concord_store::Store;
 use serde_json::{json, Value};
 
-use super::{endpoint, guest, qemu_cfg, qemu_world, Paths};
+use super::{endpoint, guest, qemu_cfg, qemu_world, Fake, Paths};
 use crate::engine::{
-    Engine, EngineError, GuestLeases, Held, Move, Outcome, Remote, SourceCopy, Tuning,
-    SOURCE_LOCKED,
+    Engine, EngineError, GuestLeases, Held, Move, Outcome, Remote, Tuning, SOURCE_LOCKED,
 };
-use crate::gather::Endpoint;
+use crate::gather::{AgentFault, Endpoint};
 use crate::verify::{self, Maps, Verdict};
 use crate::Request;
 
@@ -166,33 +165,33 @@ impl GuestLeases for Leases {
     }
 }
 
-/// A restorer that does what root's unlock and start would show.
-struct Restorer {
-    src: Arc<Sim>,
-    called: AtomicBool,
-    fail: bool,
+/// A source agent whose restore does what root's unlock and start would
+/// show, or refuses; and the target's agent a restore needs (see
+/// [`restorers`]).
+fn restorer(w: World, fail: bool) -> (World, Arc<Fake>) {
+    let (w, f, _) = restorers(w, fail);
+    (w, f)
 }
 
-impl Restorer {
-    fn new(src: &Arc<Sim>, fail: bool) -> Arc<Restorer> {
-        Arc::new(Restorer {
-            src: src.clone(),
-            called: AtomicBool::new(false),
-            fail,
-        })
+/// [`restorer`], with the target's agent as well: its release locks the
+/// stopped copy there as the real one does, and its removal frees the VMID.
+fn restorers(mut w: World, fail: bool) -> (World, Arc<Fake>, Arc<Fake>) {
+    let (f, t) = (Arc::new(Fake::new()), Arc::new(Fake::new()));
+    if fail {
+        f.fail("restore", AgentFault::Failed("the agent said no".into()));
+    } else {
+        let src = w.src.clone();
+        f.on("restore", move || src.get(STATUS, status(true, None)));
     }
-}
-
-#[async_trait]
-impl SourceCopy for Restorer {
-    async fn restore(&self, _: &str, _: GuestKind, _: u32, start: bool) -> Result<(), String> {
-        self.called.store(true, Ordering::SeqCst);
-        if self.fail {
-            return Err("the agent said no".into());
-        }
-        self.src.get(STATUS, status(start, None));
-        Ok(())
-    }
+    let tgt = w.tgt.clone();
+    t.on("release", move || {
+        tgt.get(STATUS, status(false, Some("migrate")))
+    });
+    let tgt = w.tgt.clone();
+    t.on("remove_arrival", move || tgt.get(NEXTID, json!(101)));
+    w.a.agent = Some(f.clone());
+    w.b.agent = Some(t.clone());
+    (w, f, t)
 }
 
 const STATUS: &str = "/nodes/node1/qemu/101/status/current";
@@ -200,6 +199,7 @@ const CONFIG: &str = "/nodes/node1/qemu/101/config";
 const MIGRATE: &str = "/nodes/node1/qemu/101/remote_migrate";
 const TASKS: &str = "/nodes/node1/tasks";
 const STOP: &str = "/nodes/node1/qemu/101/status/stop";
+const START: &str = "/nodes/node1/qemu/101/status/start";
 const GUEST: &str = "/nodes/node1/qemu/101";
 const NEXTID: &str = "/cluster/nextid";
 const CONTENT: &str = "/nodes/node1/storage/local/content";
@@ -333,16 +333,16 @@ fn arrive(src: &Sim, tgt: &Sim) {
 
 impl World {
     fn engine(&self) -> Engine {
-        self.engine_with(None, tuning())
+        self.engine_with(tuning())
     }
 
-    fn engine_with(&self, restorer: Option<Arc<dyn SourceCopy>>, t: Tuning) -> Engine {
+    fn engine_with(&self, t: Tuning) -> Engine {
         let leases = Leases {
             log: self.leases.clone(),
             held_by_other: None,
             lost: self.lost.clone(),
         };
-        Engine::new(self.store.clone(), Arc::new(leases), restorer, t)
+        Engine::new(self.store.clone(), Arc::new(leases), t)
     }
 
     /// The task ends `exit` the first time its status is read, and `then`
@@ -443,6 +443,7 @@ async fn a_live_move_is_journaled_before_it_is_sent_verified_and_leaves_the_sour
         [
             "created",
             "preflight",
+            "preparing",
             "starting",
             "transferring",
             "verifying",
@@ -512,7 +513,6 @@ async fn a_failing_preflight_or_a_held_lease_refuses_and_sends_nothing() {
             held_by_other: Some("guest a/101 is held by oci-update".into()),
             lost: Arc::default(),
         }),
-        None,
         tuning(),
     );
     let m = w.run(&engine, "m2").await.unwrap();
@@ -847,7 +847,14 @@ async fn a_failed_task_is_failed_only_when_both_hosts_are_as_they_were() {
     assert!(!w.journal("m1").contains(SECRET));
     assert_eq!(
         w.states("m1"),
-        ["created", "preflight", "starting", "transferring", "failed"]
+        [
+            "created",
+            "preflight",
+            "preparing",
+            "starting",
+            "transferring",
+            "failed"
+        ]
     );
 
     // Not clean: a locked leftover on the target. Nothing is removed.
@@ -965,6 +972,7 @@ async fn a_cancel_stops_the_task_and_checks_both_hosts() {
         [
             "created",
             "preflight",
+            "preparing",
             "starting",
             "transferring",
             "cancelling",
@@ -1048,6 +1056,7 @@ async fn two_running_copies_are_rolled_back_by_removing_the_arrival() {
         [
             "created",
             "preflight",
+            "preparing",
             "starting",
             "transferring",
             "verifying",
@@ -1070,49 +1079,133 @@ fn bad_arrival(w: &World) {
 
 #[tokio::test]
 async fn a_rollback_restores_the_source_before_it_removes_anything() {
-    // With a restorer: the source is unlocked and started, then the
-    // target's copy goes.
+    // With both agents: the target's copy is stopped, its agent vouches for
+    // that and locks it, the source is unlocked and started with that
+    // agent's proof, and only then the target's copy goes.
     let w = world();
     bad_arrival(&w);
     target_obeys(&w);
-    let r = Restorer::new(&w.src, false);
+    let (w, r, t) = restorers(w, false);
     let (r2, in_order) = (r.clone(), Arc::new(AtomicBool::new(false)));
-    let ok = in_order.clone();
-    w.tgt.hook(Method::Delete, GUEST, move |_| {
-        ok.store(r2.called.load(Ordering::SeqCst), Ordering::SeqCst)
+    let (ok, tgt) = (in_order.clone(), w.tgt.clone());
+    t.on("remove_arrival", move || {
+        ok.store(r2.called("restore") > 0, Ordering::SeqCst);
+        tgt.get(NEXTID, json!(101));
     });
-    let m = w
-        .run(&w.engine_with(Some(r), tuning()), "m1")
-        .await
-        .unwrap();
+    let m = w.run(&w.engine(), "m1").await.unwrap();
     assert_eq!(m.outcome.as_deref(), Some("rolled_back"), "{}", reason(&m));
     assert!(in_order.load(Ordering::SeqCst));
     assert!(reason(&m).contains("its storage does not list it"));
+    // The copy its agent locked is removed by that agent, not by the token.
+    assert_eq!(w.tgt.writes(), [(Method::Post, STOP.to_string())]);
+    assert_eq!(
+        t.calls(),
+        [
+            "announce m1 Target",
+            "release m1",
+            "remove_arrival m1",
+            "forget m1"
+        ]
+    );
+    assert_eq!(
+        r.calls(),
+        [
+            "announce m1 Source hash-of-m1",
+            "restore m1 start=true proof-of-m1",
+            "forget m1"
+        ]
+    );
+    // The proof is in no journal step.
+    let steps = w.store.migration_steps("m1").unwrap();
+    assert!(!format!("{steps:?}{m:?}").contains("proof-of-m1"));
+
+    // The target's agent does not vouch (its copy would not stop being
+    // startable): the source's agent is not even asked, and the target's
+    // copy, still unlocked, is started again: the guest must not stay down
+    // on both hosts.
+    let w = world();
+    bad_arrival(&w);
+    target_obeys(&w);
+    let start = upid("qmstart", now() + 2);
+    w.tgt.set(Method::Post, START, Ok(json!(start)));
+    w.tgt.get(&task_paths(&start).0, ended("OK"));
+    let (w, r, t) = restorers(w, false);
+    t.fail("release", AgentFault::Conflict("a task runs".into()));
+    let m = w.run(&w.engine(), "m1").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+    assert!(
+        reason(&m).contains("does not vouch that no copy of the guest can run on b (a task runs)")
+            && reason(&m).contains("was started again and is the guest"),
+        "{}",
+        reason(&m)
+    );
+    assert_eq!(r.called("restore"), 0);
     assert_eq!(
         w.tgt.writes(),
         [
             (Method::Post, STOP.to_string()),
-            (Method::Delete, GUEST.to_string())
+            (Method::Post, START.to_string())
         ]
     );
+    assert_eq!(m.source_copy.as_deref(), Some(SOURCE_LOCKED));
 
-    // When the restore fails, the target's copy is kept.
+    // A target that will not start it again is said to be down on both.
     let w = world();
     bad_arrival(&w);
     target_obeys(&w);
-    let r = Restorer::new(&w.src, true);
-    let m = w
-        .run(&w.engine_with(Some(r), tuning()), "m1")
-        .await
-        .unwrap();
+    let (w, _, t) = restorers(w, false);
+    t.fail("release", AgentFault::Conflict("a task runs".into()));
+    let m = w.run(&w.engine(), "m1").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+    assert!(
+        reason(&m).contains("could not be started again")
+            && reason(&m).contains("the guest is down on both hosts"),
+        "{}",
+        reason(&m)
+    );
+
+    // The target's agent vouched and locked its copy, and then the restore
+    // failed: nothing unlocks that copy again but root, and the engine says
+    // on which host to do what. It does not try to start it.
+    let w = world();
+    bad_arrival(&w);
+    target_obeys(&w);
+    let (w, r, t) = restorers(w, true);
+    let m = w.run(&w.engine(), "m1").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+    let why = reason(&m);
+    for part in [
+        "The source's copy could not be restored: the agent said no",
+        "its host agent then locked it `migrate`",
+        "the guest is down on both hosts",
+        "`qm unlock 101`",
+        "never both",
+    ] {
+        assert!(why.contains(part), "{part:?} is not in {why}");
+    }
+    assert_eq!((r.called("restore"), t.called("release")), (1, 1));
+    assert_eq!(t.called("remove_arrival"), 0);
+    assert_eq!(w.tgt.writes(), [(Method::Post, STOP.to_string())]);
+
+    // A restore that was refused but did bring the source up leaves the
+    // target's copy stopped: two running copies would be worse.
+    let w = world();
+    bad_arrival(&w);
+    target_obeys(&w);
+    let (w, r) = restorer(w, true);
+    let src = w.src.clone();
+    w.tgt.hook(Method::Post, STOP, move |_| {
+        src.get(STATUS, status(true, Some("migrate")))
+    });
+    let m = w.run(&w.engine(), "m1").await.unwrap();
     assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
     assert!(
         reason(&m).contains("The target's copy was stopped and kept"),
         "{}",
         reason(&m)
     );
+    assert_eq!(r.called("restore"), 1);
     assert_eq!(w.tgt.writes(), [(Method::Post, STOP.to_string())]);
-    assert_eq!(m.source_copy.as_deref(), Some(SOURCE_LOCKED));
 }
 
 #[tokio::test]
@@ -1147,6 +1240,25 @@ async fn without_a_restorer_a_failed_arrival_is_left_running_on_the_target() {
     let m = w.resume("m2").await.unwrap();
     assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
     assert!(w.tgt.writes().is_empty(), "{:?}", w.tgt.writes());
+
+    // And with an agent on the source only: it restores its copy only when
+    // the target's agent vouches that none can run there, and none can be
+    // asked, so nothing is stopped for a restore that cannot follow.
+    let w = world();
+    bad_arrival(&w);
+    target_obeys(&w);
+    let (mut w, r) = restorer(w, false);
+    w.b.agent = None;
+    let m = w.run(&w.engine(), "m3").await.unwrap();
+    assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
+    let why = reason(&m);
+    assert!(
+        why.contains("Nothing was stopped or removed")
+            && why.contains("only when the agent on b vouches that no copy can run there"),
+        "{why}"
+    );
+    assert!(w.tgt.writes().is_empty(), "{:?}", w.tgt.writes());
+    assert_eq!(r.called("restore"), 0);
 }
 
 #[tokio::test]
@@ -1164,11 +1276,8 @@ async fn an_arrival_still_settling_at_the_deadline_is_not_rolled_back() {
             tgt.get(STATUS, late.clone());
         });
         target_obeys(&w);
-        let r = Restorer::new(&w.src, false);
-        let m = w
-            .run(&w.engine_with(Some(r.clone()), tuning()), &format!("m{i}"))
-            .await
-            .unwrap();
+        let (w, r) = restorer(w, false);
+        let m = w.run(&w.engine(), &format!("m{i}")).await.unwrap();
         assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
         let why = reason(&m);
         assert!(
@@ -1176,7 +1285,7 @@ async fn an_arrival_still_settling_at_the_deadline_is_not_rolled_back() {
             "{why}"
         );
         assert!(w.tgt.writes().is_empty(), "{:?}", w.tgt.writes());
-        assert!(!r.called.load(Ordering::SeqCst));
+        assert!(!(r.called("restore") > 0));
         assert_eq!(m.source_copy.as_deref(), Some(SOURCE_LOCKED));
         // It was asked more than once before the engine gave up waiting.
         assert!(w.tgt.count(Method::Get, STATUS) > 2);
@@ -1196,11 +1305,8 @@ async fn a_rollback_removes_only_a_copy_shown_to_be_this_moves() {
         tgt.get(CONFIG, other);
     });
     target_obeys(&w);
-    let r = Restorer::new(&w.src, false);
-    let m = w
-        .run(&w.engine_with(Some(r), tuning()), "m1")
-        .await
-        .unwrap();
+    let (w, _) = restorer(w, false);
+    let m = w.run(&w.engine(), "m1").await.unwrap();
     assert_eq!(m.outcome.as_deref(), Some("needs_attention"));
     assert!(
         reason(&m)
@@ -1346,14 +1452,15 @@ async fn a_restart_reconciles_each_state_and_never_sends_the_move_again() {
     arrive(&w.src, &w.tgt);
     w.tgt.get(STATUS, status(false, None));
     target_obeys(&w);
-    let r = Restorer::new(&w.src, false);
+    let (w, _, t) = restorers(w, false);
     let m = w
-        .engine_with(Some(r), tuning())
+        .engine()
         .resume("m5", &w.a, &w.b, &w.remote.token)
         .await
         .unwrap();
     assert_eq!(m.outcome.as_deref(), Some("rolled_back"), "{}", reason(&m));
-    assert_eq!(w.tgt.writes(), [(Method::Delete, GUEST.to_string())]);
+    assert!(w.tgt.writes().is_empty());
+    assert_eq!(t.calls(), ["release m5", "remove_arrival m5", "forget m5"]);
 
     // An ended move is returned as it is; an unknown one is an error.
     assert_eq!(w.resume("m5").await.unwrap(), m);
@@ -1410,7 +1517,7 @@ async fn progress_follows_the_task_log_and_a_quiet_log_is_one_journal_line() {
     let w = Arc::new(world());
     let mut t = tuning();
     t.stall_after = Duration::from_millis(30);
-    let engine = Arc::new(w.engine_with(None, t));
+    let engine = Arc::new(w.engine_with(t));
     let (_, log, _) = task_paths(&w.upid);
     w.src.get(
         &log,
@@ -1585,3 +1692,7 @@ fn outcomes_have_stable_names() {
         assert_eq!(o.as_str(), s);
     }
 }
+
+// What the host agents do for a move.
+#[path = "engine_agent_tests.rs"]
+mod agents;

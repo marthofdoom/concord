@@ -34,6 +34,8 @@ pub struct Bind {
     pub index: u16,
     pub source: String,
     pub shared: bool,
+    /// The whole value, as the agent that re-adds the mount is given it.
+    pub value: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +324,7 @@ fn lxc_key(key: &str, v: &str, out: &mut Layout) {
                 index,
                 source: volid.trim_end_matches('/').to_string(),
                 shared: on(prop(v, "shared")),
+                value: v.to_string(),
             });
         } else {
             out.refused.push(Refused {

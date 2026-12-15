@@ -988,15 +988,27 @@ stream would use, and the mode.
 
 Limits to know:
 
-- **A container with a bind or device mount point cannot move yet.** Proxmox's
-  source side refuses one that is not `shared=1`, and its target applies the
+- **A container with bind mounts moves only if every one is `shared=1`, and
+  only with the host agent on both hosts.** Proxmox's target applies the
   incoming config as the migration token, which Proxmox lets only `root@pam`
-  give a bind or device mount point, `shared=1` or not. Concord's answer is its
-  root agent: it detaches the binds before the move and re-attaches them on the
-  target (a local bind from its replica; a bind on shared storage re-bound to
-  the same folder through the target's mount of the same share). That path is
-  not built yet, so preflight fails the guest with `bind:mpN` until it is, and
-  the fix is to leave the bind as it is.
+  give a bind mount point, `shared=1` or not. So Concord's host agents carry
+  the mounts: the container is shut down, the source's agent takes the `mpN`
+  lines off, Proxmox moves the stopped container, the target's agent adds the
+  same lines back, and only then is the container started there. The check
+  `bind:mpN` passes when the target's agent finds the same path there as an
+  existing directory (not a symlink, not under a symlinked parent) **on a
+  network filesystem, or under one of its own `shared_roots`, and no part of
+  a Proxmox storage** (see "the agent's migration keys" below), and warns when the path is on another kind
+  of filesystem on the two hosts. `shared=1` alone is not believed: the
+  agent, which is root, adds only a directory it can see is a share, and a
+  local directory of the same name is refused with the key to set if it
+  really is one. **The container must be unprivileged**: a privileged one
+  with a shared bind is refused, because the agent adds no host directory to
+  a container whose root is the host's root. Both
+  migration tokens also need `VM.PowerMgmt` on the guest for this (the source
+  to shut it down, the target to start it). **A bind that is not `shared=1`
+  is refused**: its data is on that host only, and Concord does not copy bind
+  data yet. **A device mount point (`/dev/...`) is refused for good.**
 - **Keys only `root@pam` may set stop a move for good**: on a VM `args`,
   `hookscript`, `affinity`, `hugepages`, a PCI or USB device that is not a
   resource mapping and a real serial device; on a container `devN`, a
@@ -1123,7 +1135,7 @@ The migration engine (CON-12) uses the same token for three more things:
 | Privilege | ACL path | Used for |
 |---|---|---|
 | `VM.Audit` | `/vms/{vmid}` | both sides: reading the guest's status and config before, during and after a move |
-| `VM.PowerMgmt` | `/vms/{vmid}` | the target: stopping the copy that arrived when its verification fails (`API2/Qemu.pm` 3736-3743, `API2/LXC/Status.pm` 221-228). Without it a failed verification is reported and the copy is left running |
+| `VM.PowerMgmt` | `/vms/{vmid}` | the target: stopping the copy that arrived when its verification fails (`API2/Qemu.pm` 3736-3743, `API2/LXC/Status.pm` 221-228). Without it a failed verification is reported and the copy is left running. For a container with shared bind mounts, on both hosts and required by the preflight: the source shuts it down before its mounts are taken off (`vm_shutdown`, `API2/LXC/Status.pm` 316-324 in pve-container 6.1.20), the target starts it once they are back (`vm_start`, 120-127) |
 | `SDN.Audit` or `SDN.Use` | `/sdn/zones/{zone}/{bridge}` | the target, **only for a guest with no NIC**: Proxmox requires `target-bridge` even then, so the engine names a bridge the token can see there (`GET /nodes/{node}/network` lists a bridge only to a caller with one of the two on it, `PVE/Network/SDN.pm` `get_local_vnets`) |
 
 Stopping a migration needs no privilege of its own: Proxmox lets the token
@@ -1182,9 +1194,10 @@ root half of a migration: on the source it retires or restores the copy
 Proxmox leaves locked there, on the target it removes what a cancelled
 migration left and adds a container's shared bind mounts. A host without it
 can still be a source or a target; a move then reports what only root can do
-instead of doing it (a failed arrival is not rolled back, a cancel's leftover
-stays on the target with the command that removes it), and a container with
-shared bind mounts is refused.
+instead of doing it (a failed arrival is rolled back only with the agent on
+both hosts: the source's restores its copy only on the target agent's word
+that no copy can run there; a cancel's leftover stays on the target with the
+command that removes it), and a container with shared bind mounts is refused.
 [`deploy.sh --enroll`](#enable-updates-on-a-host) installs it, with its token
 stored for `concordctl`; what follows is the installer on its own.
 

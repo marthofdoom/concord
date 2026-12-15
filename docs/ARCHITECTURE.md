@@ -597,12 +597,34 @@ port and fingerprint instead.
    guest that could only move offline is refused ("shut it down first"); the
    engine never stops a guest to move it, except a container, whose only mode
    is restart.
-3. `starting`: the address (CON-10's ranking, restricted to IPv4 or a DNS
+3. `preparing`: journaled with the mode, whether the guest ran, the maps and
+   the shared mounts, so a restart knows what to undo. The move is announced
+   to the target's host agent and then the source's (see "what only root can
+   do for a migration" above): the target's answer carries the hash of its
+   proof, which the source's agent is given and will later demand the proof
+   for, and the source's agent is told the shared mounts so that it can hold
+   them against the container's config as it reads it. An agent that looked and refuses (the VMID is
+   taken, the storage holds stray volumes of it, the guest is locked) ends the
+   move `refused`; a host with no agent, or one that cannot be reached, does
+   not stop a move that needs nothing from it, and the journal says so.
+
+   **A container with shared bind mounts** needs both agents, and is moved
+   differently, because Proxmox's target would refuse the mounts and its
+   restart mode would start the container before they are back
+   (`LXC/Migrate.pm` final_cleanup, 519-560). The source agent's reading of the
+   mounts must equal the preflight's. Then, if it runs, the container is shut
+   down with the source's migration token (`POST .../status/shutdown`,
+   `VM.PowerMgmt`; Proxmox's default 60 s, no forced stop), and the source's
+   agent takes the mounts off. A failure of either ends the move with the
+   container put back as it was (mounts, and started again) by the agent; so
+   does a cancel or a lost lease at this point.
+4. `starting`: the address (CON-10's ranking, restricted to IPv4 or a DNS
    name, because PVE builds the URL without bracketing an IPv6 literal), the
    maps and the parameters are journaled; then `remote_migrate` is sent once,
-   always with the target's certificate fingerprint and never with `delete`.
-   A lease that was broken or taken while the move was prepared refuses it
-   here, before anything is sent.
+   always with the target's certificate fingerprint and never with `delete`
+   (and, for a container with shared mounts, without `restart`: it is stopped
+   by then). A lease that was broken or taken while the move was prepared
+   refuses it here, before anything is sent.
 
    Only a definite no ends the move at this point: a 4xx from Proxmox (a
    parameter, a permission). A timeout, a dropped connection or a 5xx says
@@ -617,20 +639,31 @@ port and fingerprint instead.
    task list every 2 s for 150 s (`Tuning::start_wait`, set in code, longer
    than Proxmox's two waits together) before it concludes that nothing was
    started; a task that shows is adopted and followed. The request is never
-   sent again.
-4. `transferring`: the UPID is journaled and the source task followed: polled
+   sent again. A cancel asked for during that wait, with no task ever found,
+   ends the move `cancelled`.
+5. `transferring`: the UPID is journaled and the source task followed: polled
    every 2 s, its log read for progress, a stall (no new log line for 2
    minutes) journaled once. PVE being unreachable is waited out; the task does
    not need Concord. A lease that is lost while the task runs (broken by the
    operator, or taken by another holder) stops the task exactly as a cancel
    does, and the reason says so.
-5. `verifying`: on the target, through the migration token: the guest exists,
+6. `attaching`, only for a container with shared mounts: the target's agent
+   adds the mounts to the arrived, stopped container (asked again for up to
+   60 s while it answers that the container is still locked or busy), the
+   engine reads the config back through the API, and only then starts the
+   container if it ran (`POST .../status/start` with the target's token). A
+   mount that cannot be added, or a container that will not start with it, is
+   rolled back.
+7. `verifying`: on the target, through the migration token: the guest exists,
    is not locked, is in the run state it was moved in (`running` for a live
    move and a container, `stopped` for an offline one), every disk is on the
    storage the map sent it to, is listed there and is no smaller, every NIC
    is present; and the source's copy is not running. Config keys that differ
    are recorded as notes, not failures: PVE rewrites several on arrival.
-6. Outcome, then the lease is released.
+8. Outcome, then the lease is released. The agents are told the move is over
+   (`DELETE`), except the source's after `completed`, whose record is what
+   later permits retiring or restoring the copy, and both after
+   `needs_attention`.
 
 **Outcomes.** `completed`; `refused` (nothing was sent); `failed` (PVE's task
 failed and both sides were checked: the guest is on the source as before and
@@ -643,9 +676,20 @@ that is taken.
 
 **The source copy.** PVE leaves the moved guest on the source, stopped, with
 `lock: migrate`, and only `root@pam` can remove a locked guest. The engine
-records `source_copy = locked-migrate` on a completed move and leaves it:
-retiring it (after a grace period) and restoring it are the host agent's,
-which runs as root, and arrive with it.
+records `source_copy = locked-migrate` on a completed move. **Retiring it**
+(`Engine::retire`, `Moves::retire`) is a separate, later act and looks again
+first: the journal says `completed` with the copy still recorded; the source's
+copy is stopped and locked `migrate`; the guest exists on the target, is not
+locked, and is shown to be the same guest (a VM's `smbios1` UUID, a
+container's hostname); the guest's lease is taken. The digest of the source
+copy's config is read through the API and handed to the source's agent, which
+destroys the copy only if the config it reads has that digest. The VMID must
+then be free on the source before the journal says `source_copy = retired`.
+**A copy on a host the operator pinned the guest to, or prefers for it, is
+never retired** (owner ruling 2026-11-30): it is what lets the guest return.
+Without an agent on the source nothing is removed and the answer says that
+only root there can. Nothing retires a copy by itself yet: the grace period
+and the call that starts it come with the API and `concordctl` for moves.
 
 **Cancel** sets the journal's flag; the follower sees it, journals
 `cancelling` and stops the source task (`DELETE /nodes/{node}/tasks/{upid}`,
@@ -659,46 +703,71 @@ both sides exactly as for a failure (see below for what a stop can leave on
 the target). A cancel
 that arrives after the handover does not undo a move: the task has ended, and
 the move is verified and completed. A cancel before anything was sent ends the
-move `cancelled` without a PVE call.
+move `cancelled` without a PVE call (a container already prepared for the
+move is put back first).
 
 **After a failed or cancelled task** the engine reads both sides, for up to
 two minutes, and settles: guest on the source, unlocked, in its former run
 state, and no guest of that VMID on the target → `failed`/`cancelled`. A
 guest that had in fact gone over before the task failed is verified like any
-arrival. Anything else is `needs_attention`, and nothing is removed. One such
-case is ordinary and is named exactly: **a task that is stopped takes its
-tunnel down with it**, so Proxmox restores the source but cannot tell the
-target to clean up (seen on PVE 9.2 for both kinds; the target's task ends
-`mtunnel exited unexpectedly`). The target keeps the unfinished copy, locked:
-for a container a bare config locked `create` and part of a volume, for a VM
-moved live its config locked `migrate` and the QEMU process that was waiting
-for the guest. The guest never moved and is on the source as before, but the
-VMID is taken on the target and only root there can free it; the reason gives
-the command. **So a cancel mid-transfer ends `needs_attention`, not
-`cancelled`, until the host agent can remove that copy** (with the source
-copy's retirement); `cancelled` is a cancel that left nothing behind.
+arrival. Anything else is `needs_attention`. Two things Proxmox does not put
+right are the host agents':
+
+- **A task that is stopped takes its tunnel down with it**, so Proxmox
+  restores the source but cannot tell the target to clean up (seen on PVE 9.2
+  for both kinds; the target's task ends `mtunnel exited unexpectedly`). The
+  target keeps the unfinished copy, locked: for a container a bare config
+  locked `create` and part of a volume, for a VM moved live its config locked
+  `migrate` and the QEMU process that was waiting for the guest. Once the
+  source is seen unlocked (the guest did not go over) and the target's copy
+  locked, the engine asks the target's agent to remove it (`remove-arrival`),
+  again every 2 s while the agent answers that a task of the guest still
+  runs, and reads both sides again afterwards. **A cancel mid-transfer then
+  ends `cancelled`, with nothing left on the target** (owner ruling
+  2026-12-14); a failed task that left such a copy ends `failed`. Without an
+  agent on the target, or when it refuses, the move ends `needs_attention`
+  with the agent's reason and the root command that removes the copy. Nothing
+  is asked of the target's agent while the source is still locked.
+- **A guest that should be running and is not, or a container whose shared
+  mounts are off**, on a source that is otherwise as it was: the source's
+  agent puts the mounts back and starts it (`restore`), and the engine checks
+  the result through the API before it calls the move `failed` or
+  `cancelled`. Like every restore it is done only with the target agent's
+  proof that no copy can run there (`release`, asked first), so it takes both
+  agents. If that cannot be done the move ends `needs_attention` and names
+  the mount lines.
 
 **Rollback** is for a move whose task succeeded and whose arrival is
 *positively and finally* wrong: a disk missing, on the wrong storage, smaller
 or not listed by its storage, a NIC missing, no guest on the target at all,
-or the source's copy running as well. Two things are not reasons to roll
+the source's copy running as well, or a container's shared mounts that could
+not be added. Two things are not reasons to roll
 back, and end `needs_attention` with everything left as it is: a target that
 cannot be read, and an arrival that is still locked or not yet in its run
 state when the 60 s wait is over, because that may be a move about to come
 right and undoing it would take a working guest down.
 
-The order is fixed: stop the copy on the target, restore the source copy, and
-only then destroy the target's, and only if its config shows it to be this
-guest. The second step needs root on the source (the lock), so it is the host
-agent's. **Nothing is stopped unless the source's copy can be made the guest
-again**: until the agent call lands, a failed verification of a guest whose
-source copy is locked (every completed transfer) changes nothing on either
-host and ends `needs_attention`, with the copy that arrived left running and
-the reason naming what failed and how to go back by hand. What this release
-does roll back is an arrival whose source copy needs no restoring, because it
-is unlocked and in the run state the guest was in (two running copies is the
-case that matters): the arrival is stopped and removed. The engine never
-destroys the copy that arrived while the source's is still locked.
+The order is fixed: stop the copy on the target; have the target's agent
+give it up (`release`: the agent sees it stopped, locks it `migrate` and
+hands out its proof); restore the source copy with that proof (the source's
+agent: unlock, mounts back, start if it ran; the engine then reads the source
+through the API and believes only that); and only then have the target's
+agent destroy the copy it locked, and only if its config shows it to be this
+guest. **Nothing is stopped unless the source's copy can be made the guest
+again**, and that takes both agents: where Concord reaches no agent on the
+source or none on the target, a failed verification of a guest whose source
+copy is locked (every completed transfer) changes nothing on either host and
+ends `needs_attention`, with the copy that arrived left running and the
+reason naming what failed and how to go back by hand. If the target's agent
+does not give the copy up, that copy is started again, unless the source's
+copy turns out to be running after all (two running copies would be worse).
+If it did give it up and the restore then fails, **both copies stay stopped
+and locked**: the engine does not unlock either by itself, because a restore
+that failed half way may yet have started the source, and the reason says
+which root command brings back which copy and never to run both. The move
+ends `needs_attention` in each of these cases and says which copy runs. The
+engine never destroys the copy that arrived while the source's is still
+locked.
 
 **Restart.** A Concord that dies mid-move takes nothing with it: the PVE task
 runs on. At start, before any new move is accepted, every move still in flight
@@ -706,6 +775,10 @@ is resumed from its journal state:
 
 - `created`, `preflight`: nothing was sent; the move ends `failed`
   ("interrupted before it started").
+- `preparing`: nothing was sent either, but a container with shared mounts may
+  be shut down with its mounts off: the source's agent restores it (an agent
+  that holds no record of the move changed nothing for it), the engine checks
+  that the container is as it was, and the move ends `failed`.
 - `starting`: the call may or may not have reached PVE. The source's task list
   is searched for a migration task of that guest, started by this token since
   the journal entry (less 2 minutes of clock skew) and not the UPID of any
@@ -717,7 +790,9 @@ is resumed from its journal state:
   sent a second time.**
 - `transferring`, `cancelling`: the journaled UPID is followed again (a cancel
   asked before the crash is still honoured: the flag is in the journal).
-- `verifying`, `rolling_back`: that step is run again; both are idempotent.
+- `attaching`, `verifying`, `rolling_back`: that step is run again; each looks
+  before it acts (a mount that is already there is not added twice, a
+  container that already runs is not started).
 
 The previous run's `migration` lease is taken over by the resumed move, and a
 `migration` lease with no move in flight is released. Recovery waits for the
@@ -924,8 +999,10 @@ the editor's stamp.
 **Rules follow the guest.** The (host, VMID) a rule is filed under is where
 the guest runs, so when a migration moves it the rules must move too:
 **the migration engine calls `Store::move_placement(from_host, vmid, to_host,
-to_vmid)` at the handover, in the same journal step that switches the guest
-over.** It re-keys the operator's rules in one transaction with an audit
+to_vmid)` once the arrival is verified, before it journals the move
+`completed`** (a move that fails, is cancelled or is rolled back moves no
+rule; if the call fails the move is completed all the same and its reason
+says the rules are still filed under the source). It re-keys the operator's rules in one transaction with an audit
 event (refusing a target that has rules of its own); the detectors' rules stay
 and are derived again from the target's own config. Anything that asks about
 the guest afterwards asks at its new key and still finds its pins, its

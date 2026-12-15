@@ -1,11 +1,14 @@
 //! Per-check unit tests on direct inputs, and whole preflights over the
 //! captured fixtures (`concord-pve/tests/fixtures`) with a mock PVE.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use concord_core::agent::{CpuFacts, HostFacts, NicFacts, PathCheck, Pressure};
+use concord_core::agent::{
+    CpuFacts, HostFacts, MountLine, MountVerdict, MoveExpect, MoveRecord, NicFacts, PathCheck,
+    Pressure,
+};
 use concord_core::GuestKind;
 use concord_inventory::Guest;
 use concord_placement::{ArchFit, Occupancy, Rule, RuleKind, Source};
@@ -941,6 +944,14 @@ fn healthy(version: &str, node_addr: &str) -> Paths {
     p
 }
 
+/// The healthy privileges plus the one a container with shared mounts needs
+/// on both hosts: Concord stops and starts it itself.
+fn powered_permissions() -> Value {
+    let mut p = healthy_permissions();
+    p["/vms/103"]["VM.PowerMgmt"] = json!(1);
+    p
+}
+
 /// The migration token's privileges, every ACL path the preflights ask about.
 fn healthy_permissions() -> Value {
     let vm = json!({
@@ -995,9 +1006,77 @@ fn guest(kind: GuestKind, vmid: u32, cfg: Value) -> Guest {
     }
 }
 
+type Effect = Box<dyn Fn() + Send + Sync>;
+
+/// A host agent that answers as it was set to and records what it was asked.
 struct Fake {
     report: Result<HostFacts, String>,
     path: Result<PathCheck, AgentFault>,
+    /// What it says to a mount check; `None` accepts every mount.
+    mounts: Option<Result<Vec<MountVerdict>, AgentFault>>,
+    /// The shared mounts it reads in the guest's own config when a move is
+    /// announced to it as the source.
+    reads: Vec<MountLine>,
+    /// Every move call, as `name id` (`restore id start=true`).
+    calls: Mutex<Vec<String>>,
+    /// The mounts each announcement named.
+    told: Mutex<Vec<Vec<MountLine>>>,
+    /// The calls that are refused, by name, and how many more times.
+    fails: Mutex<HashMap<&'static str, (AgentFault, usize)>>,
+    /// What a call that succeeds changes on its host, by name.
+    effects: Mutex<HashMap<&'static str, Effect>>,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        Fake {
+            report: Err("-".into()),
+            path: Err(AgentFault::Unknown("-".into())),
+            mounts: None,
+            reads: Vec::new(),
+            calls: Mutex::default(),
+            told: Mutex::default(),
+            fails: Mutex::default(),
+            effects: Mutex::default(),
+        }
+    }
+
+    fn fail(&self, call: &'static str, f: AgentFault) {
+        self.fail_times(call, f, usize::MAX);
+    }
+
+    fn fail_times(&self, call: &'static str, f: AgentFault, times: usize) {
+        self.fails.lock().unwrap().insert(call, (f, times));
+    }
+
+    fn on(&self, call: &'static str, f: impl Fn() + Send + Sync + 'static) {
+        self.effects.lock().unwrap().insert(call, Box::new(f));
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn called(&self, call: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| c.split(' ').next() == Some(call))
+            .count()
+    }
+
+    fn act(&self, call: &'static str, said: String) -> Result<String, AgentFault> {
+        self.calls.lock().unwrap().push(said);
+        if let Some((f, left)) = self.fails.lock().unwrap().get_mut(call) {
+            if *left > 0 {
+                *left -= 1;
+                return Err(f.clone());
+            }
+        }
+        if let Some(e) = self.effects.lock().unwrap().get(call) {
+            e();
+        }
+        Ok(format!("did {call}"))
+    }
 }
 
 #[async_trait]
@@ -1007,6 +1086,71 @@ impl HostAgent for Fake {
     }
     async fn path_check(&self, _: u32, _: u16) -> Result<PathCheck, AgentFault> {
         self.path.clone()
+    }
+    async fn mounts_check(&self, m: &[MountLine]) -> Result<Vec<MountVerdict>, AgentFault> {
+        match &self.mounts {
+            Some(r) => r.clone(),
+            None => Ok(m
+                .iter()
+                .map(|m| MountVerdict {
+                    key: m.key.clone(),
+                    refusal: None,
+                    fs_type: Some("nfs4".into()),
+                })
+                .collect()),
+        }
+    }
+    async fn announce(&self, id: &str, e: &MoveExpect) -> Result<MoveRecord, AgentFault> {
+        let source = e.role == concord_core::agent::MoveRole::Source;
+        self.told.lock().unwrap().push(e.mounts.clone());
+        self.act(
+            "announce",
+            match &e.proof_hash {
+                Some(h) => format!("announce {id} {:?} {h}", e.role),
+                None => format!("announce {id} {:?}", e.role),
+            },
+        )?;
+        Ok(MoveRecord {
+            id: id.into(),
+            vmid: e.vmid,
+            kind: e.kind.clone(),
+            role: e.role,
+            peer: e.peer.clone(),
+            created: 0,
+            storages: e.storages.clone(),
+            mounts: if source {
+                self.reads.clone()
+            } else {
+                e.mounts.clone()
+            },
+            proof_hash: if source {
+                e.proof_hash.clone()
+            } else {
+                Some(format!("hash-of-{id}"))
+            },
+        })
+    }
+    async fn detach(&self, id: &str) -> Result<String, AgentFault> {
+        self.act("detach", format!("detach {id}"))
+    }
+    async fn attach(&self, id: &str) -> Result<String, AgentFault> {
+        self.act("attach", format!("attach {id}"))
+    }
+    async fn release(&self, id: &str) -> Result<String, AgentFault> {
+        self.act("release", format!("release {id}"))
+            .map(|_| format!("proof-of-{id}"))
+    }
+    async fn restore(&self, id: &str, start: bool, proof: &str) -> Result<String, AgentFault> {
+        self.act("restore", format!("restore {id} start={start} {proof}"))
+    }
+    async fn retire(&self, id: &str, digest: &str) -> Result<String, AgentFault> {
+        self.act("retire", format!("retire {id} {digest}"))
+    }
+    async fn remove_arrival(&self, id: &str) -> Result<String, AgentFault> {
+        self.act("remove_arrival", format!("remove_arrival {id}"))
+    }
+    async fn forget(&self, id: &str) -> Result<(), AgentFault> {
+        self.act("forget", format!("forget {id}")).map(drop)
     }
 }
 
@@ -1344,57 +1488,229 @@ async fn keys_only_root_can_set_fail_with_the_reason_and_no_token_can_move_them(
     }
 }
 
-#[tokio::test]
-async fn a_container_with_a_bind_mount_cannot_move_even_when_shared() {
+fn bind_world(mp0: &str) -> (Endpoint, Endpoint, Guest) {
+    bind_world_of(&[("mp0", mp0)], true)
+}
+
+fn bind_world_of(mounts: &[(&str, &str)], power: bool) -> (Endpoint, Endpoint, Guest) {
+    bind_world_as(mounts, power, true)
+}
+
+fn bind_world_as(
+    mounts: &[(&str, &str)],
+    power: bool,
+    unprivileged: bool,
+) -> (Endpoint, Endpoint, Guest) {
     let mut src = healthy("9.2.28", "192.0.2.1");
-    let cfg = json!({
+    let mut cfg = json!({
         "hostname": "guest-103", "memory": 3072, "arch": "amd64",
         "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
-        "mp0": "/srv/shared,mp=/shared,shared=1",
         "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
     });
+    if unprivileged {
+        cfg["unprivileged"] = json!(1);
+    }
+    for (k, v) in mounts {
+        cfg[*k] = json!(v);
+    }
     src.insert("/nodes/node1/lxc/103/config".into(), cfg.clone());
-    let tgt = healthy("9.2.21", "192.0.2.2");
+    let mut tgt = healthy("9.2.21", "192.0.2.2");
+    if power {
+        src.insert("/access/permissions".into(), powered_permissions());
+        tgt.insert("/access/permissions".into(), powered_permissions());
+    }
     let (a, _) = endpoint("a", &src, true);
-    let (mut b, _) = endpoint("b", &tgt, true);
-    let g = guest(GuestKind::Lxc, 103, cfg);
+    let (b, _) = endpoint("b", &tgt, true);
+    (a, b, guest(GuestKind::Lxc, 103, cfg))
+}
 
-    // Whatever the target's agent says, PVE refuses it for a token.
-    let r = run(&a, &b, &g, &[]).await;
-    assert_eq!(r.plan.mode, Some(Mode::Restart));
-    assert!(r.plan.mode_reason.contains("no live migration"));
-    let c = named(&r.checks, "bind:mp0");
-    assert_eq!(c.status, Status::Fail);
-    assert!(
-        c.reason.contains("root agent") && c.reason.contains("not built yet"),
-        "{c:?}"
-    );
-    assert!(!c.reason.contains("no API token can move"), "{c:?}");
-    let fix = c.fix.as_deref().unwrap_or_default();
-    assert!(
-        fix.contains("cannot move until") && !fix.contains("remove"),
-        "{fix}"
-    );
-    assert!(!r.checks.iter().any(|c| c.name == "config:mp0"));
+const SHARED_MP0: &str = "/srv/shared,mp=/shared,shared=1";
 
-    let pc = |exists| PathCheck {
-        exists,
+#[tokio::test]
+async fn a_shared_bind_moves_when_the_targets_agent_has_the_path() {
+    let (mut a, mut b, g) = bind_world(SHARED_MP0);
+    let pc = |fs: &str| PathCheck {
+        exists: true,
         path: "/srv/shared".into(),
         is_dir: true,
-        fs_type: Some("ext4".into()),
+        fs_type: Some(fs.into()),
     };
-    for path in [
-        Ok(pc(true)),
-        Ok(pc(false)),
-        Err(AgentFault::Unknown("x".into())),
+    a.agent = Some(Arc::new(Fake {
+        path: Ok(pc("nfs4")),
+        ..Fake::new()
+    }));
+    b.agent = Some(Arc::new(Fake::new()));
+    let r = run(&a, &b, &g, &[]).await;
+    let c = named(&r.checks, "bind:mp0");
+    assert_eq!(c.status, Status::Pass, "{c:?}");
+    assert!(c.reason.contains("on the target too (nfs4)"), "{c:?}");
+    // The exact line is what the agents carry.
+    assert_eq!(
+        r.plan.shared_mounts,
+        [MountLine {
+            key: "mp0".into(),
+            value: SHARED_MP0.into()
+        }]
+    );
+    assert_eq!(r.plan.mode, Some(Mode::Restart));
+    assert!(
+        r.plan.mode_reason.contains("Concord shuts it down itself"),
+        "{}",
+        r.plan.mode_reason
+    );
+    assert!(r.ok, "{:?}", r.failures().collect::<Vec<_>>());
+
+    // Another kind of filesystem under the same path is worth a warning: it
+    // may be a local directory that only has the share's name.
+    a.agent = Some(Arc::new(Fake {
+        path: Ok(pc("ext4")),
+        ..Fake::new()
+    }));
+    let r = run(&a, &b, &g, &[]).await;
+    let c = named(&r.checks, "bind:mp0");
+    assert_eq!(c.status, Status::Warn, "{c:?}");
+    assert!(
+        c.reason
+            .contains("ext4 on the source and on nfs4 on the target"),
+        "{c:?}"
+    );
+    assert_eq!(r.plan.shared_mounts.len(), 1);
+
+    // Stopping and starting it are Concord's own calls, with the migration
+    // tokens: both must hold VM.PowerMgmt on the guest.
+    let (mut a, mut b, g) = bind_world_of(&[("mp0", SHARED_MP0)], false);
+    a.agent = Some(Arc::new(Fake::new()));
+    b.agent = Some(Arc::new(Fake::new()));
+    let r = run(&a, &b, &g, &[]).await;
+    assert!(!r.ok);
+    for side in ["token:source", "token:target"] {
+        let p = named(&r.checks, side);
+        assert_eq!(p.status, Status::Fail, "{p:?}");
+        assert!(p.reason.contains("lacks VM.PowerMgmt on /vms/103"), "{p:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_privileged_container_does_not_move_with_shared_binds() {
+    // The target's agent would refuse to add them once it had arrived; the
+    // preflight says so before anything is stopped. The agent is not asked.
+    let (mut a, mut b, g) = bind_world_as(&[("mp0", SHARED_MP0)], true, false);
+    a.agent = Some(Arc::new(Fake::new()));
+    b.agent = Some(Arc::new(Fake {
+        mounts: Some(Err(AgentFault::Failed("must not be asked".into()))),
+        ..Fake::new()
+    }));
+    let r = run(&a, &b, &g, &[]).await;
+    assert!(!r.ok);
+    let c = named(&r.checks, "bind:mp0");
+    assert_eq!(c.status, Status::Fail, "{c:?}");
+    assert!(c.reason.contains("the container is privileged"), "{c:?}");
+    assert!(r.plan.shared_mounts.is_empty());
+    // Without a bind a privileged container is judged as before.
+    let (a, b, g) = bind_world_as(&[], true, false);
+    let r = run(&a, &b, &g, &[]).await;
+    assert!(!r.checks.iter().any(|c| c.name.starts_with("bind:")));
+}
+
+#[tokio::test]
+async fn a_shared_bind_is_refused_unless_the_targets_agent_would_add_it() {
+    let (mut a, mut b, g) = bind_world(SHARED_MP0);
+    let failed = |a: &Endpoint, b: &Endpoint| {
+        let (a, b, g) = (a.clone(), b.clone(), g.clone());
+        async move {
+            let r = run(&a, &b, &g, &[]).await;
+            let c = named(&r.checks, "bind:mp0").clone();
+            assert_eq!(c.status, Status::Fail, "{c:?}");
+            // Nothing is carried for a move that is refused.
+            assert!(r.plan.shared_mounts.is_empty());
+            assert!(!r.ok);
+            c
+        }
+    };
+    // No agent on either host, or on one.
+    let c = failed(&a, &b).await;
+    assert!(c.reason.contains("neither host has"), "{c:?}");
+    a.agent = Some(Arc::new(Fake::new()));
+    let c = failed(&a, &b).await;
+    assert!(c.reason.contains("the target has no host agent"), "{c:?}");
+    a.agent = None;
+    b.agent = Some(Arc::new(Fake::new()));
+    let c = failed(&a, &b).await;
+    assert!(c.reason.contains("the source has no host agent"), "{c:?}");
+    a.agent = Some(Arc::new(Fake::new()));
+
+    // The target's agent refuses the mount, cannot be asked, is too old, or
+    // leaves the mount out of its answer.
+    let verdict = |refusal: Option<&str>, key: &str| MountVerdict {
+        key: key.into(),
+        refusal: refusal.map(str::to_string),
+        fs_type: None,
+    };
+    for (mounts, says) in [
+        (
+            Ok(vec![verdict(Some("/srv/shared does not exist"), "mp0")]),
+            "would not add it there: /srv/shared does not exist",
+        ),
+        (
+            Err(AgentFault::Failed("connection refused".into())),
+            "could not be asked (connection refused)",
+        ),
+        (
+            Err(AgentFault::Unknown("404".into())),
+            "older than this check",
+        ),
+        (Ok(vec![verdict(None, "mp1")]), "did not answer for mp0"),
+        (Ok(vec![]), "did not answer for mp0"),
     ] {
         b.agent = Some(Arc::new(Fake {
-            report: Err("-".into()),
-            path,
+            mounts: Some(mounts),
+            ..Fake::new()
         }));
-        let r = run(&a, &b, &g, &[]).await;
-        assert_eq!(named(&r.checks, "bind:mp0").status, Status::Fail);
+        let c = failed(&a, &b).await;
+        assert!(c.reason.contains(says), "{c:?}");
     }
+}
+
+#[tokio::test]
+async fn a_bind_that_is_not_shared_or_is_a_device_cannot_move() {
+    // Agents on both hosts that would take anything: it is still refused.
+    for (mp0, says, fix) in [
+        (
+            "/srv/data,mp=/data",
+            "not marked shared=1",
+            "pct set 103 --mp0 /srv/data,mp=/data,shared=1",
+        ),
+        (
+            "/srv/data,mp=/data,shared=0",
+            "not marked shared=1",
+            "until Concord replicates bind data",
+        ),
+        (
+            "/dev/sdb1,mp=/data,shared=1",
+            "is a device of the host",
+            "tied to its host",
+        ),
+    ] {
+        let (mut a, mut b, g) = bind_world(mp0);
+        a.agent = Some(Arc::new(Fake::new()));
+        b.agent = Some(Arc::new(Fake::new()));
+        let r = run(&a, &b, &g, &[]).await;
+        let c = named(&r.checks, "bind:mp0");
+        assert_eq!(c.status, Status::Fail, "{c:?}");
+        assert!(c.reason.contains(says), "{c:?}");
+        assert!(c.fix.as_deref().unwrap_or_default().contains(fix), "{c:?}");
+        assert!(r.plan.shared_mounts.is_empty());
+        assert!(!r.checks.iter().any(|c| c.name == "config:mp0"));
+    }
+
+    // One bind that cannot move keeps the shared one beside it off the plan.
+    let (mut a, mut b, g) =
+        bind_world_of(&[("mp0", SHARED_MP0), ("mp1", "/srv/data,mp=/data")], true);
+    a.agent = Some(Arc::new(Fake::new()));
+    b.agent = Some(Arc::new(Fake::new()));
+    let r = run(&a, &b, &g, &[]).await;
+    assert_eq!(named(&r.checks, "bind:mp1").status, Status::Fail);
+    assert!(r.plan.shared_mounts.is_empty());
 }
 
 #[tokio::test]
@@ -1458,7 +1774,7 @@ async fn a_stopped_vm_moves_offline_and_a_cpu_host_vm_is_offline_only() {
 async fn a_running_container_can_only_restart_and_every_failure_has_a_reason() {
     let mut src = healthy("9.2.28", "192.0.2.1");
     let cfg = json!({
-        "hostname": "guest-103", "memory": 3072, "arch": "amd64",
+        "hostname": "guest-103", "memory": 3072, "arch": "amd64", "unprivileged": 1,
         "rootfs": "local:103/vm-103-disk-0.raw,size=48G",
         "mp0": "/srv/media,mp=/media",
         "net0": "name=eth0,bridge=vmbr9,firewall=1,ip=dhcp",
