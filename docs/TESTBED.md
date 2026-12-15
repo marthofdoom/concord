@@ -984,6 +984,7 @@ testbed/nested/scratch-agent.sh --execute 9002 target/release/concord-agent /pat
 testbed/nested/scratch-share.sh --execute --serve 9001 9001 9002
 testbed/nested/scratch-share.sh --execute --mount 9001 9001
 testbed/nested/scratch-share.sh --execute --mount 9002 9001
+testbed/nested/scratch-share.sh --execute --storage 9001
 testbed/nested/scratch-bind.sh --execute --dir 9001
 testbed/nested/scratch-bind.sh --execute --dir 9002
 # agents.txt: one line per node, `NODE URL FINGERPRINT TOKEN_FILE`, from what
@@ -997,6 +998,7 @@ CONCORD_IT_AGENTS=/path/to/private/agents.txt \
 CONCORD_IT_BIND="$PWD/testbed/nested/scratch-bind.sh --execute --share 9001" \
 CONCORD_IT_BIND_LOCAL="$PWD/testbed/nested/scratch-bind.sh --execute 9001" \
 CONCORD_IT_PRIVILEGED="$PWD/testbed/nested/scratch-bind.sh --execute --privileged 9001" \
+CONCORD_IT_STORAGE=/mnt/concord-it-share/store \
 CONCORD_IT_BIND_UNSHARED="$PWD/testbed/nested/scratch-bind.sh --execute --unshared 9001" \
 CONCORD_IT_FILL="$PWD/testbed/nested/scratch-fill.sh --execute 9002" \
 CONCORD_IT_UNFILL="$PWD/testbed/nested/scratch-fill.sh --execute --remove 9002" \
@@ -1015,6 +1017,7 @@ testbed/nested/scratch-acl.sh --execute --migrate-target 9180-9189 9002 /path/th
 # they were (the share's clients before its server):
 testbed/nested/scratch-agent.sh --execute --remove 9001   # and 9002
 testbed/nested/scratch-bind.sh --execute --remove-dir 9001   # and 9002
+testbed/nested/scratch-share.sh --execute --remove-storage 9001
 testbed/nested/scratch-share.sh --execute --remove 9002
 testbed/nested/scratch-share.sh --execute --remove 9001
 ```
@@ -1082,7 +1085,16 @@ it did); `--mount NODE_VMID SERVER_NODE_VMID` mounts it at
 it). `--remove NODE_VMID` unmounts it while no container on the node binds
 it, and on the serving node removes the export, the directory (only while it
 holds nothing but what the script put there) and the package if the script
-installed it.
+installed it. `--storage NODE_VMID`, on the serving node, registers
+the directory `store` of the share with Proxmox as the directory storage
+`concord-it-store` (path `/mnt/concord-it-share/store`, backups only, that
+node only, nothing created in it): a storage on a network filesystem outside
+`/mnt/pve`. With `CONCORD_IT_STORAGE` set to that path, the case of the
+agent's own refusals also asks the source's agent for a mount of the storage's
+directory and of `/mnt/concord-it-share`, which holds it, and expects both
+refused while `/mnt/concord-it-share/data` beside it is taken.
+`--remove-storage NODE_VMID` removes the storage and the directory; `--remove`
+leaves the export in place while the directory is there.
 
 `scratch-slow.sh [--execute] NODE_VMID FROM_NODE_VMID SECONDS` makes the
 target slow. Proxmox asks the target for `/cluster/status` before it forks a

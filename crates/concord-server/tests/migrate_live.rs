@@ -1163,8 +1163,9 @@ async fn a_bind_marked_shared_from_a_local_directory_is_refused() {
 /// What a caller that holds the agent's token could ask for by itself, with
 /// no move behind it: a mount line of its own choosing for a VMID that is
 /// free, then a container of its own on that VMID. The agent takes a line
-/// only for a directory it finds on a network filesystem itself, and adds
-/// it only to an unprivileged container. `CONCORD_IT_PRIVILEGED`
+/// only for a directory it finds on a network filesystem itself and in no
+/// Proxmox storage, and adds it only to an unprivileged container.
+/// `CONCORD_IT_PRIVILEGED`
 /// (`scratch-bind.sh --execute --privileged NODE_VMID`) makes the container
 /// privileged as root, which no API call can; the VMID is appended.
 #[tokio::test]
@@ -1208,6 +1209,27 @@ async fn an_agent_adds_no_local_directory_and_nothing_to_a_privileged_container(
             }
             other => panic!("{local}: {other:?}"),
         }
+    }
+    // A Proxmox storage on the same share (`scratch-share.sh --storage`
+    // names its path in `CONCORD_IT_STORAGE`) holds every guest's backups:
+    // neither it, nor a directory in it, nor the tree that holds it.
+    if let Ok(store) = std::env::var("CONCORD_IT_STORAGE") {
+        let above = Path::new(&store).parent().unwrap().to_str().unwrap();
+        assert!(SHARE.starts_with(above) && !SHARE.starts_with(&store));
+        for (dir, part) in [(store.as_str(), "is in"), (above, "holds")] {
+            match agent.announce(&id(0), &arrival(line(dir))).await {
+                Err(AgentFault::NotUsable(why)) => {
+                    assert!(
+                        why.contains(&format!("{part} the Proxmox storage")),
+                        "{dir}: {why}"
+                    );
+                    eprintln!("{dir}: refused: {why}");
+                }
+                other => panic!("{dir}: {other:?}"),
+            }
+        }
+    } else {
+        eprintln!("skipped: set CONCORD_IT_STORAGE (scratch-share.sh --storage) to see a storage's directory refused");
     }
     // The share is taken; the container that then turns up is privileged.
     // The agent looks at an announced VMID every 20 s by itself: a look that

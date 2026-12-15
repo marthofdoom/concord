@@ -997,8 +997,8 @@ Limits to know:
   same lines back, and only then is the container started there. The check
   `bind:mpN` passes when the target's agent finds the same path there as an
   existing directory (not a symlink, not under a symlinked parent) **on a
-  network filesystem, or under one of its own `shared_roots`** (see "the
-  agent's migration keys" below), and warns when the path is on another kind
+  network filesystem, or under one of its own `shared_roots`, and no part of
+  a Proxmox storage** (see "the agent's migration keys" below), and warns when the path is on another kind
   of filesystem on the two hosts. `shared=1` alone is not believed: the
   agent, which is root, adds only a directory it can see is a share, and a
   local directory of the same name is refused with the key to set if it
