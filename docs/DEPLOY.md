@@ -216,6 +216,15 @@ Open `https://<ip>:8010/`. The certificate is self-signed: compare the
 fingerprint in the service log (`pct exec 9100 -- logread`) with the one your
 browser shows before typing the password.
 
+The console is Sage and aubergine, dark, until you choose otherwise. **Theme**
+(Sage and aubergine, Grape header, Graphite, Ultramarine on paper) and **Mode**
+(Dark, Light, Match system, which follows the operating system's setting as it
+changes) are two menus beside the sign-out button, and on the sign-in page. A
+choice applies at once and is kept per browser, in that browser's local storage:
+it is not an account setting, so each browser and each person picks their own. A
+browser that blocks local storage keeps the default, and the choice made in a
+session holds until the page is reloaded.
+
 Where things land: config in `/etc/concord/`; users and state in
 `/var/lib/concord/` (owned by `concord`, so back it up with the container);
 logs go to busybox syslog's 512 KiB in-memory ring, read with

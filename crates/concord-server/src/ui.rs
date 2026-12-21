@@ -63,6 +63,11 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../assets/appliance.js"),
     },
     Asset {
+        path: "/ui/theme.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../assets/theme.js"),
+    },
+    Asset {
         path: "/ui/app.css",
         content_type: "text/css; charset=utf-8",
         body: include_str!("../assets/app.css"),
@@ -219,5 +224,33 @@ mod tests {
         }
         let html = ASSETS[0].body;
         assert!(!html.contains("<script>") && !html.contains("<style"));
+    }
+
+    #[test]
+    fn theme_script_runs_before_the_stylesheet_and_the_default_is_dark() {
+        let html = ASSETS[0].body;
+        // A classic script in <head>, ahead of the stylesheet: a saved theme is on the root before the
+        // first paint. Under a strict CSP that has to be a same-origin file.
+        let script = html
+            .find("<script src=\"/ui/theme.js\"></script>")
+            .expect("theme.js is loaded as a classic script");
+        let sheet = html.find("href=\"/ui/app.css\"").expect("stylesheet");
+        assert!(script < sheet, "theme.js must come before app.css");
+        assert!(script < html.find("</head>").expect("head"));
+        // The root's own CSS is the dark default, so the hint to the browser agrees with it.
+        assert!(html.contains("<meta name=\"color-scheme\" content=\"dark\">"));
+        assert!(ASSETS.iter().any(|a| a.path == "/ui/theme.js"));
+        // The favicon cannot take page colours: it is the fixed Sage and aubergine mark.
+        let icon = ASSETS
+            .iter()
+            .find(|a| a.path == "/ui/favicon.svg")
+            .expect("favicon");
+        assert!(icon.body.contains("#5e2750"));
+        // The stylesheet leaves "match system" to theme.js, which can follow the OS live.
+        let css = ASSETS
+            .iter()
+            .find(|a| a.path == "/ui/app.css")
+            .expect("css");
+        assert!(!css.body.contains("prefers-color-scheme"));
     }
 }

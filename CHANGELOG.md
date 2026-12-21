@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The console has four colour themes, each in light and dark: Sage and aubergine, Grape header,
+  Graphite and Ultramarine on paper. A browser with no saved choice gets Sage and aubergine, dark,
+  whatever its operating system prefers; **Match system** follows the system setting live. The
+  menus are in the header and on the sign-in page; the choice is kept in the browser. The logo is
+  drawn inline so it takes the theme's colours, and the tab icon is the fixed Sage mark. The
+  Content-Security-Policy is unchanged: the saved theme is applied by a same-origin script,
+  `/ui/theme.js`. The appliance's read-only status page is recoloured to Sage, dark, with no picker.
+
 ## 0.3.4 (2026-12-07)
 
 The appliance's node card says which image is in each boot slot.

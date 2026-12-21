@@ -10,7 +10,7 @@ import { installDom, makeTimers, settle } from "./dom-shim.mjs";
 const assets = new URL("../../assets/", import.meta.url);
 export const placementFx = (n) => JSON.parse(readFileSync(new URL(`../fixtures/placement/${n}.json`, import.meta.url), "utf8"));
 
-export async function bootApp({ role = "admin", hash = "#/", routes = {} }) {
+export async function bootApp({ role = "admin", hash = "#/", routes = {}, theme = null }) {
   const timers = makeTimers();
   const calls = [];
   const table = {
@@ -28,6 +28,8 @@ export async function bootApp({ role = "admin", hash = "#/", routes = {} }) {
     return { status: r.status, ok: r.status >= 200 && r.status < 300, json: async () => { if (r.body === undefined) throw new Error("no body"); return r.body; } };
   };
   const dom = installDom({ hash, fetchImpl, timers });
+  // theme.js is a classic script the page loads from <head>; a test that wants the picker hands in what it made.
+  if (theme) dom.win.ConcordTheme = theme;
   const dir = mkdtempSync(join(tmpdir(), "concord-ui-"));
   let src = readFileSync(new URL("app.js", assets), "utf8");
   for (const m of ["logic", "leases", "placement", "pressure", "migrate", "appliance", "dom"]) {
