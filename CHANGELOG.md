@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.3.5 (2026-12-20)
+
+The console gets four colour themes and a new default look. The migration engine ships in the
+server, but nothing can start a move yet.
+
+### Upgrading from 0.3.4
+
+Upgrade the server's container with `deploy.sh --upgrade` and the 0.3.5 template. The console then
+opens in Sage and aubergine, dark, for everyone until they choose otherwise. A PVE host's agent
+needs no upgrade. An appliance's agent changes only the colours of its read-only status page.
+Re-running the enrolment is optional for now: it adds the migration grant, which nothing uses until
+a move can be started.
+
+### Added
+
+- The migration engine in the server: a journaled move of a VM or container between hosts, with
+  verification, cancel, rollback and recovery after a restart. **No API route, `concordctl` command
+  or console page starts a move yet**; in a running server only its start-up recovery runs, and it
+  finds nothing to do.
+- `deploy.sh --enroll` also makes a migration user, token and four narrow roles on the host, and
+  the enrolment hands the token to the server, which refuses one that holds more or less than that
+  set. A host enrolled earlier gets them by re-running the same step; one enrolled with a code must
+  re-run with `--server` and a new code. `--rotate`, `--retire-old` and `--unenroll` cover the token.
+  See `docs/DEPLOY.md`.
 
 ### Changed
 
@@ -11,6 +34,7 @@
   drawn inline so it takes the theme's colours, and the tab icon is the fixed Sage mark. The
   Content-Security-Policy is unchanged: the saved theme is applied by a same-origin script,
   `/ui/theme.js`. The appliance's read-only status page is recoloured to Sage, dark, with no picker.
+- The container template pins the current `busybox-openrc`; Alpine's CDN dropped the earlier one.
 
 ## 0.3.4 (2026-12-07)
 
