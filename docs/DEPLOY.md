@@ -62,7 +62,7 @@ Copy the template and `deploy.sh` to the PVE host, then, as root there:
 
     bash ./deploy.sh --vmid 9100 --storage local-lvm --bridge vmbr0 \
         --ip 192.0.2.50/24 --gateway 192.0.2.1 \
-        --template concord-0.3.4-amd64.tar.xz
+        --template concord-0.3.5-amd64.tar.xz
 
 This also creates what Concord needs to read this host, and writes the config:
 
@@ -93,7 +93,7 @@ container is healthy (a container still using the old one loses access).
     bash ./deploy.sh --vmid 9100 --storage local-lvm --bridge vmbr0 \
         --ip 192.0.2.50/24 --gateway 192.0.2.1 \
         --config concord.toml --secrets secrets.toml \
-        --template concord-0.3.4-amd64.tar.xz
+        --template concord-0.3.5-amd64.tar.xz
 
 Here nothing is created in PVE. Use `--ip dhcp` to take an address from DHCP,
 and `--dry-run` to print every mutating command without running it. Start from `deploy/ct/concord.ct.example.toml`
@@ -216,6 +216,15 @@ Open `https://<ip>:8010/`. The certificate is self-signed: compare the
 fingerprint in the service log (`pct exec 9100 -- logread`) with the one your
 browser shows before typing the password.
 
+The console is Sage and aubergine, dark, until you choose otherwise. **Theme**
+(Sage and aubergine, Grape header, Graphite, Ultramarine on paper) and **Mode**
+(Dark, Light, Match system, which follows the operating system's setting as it
+changes) are two menus beside the sign-out button, and on the sign-in page. A
+choice applies at once and is kept per browser, in that browser's local storage:
+it is not an account setting, so each browser and each person picks their own. A
+browser that blocks local storage keeps the default, and the choice made in a
+session holds until the page is reloaded.
+
 Where things land: config in `/etc/concord/`; users and state in
 `/var/lib/concord/` (owned by `concord`, so back it up with the container);
 logs go to busybox syslog's 512 KiB in-memory ring, read with
@@ -226,7 +235,7 @@ restart.
 
 Build or download the new template, then on the host:
 
-    bash ./deploy.sh --upgrade 9100 --template concord-0.3.4-amd64.tar.xz
+    bash ./deploy.sh --upgrade 9100 --template concord-0.3.5-amd64.tar.xz
 
 It checks the `concord` tag and the marker, takes a snapshot while the
 container keeps running (a warning if the storage cannot), stops only the

@@ -30,6 +30,16 @@ export function assign(el, name, value) {
   el[name] = value;
 }
 
+// An SVG element, for drawings that take the page's colours from CSS (a
+// <img> cannot). Attributes only, no markup: the same rule as h().
+const SVG_NS = "http://www.w3.org/2000/svg";
+export function svgEl(tag, attrs, ...kids) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid);
+  return el;
+}
+
 // One listener per event type per element, calling whatever handler is
 // current. A patched element takes its handlers from the freshly built one, so
 // a click must not run the closure of an earlier repaint. A handler therefore

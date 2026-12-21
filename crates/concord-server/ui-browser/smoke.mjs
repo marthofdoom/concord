@@ -222,6 +222,25 @@ try {
   check(r.retired === "true true true 0 true 0.55" && r.gone === true, "a retired form keeps the focus, is dimmed and off, has no ids, and goes on blur: " + r.retired);
   check(r.passed === "true true 2 0 0", "the focus passes to the successor with the same id, caret included, and nothing is retired: " + r.passed);
 
+  // Themes: a fresh browser gets Sage and aubergine, dark; the picker applies at once, the choice survives a reload,
+  // and the native controls follow the mode. (theme.js is a classic script from <head>: CSP stays script-src 'self'.)
+  await open("/updates");
+  await until("!!document.querySelector('.themepick select')", "the theme picker");
+  const look = () => run("(() => { const r = document.documentElement; return [r.dataset.theme, r.dataset.mode, getComputedStyle(r).colorScheme, getComputedStyle(document.body).backgroundColor].join(' '); })()");
+  check(await look() === "sage dark dark rgb(18, 21, 15)", "a fresh browser is Sage and aubergine, dark: " + await look());
+  const pick = (label, value) => run(`(() => { const s = [...document.querySelectorAll('.themepick label')].find((l) => l.textContent.startsWith('${label}')).querySelector('select'); s.value = '${value}'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await pick("Theme", "vineyard");
+  await pick("Mode", "light");
+  check(await look() === "vineyard light light rgb(246, 244, 243)", "the picker applies at once: " + await look());
+  check(await run("getComputedStyle(document.querySelector('.top')).backgroundColor") === "rgb(58, 29, 92)", "Grape header fills the top bar");
+  await bidi("browsingContext.reload", { context, wait: "complete" });
+  await until("!!document.querySelector('table')", "the list after a reload");
+  check(await look() === "vineyard light light rgb(246, 244, 243)", "the choice survives a reload: " + await look());
+  await run("(localStorage.setItem('concord.theme', 'mulberry'), localStorage.setItem('concord.mode', 'sepia'))");
+  await bidi("browsingContext.reload", { context, wait: "complete" });
+  await until("!!document.querySelector('table')", "the list after a reload");
+  check(await look() === "sage dark dark rgb(18, 21, 15)", "a saved theme that no longer exists falls back to the default: " + await look());
+
   // Read-only: no import panel, actions off.
   role = "readonly";
   await open("/updates");

@@ -12,7 +12,7 @@ import { createOrphanPanel, createPlacementPanel } from "/ui/placement.js";
 import { DEFAULT_WINDOW, pressureCard, pressureOutcome } from "/ui/pressure.js";
 import { createMovePanel } from "/ui/migrate.js";
 import { APPLIANCES_PATH, appliancesResult, createApplianceCard } from "/ui/appliance.js";
-import { assign, listen, mount, onSettled, patch, paused, rendered } from "/ui/dom.js";
+import { assign, listen, mount, onSettled, patch, paused, rendered, svgEl } from "/ui/dom.js";
 
 const REFRESH_MS = 5000;
 const root = document.getElementById("app");
@@ -233,6 +233,33 @@ async function refreshOci(current) {
 
 // ---- shell ----
 let els = {};
+
+// The mark, drawn inline so app.css can colour it from the theme.
+function logo() {
+  return svgEl("svg", { class: "logo", width: 22, height: 22, viewBox: "0 0 32 32", "aria-hidden": "true" },
+    svgEl("rect", { class: "ground", width: 32, height: 32, rx: 7 }),
+    svgEl("path", { class: "glyph", d: "M21.5 10.5a8 8 0 1 0 0 11" }));
+}
+
+// Theme and mode, saved by theme.js. A page that never loaded it (blocked, or a test) has no picker.
+// The selects follow a change made in another tab; the previous picker's subscription goes with its page.
+let dropThemeWatch = () => {};
+function themePicker() {
+  dropThemeWatch();
+  dropThemeWatch = () => {};
+  const T = window.ConcordTheme;
+  if (!T) return null;
+  const cur = T.current();
+  const field = (label, list, chosen, key) => {
+    const sel = h("select", { onchange: (e) => T.set({ [key]: e.target.value }) },
+      list.map((o) => h("option", { value: o.id, text: o.name, selected: o.id === chosen })));
+    return { sel, el: h("label", {}, h("span", { text: label }), sel) };
+  };
+  const theme = field("Theme", T.THEMES, cur.theme, "theme");
+  const mode = field("Mode", T.MODES, cur.mode, "mode");
+  dropThemeWatch = T.subscribe((c) => { theme.sel.value = c.theme; mode.sel.value = c.mode; });
+  return h("div", { class: "themepick" }, theme.el, mode.el);
+}
 function renderShell() {
   els = {};
   if (!S.user) { renderLogin(); return; }
@@ -246,11 +273,12 @@ function renderShell() {
     }));
   mount(root,
     h("header", { class: "top" },
-      h("div", { class: "brand" }, h("img", { src: "/ui/favicon.svg", alt: "", width: 20, height: 20 }), h("span", { text: "Concord" })),
+      h("div", { class: "brand" }, logo(), h("span", { text: "Concord" })),
       els.nav,
       h("div", { class: "who" },
         els.updated,
         h("span", { class: "role", title: "Signed in as " + S.user.user }, S.user.user + " · " + S.user.role),
+        themePicker(),
         h("button", { type: "button", class: "quiet", text: "Sign out", onclick: signOut }))),
     els.banner, els.main);
   route(true);
@@ -280,7 +308,7 @@ function renderLogin() {
     h("label", { for: "p", text: "Password" }), pw,
     err, btn,
     h("p", { class: "muted small", text: "A Concord user, or root@host for a tracked Proxmox VE host, with that host's root password (if enabled)." }));
-  mount(root, h("main", { class: "login-wrap", id: "main" }, form));
+  mount(root, h("main", { class: "login-wrap", id: "main" }, form, themePicker()));
   user.focus();
 }
 
@@ -318,7 +346,7 @@ function renderTfa({ challenge, kinds }) {
     h("h1", { text: "Concord" }),
     h("p", { class: "muted", text: "This account has a second factor." }),
     kinds.length > 1 ? [h("label", { for: "k", text: "Kind" }), kind] : null,
-    codeLabel, code, err, btn, again)));
+    codeLabel, code, err, btn, again), themePicker()));
   show();
   code.focus();
 }
